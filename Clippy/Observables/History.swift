@@ -183,53 +183,60 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   @MainActor
-  private func store(_ item: HistoryItem) -> HistoryItemDecorator? {
-    // Clipboard registers the item immediately on macOS 14.
-    if #available(macOS 15.0, *) {
-      Storage.shared.context.insert(item)
+  private func store(_ incoming: HistoryItem) -> (HistoryItem, HistoryItemDecorator?) {
+    let duplicate = findSimilarItem(incoming)
+    let modified = isModified(incoming)
+    let existing = duplicate?.item ?? modified
+    var replacedPinnedItem: HistoryItemDecorator?
+    if let existing {
+      if let decorator = duplicate ?? firstStoredItem(where: { $0.item == existing }) {
+        cleanup(decorator)
+        allUnpinnedItems.removeAll { $0 == decorator }
+        if decorator.isPinned { replacedPinnedItem = decorator }
+      }
+      sessionLog.removeValues { $0 === existing }
     }
 
-    var replacedPinnedItem: HistoryItemDecorator?
-    if let existingHistoryItem = findSimilarItem(item) {
-      if isModified(item) == nil {
-        transferContents(from: existingHistoryItem, to: item)
+    let item: HistoryItem
+    // Ordinary copies keep the stored representations. Images may have pending OCR
+    // on the incoming model, and macOS 14 has already registered it in Clipboard.
+    if #available(macOS 15.0, *), let existing, modified == nil, incoming.modelContext == nil,
+       !incoming.universalClipboard, incoming.imageData == nil {
+      item = existing
+      item.lastCopiedAt = incoming.lastCopiedAt
+      item.numberOfCopies += incoming.numberOfCopies
+      if item.fromClippy { item.application = incoming.application }
+    } else {
+      item = incoming
+      if #available(macOS 15.0, *) {
+        Storage.shared.context.insert(item)
       }
-      item.firstCopiedAt = existingHistoryItem.firstCopiedAt
-      item.numberOfCopies += existingHistoryItem.numberOfCopies
-      item.pin = existingHistoryItem.pin
-      item.title = existingHistoryItem.title
-      if !item.fromClippy {
-        item.application = existingHistoryItem.application
-      }
-      logger.info("Removing duplicate item '\(item.title)'")
-      if let existingDecorator = firstStoredItem(where: { $0.item == existingHistoryItem }) {
-        cleanup(existingDecorator)
-        allUnpinnedItems.removeAll { $0 == existingDecorator }
-        if existingDecorator.isPinned {
-          replacedPinnedItem = existingDecorator
+      if let existing {
+        if modified == nil { transferContents(from: existing, to: item) }
+        item.firstCopiedAt = existing.firstCopiedAt
+        item.numberOfCopies += existing.numberOfCopies
+        item.pin = existing.pin
+        item.title = existing.title
+        if !item.fromClippy { item.application = existing.application }
+        deleteFromStorage(existing)
+      } else {
+        Task {
+          Notifier.notify(body: item.title, sound: .write)
         }
       }
-      sessionLog.removeValues { $0 === existingHistoryItem }
-      deleteFromStorage(existingHistoryItem)
-    } else {
-      Task {
-        Notifier.notify(body: item.title, sound: .write)
-      }
     }
 
-    // Remove exceeding items. Do this after the item is added to avoid removing something
-    // if a duplicate was found as then the size already stayed the same.
+    // A replacement already freed its slot. Pins do not count toward the limit.
     limitHistorySize(to: item.pin == nil ? Defaults[.size] - 1 : Defaults[.size])
-
     saveChanges()
     sessionLog[Clipboard.shared.changeCount] = item
-    return replacedPinnedItem
+    return (item, replacedPinnedItem)
   }
 
   @discardableResult
   @MainActor
-  func add(_ item: HistoryItem) -> HistoryItemDecorator {
-    let replacedPinnedItem = store(item)
+  func add(_ incoming: HistoryItem) -> HistoryItemDecorator {
+    let (item, replacedPinnedItem) = store(incoming)
     let itemDecorator: HistoryItemDecorator
     if let pin = item.pin {
       itemDecorator = HistoryItemDecorator(item, shortcuts: KeyShortcut.create(character: pin))
@@ -537,13 +544,9 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   @MainActor
-  private func findSimilarItem(_ item: HistoryItem) -> HistoryItem? {
+  private func findSimilarItem(_ item: HistoryItem) -> HistoryItemDecorator? {
     let incoming = item.comparableContents
-    if let duplicate = firstStoredItem(where: { $0.item.supersedes(incoming) && $0.item != item }) {
-      return duplicate.item
-    }
-
-    return isModified(item)
+    return firstStoredItem { $0.item.supersedes(incoming) && $0.item != item }
   }
 
   private func isModified(_ item: HistoryItem) -> HistoryItem? {
