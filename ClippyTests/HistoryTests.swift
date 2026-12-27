@@ -107,6 +107,16 @@ extension SharedStateTests {
       #expect(merged.item.pin == "f")
       #expect(merged.item.title == "xyz")
       #expect(merged.item.application == "iTerm.app")
+
+      // Read without saving the writer first. A completed copy must include the merge.
+      let reader = ModelContext(Storage.shared.container)
+      let rows = try reader.fetch(FetchDescriptor<HistoryItem>())
+      #expect(rows.count == 1)
+      #expect(rows.first?.numberOfCopies == 2)
+      #expect(rows.first?.pin == "f")
+      #expect(rows.first?.title == "xyz")
+      #expect(rows.first?.application == "iTerm.app")
+      #expect(rows.first?.contents.first?.value == Data("foo".utf8))
       try assertStorageCounts(items: 1, contents: 1)
     }
 
@@ -168,6 +178,11 @@ extension SharedStateTests {
 
       #expect(history.items.toArray() == [second])
       #expect(Set(history.items[0].item.contents) == Set(firstContents))
+      let reader = ModelContext(Storage.shared.container)
+      let contents = try reader.fetch(FetchDescriptor<HistoryItemContent>())
+      #expect(contents.count == 2)
+      #expect(contents.allSatisfy { $0.item?.numberOfCopies == 2 })
+      #expect(Set(contents.compactMap(\.value)) == [Data("one".utf8), Data("two".utf8)])
       try assertStorageCounts(items: 1, contents: firstContents.count)
     }
 
@@ -402,7 +417,7 @@ extension SharedStateTests {
     }
 
     @Test("Max size is changed")
-    func maxSizeIsChanged() {
+    func maxSizeIsChanged() throws {
       var items: [HistoryItemDecorator] = []
       for index in 0...10 {
         items.append(history.add(historyItem(String(index))))
@@ -413,6 +428,28 @@ extension SharedStateTests {
       #expect(history.items.count == 5)
       #expect(history.items.contains(items[10]))
       #expect(!history.items.contains(items[5]))
+      let reader = ModelContext(Storage.shared.container)
+      let stored = try reader.fetch(FetchDescriptor<HistoryItem>())
+      #expect(stored.map(\.title).sorted() == ["10", "11", "7", "8", "9"])
+      #expect(try reader.fetchCount(FetchDescriptor<HistoryItemContent>()) == 5)
+    }
+
+    @Test("Reloading after a size reduction keeps pins and removes only the excess contents")
+    func trimOnLoad() async throws {
+      let pinned = history.add(historyItem("keep"))
+      history.togglePin(pinned)
+      for index in 0..<10 {
+        history.add(historyItem(String(index)))
+      }
+      Defaults[.size] = 2
+      try await history.load()
+
+      #expect(history.unpinnedItems.map(\.item.title) == ["9", "8"])
+      #expect(history.pinnedItems.map(\.item.title) == ["keep"])
+      let reader = ModelContext(Storage.shared.container)
+      let stored = try reader.fetch(FetchDescriptor<HistoryItem>())
+      #expect(stored.map(\.title).sorted() == ["8", "9", "keep"])
+      #expect(try reader.fetchCount(FetchDescriptor<HistoryItemContent>()) == 3)
     }
 
     @Test("Re-adding bottom-most pinned item at full capacity")
