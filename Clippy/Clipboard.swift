@@ -10,7 +10,11 @@ class Clipboard {
   private var onNewCopyHooks: [OnNewCopyHook] = []
   var changeCount: Int
 
+  #if DEBUG
+  let pasteboard = AppDelegate.isRunningUnitTests ? NSPasteboard.withUniqueName() : NSPasteboard.general
+  #else
   private let pasteboard = NSPasteboard.general
+  #endif
 
   private var timer: Timer?
 
@@ -52,6 +56,7 @@ class Clipboard {
   }
 
   func start() {
+    timer?.invalidate()
     timer = Timer.scheduledTimer(
       timeInterval: Defaults[.clipboardCheckInterval],
       target: self,
@@ -59,11 +64,6 @@ class Clipboard {
       userInfo: nil,
       repeats: true
     )
-  }
-
-  func restart() {
-    timer?.invalidate()
-    start()
   }
 
   func isPersistable(_ type: NSPasteboard.PasteboardType) -> Bool {
@@ -304,6 +304,9 @@ class Clipboard {
   // - Chrome Remote Desktop (upstream issue #948)
   // - Netbeans (upstream issue #879)
   private func sync() {
+    #if DEBUG
+    guard !AppDelegate.isRunningUnitTests else { return }
+    #endif
     guard let app = sourceApp,
           app.bundleURL?.lastPathComponent == "Chrome Remote Desktop.app" ||
             app.localizedName?.contains("NetBeans") == true else {

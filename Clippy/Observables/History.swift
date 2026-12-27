@@ -83,13 +83,9 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   @ObservationIgnored
   private var sessionLog: [Int: HistoryItem] = [:]
 
-#if DEBUG
-  static let isRunningUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-#endif
-
   init() {
     #if DEBUG
-    guard !Self.isRunningUnitTests else { return }
+    guard !AppDelegate.isRunningUnitTests else { return }
     #endif
 
     Task {

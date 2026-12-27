@@ -8,7 +8,7 @@ extension SharedStateTests {
   @MainActor
   final class ClipboardTests {
     let clipboard = Clipboard.shared
-    let pasteboard = NSPasteboard.general
+    let pasteboard = Clipboard.shared.pasteboard
     let image: NSImage
     let coloredString = NSAttributedString(string: "foo",
                                            attributes: [.foregroundColor: NSColor.red])
@@ -31,6 +31,7 @@ extension SharedStateTests {
 
     init() throws {
       image = try #require(NSImage(named: "NSInfo"))
+      try #require(pasteboard.name != .general)
       Defaults[.ignoreAllAppsExceptListed] = false
       Defaults[.ignoreEvents] = false
       clipboard.clearHooks()

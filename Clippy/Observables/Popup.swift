@@ -54,6 +54,9 @@ class Popup {
   private var state: PopupState = .toggle
 
   init() {
+    #if DEBUG
+    guard !AppDelegate.isRunningUnitTests else { return }
+    #endif
     KeyboardShortcuts.onKeyDown(for: .popup, action: handleFirstKeyDown)
     initEventsMonitor()
   }

@@ -4,7 +4,10 @@ import Sparkle
 import SwiftUI
 
 class AppDelegate: NSObject, NSApplicationDelegate {
-  nonisolated static let isTesting = CommandLine.arguments.contains("enable-testing")
+  #if DEBUG
+  nonisolated static let isRunningUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+  nonisolated static let isTesting = isRunningUnitTests || CommandLine.arguments.contains("enable-testing")
+  #endif
   var panel: FloatingPanel<ContentView>!
 
   @objc
@@ -38,6 +41,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationWillFinishLaunching(_ notification: Notification) { // swiftlint:disable:this function_body_length
     #if DEBUG
+    if Self.isRunningUnitTests {
+      UserDefaults.standard.removePersistentDomain(forName: Defaults.Keys.testingSuiteName)
+      return
+    }
     if Self.isTesting {
       SPUUpdater(hostBundle: Bundle.main,
                  applicationBundle: Bundle.main,
@@ -57,7 +64,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     Task {
       for await _ in Defaults.updates(.clipboardCheckInterval, initial: false) {
-        Clipboard.shared.restart()
+        Clipboard.shared.start()
       }
     }
 
@@ -105,6 +112,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationDidFinishLaunching(_ aNotification: Notification) {
+    #if DEBUG
+    guard !Self.isRunningUnitTests else { return }
+    #endif
     migrateUserDefaults()
     disableUnusedGlobalHotkeys()
 
