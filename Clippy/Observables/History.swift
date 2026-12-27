@@ -136,7 +136,11 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     filteredPinnedItems = nil
     filteredUnpinnedItems = nil
 
-    limitHistorySize(to: Defaults[.size])
+    let capacity = Defaults[.size]
+    if allUnpinnedItems.count > capacity {
+      limitHistorySize(to: capacity)
+      saveChanges()
+    }
 
     updateShortcuts()
     // Ensure that panel size is proper *after* loading all items.
@@ -147,27 +151,42 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
   @MainActor
   private func limitHistorySize(to maxSize: Int) {
-    if allUnpinnedItems.count >= maxSize {
-      allUnpinnedItems[maxSize...].forEach(delete)
+    guard allUnpinnedItems.count > maxSize else { return }
+
+    // Both callers refresh search results and shortcuts once after trimming.
+    let excess = allUnpinnedItems[maxSize...]
+    if !sessionLog.isEmpty {
+      let removed = Set(excess.map { ObjectIdentifier($0.item) })
+      sessionLog.removeValues { removed.contains(ObjectIdentifier($0)) }
+    }
+    for decorator in excess {
+      cleanup(decorator)
+      deleteFromStorage(decorator.item)
+    }
+    allUnpinnedItems.removeLast(excess.count)
+  }
+
+  @MainActor
+  private func saveChanges() {
+    do {
+      Storage.shared.context.processPendingChanges()
+      try Storage.shared.context.save()
+    } catch {
+      logger.error("Failed to save clipboard history")
     }
   }
 
   @MainActor
-  func insertIntoStorage(_ item: HistoryItem) throws {
-    logger.info("Inserting item with id '\(item.title)'")
+  func insertIntoStorage(_ item: HistoryItem) {
     Storage.shared.context.insert(item)
-    Storage.shared.context.processPendingChanges()
-    try? Storage.shared.context.save()
+    saveChanges()
   }
 
-  @discardableResult
   @MainActor
-  func add(_ item: HistoryItem) -> HistoryItemDecorator {
+  private func store(_ item: HistoryItem) -> HistoryItemDecorator? {
+    // Clipboard registers the item immediately on macOS 14.
     if #available(macOS 15.0, *) {
-      try? History.shared.insertIntoStorage(item)
-    } else {
-      // On macOS 14 the history item needs to be inserted into storage directly after creating it.
-      // It was already inserted after creation in Clipboard.swift
+      Storage.shared.context.insert(item)
     }
 
     var replacedPinnedItem: HistoryItemDecorator?
@@ -190,6 +209,7 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
           replacedPinnedItem = existingDecorator
         }
       }
+      sessionLog.removeValues { $0 === existingHistoryItem }
       deleteFromStorage(existingHistoryItem)
     } else {
       Task {
@@ -201,8 +221,15 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     // if a duplicate was found as then the size already stayed the same.
     limitHistorySize(to: item.pin == nil ? Defaults[.size] - 1 : Defaults[.size])
 
+    saveChanges()
     sessionLog[Clipboard.shared.changeCount] = item
+    return replacedPinnedItem
+  }
 
+  @discardableResult
+  @MainActor
+  func add(_ item: HistoryItem) -> HistoryItemDecorator {
+    let replacedPinnedItem = store(item)
     let itemDecorator: HistoryItemDecorator
     if let pin = item.pin {
       itemDecorator = HistoryItemDecorator(item, shortcuts: KeyShortcut.create(character: pin))
