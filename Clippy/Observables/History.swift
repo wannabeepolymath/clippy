@@ -127,8 +127,7 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
   @MainActor
   func load() async throws {
-    let descriptor = FetchDescriptor<HistoryItem>()
-    let results = try Storage.shared.context.fetch(descriptor)
+    let results = try Storage.shared.fetchHistory()
     unpinnedOrder = Defaults[.sortBy]
     let decorators = sorter.sort(results, by: unpinnedOrder).map { HistoryItemDecorator($0) }
     pinManager.load(from: decorators)

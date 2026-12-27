@@ -34,6 +34,33 @@ class Storage {
     }
   }
 
+  func fetchHistory() throws -> [HistoryItem] {
+    var descriptor = FetchDescriptor<HistoryItem>()
+    // Every decorator inspects the content types. Avoid a separate fault per row
+    // when fetching the relationships together has a small, known cost.
+    if !context.hasChanges && shouldPrefetchContents {
+      descriptor.relationshipKeyPathsForPrefetching = [\.contents]
+    }
+    return try context.fetch(descriptor)
+  }
+
+  private var shouldPrefetchContents: Bool {
+    #if DEBUG
+    if AppDelegate.isTesting { return true }
+    #endif
+    let log = URL(fileURLWithPath: url.path + "-wal")
+    return Self.canPrefetch(
+      databaseBytes: try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+      logBytes: try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize
+    )
+  }
+
+  static func canPrefetch(databaseBytes: Int?, logBytes: Int?) -> Bool {
+    // Bound the on-disk input, including bytes still in SQLite's write-ahead log.
+    guard let databaseBytes, let logBytes else { return false }
+    return databaseBytes <= 8 * 1_024 * 1_024 - logBytes
+  }
+
   func cleanupOrphanedContents() throws -> Int {
     let descriptor = FetchDescriptor<HistoryItemContent>(
       predicate: #Predicate { $0.item == nil }
