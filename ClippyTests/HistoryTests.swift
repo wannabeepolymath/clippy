@@ -132,9 +132,13 @@ extension SharedStateTests {
       let second = historyItem("foo", persisted: false)
       second.application = "Xcode.app"
       let transferredContents = first.contents
+      let rowID = first.persistentModelID
       let merged = history.add(second)
 
       #expect(history.items.toArray() == [merged])
+      #expect(merged.item.persistentModelID == rowID)
+      #expect(merged.item.lastCopiedAt == second.lastCopiedAt)
+      #expect(second.modelContext == nil)
       #expect(Set(merged.item.contents) == Set(transferredContents))
       #expect(merged.item.lastCopiedAt > merged.item.firstCopiedAt)
       #expect(merged.item.numberOfCopies == 2)
@@ -184,6 +188,27 @@ extension SharedStateTests {
       #expect(contents.allSatisfy { $0.item?.numberOfCopies == 2 })
       #expect(Set(contents.compactMap(\.value)) == [Data("one".utf8), Data("two".utf8)])
       try assertStorageCounts(items: 1, contents: firstContents.count)
+    }
+
+    @Test("An unregistered modified copy keeps the incoming bytes")
+    @available(macOS 15.0, *)
+    func unsavedModifiedCopy() throws {
+      let original = history.add(historyItem("original"))
+      let originalID = original.item.persistentModelID
+      let incoming = historyItem("edited", persisted: false)
+      incoming.contents.append(HistoryItemContent(
+        type: NSPasteboard.PasteboardType.modified.rawValue,
+        value: Data(String(Clipboard.shared.changeCount).utf8)
+      ))
+      let result = history.add(incoming)
+
+      #expect(result.item.persistentModelID != originalID)
+      #expect(result.item.text == "edited")
+      #expect(result.item.numberOfCopies == 2)
+      let reader = ModelContext(Storage.shared.container)
+      let stored = try reader.fetch(FetchDescriptor<HistoryItem>())
+      #expect(stored.count == 1)
+      #expect(stored.first?.text == "edited")
     }
 
     @Test("Adding item with different modified type")
