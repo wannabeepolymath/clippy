@@ -116,7 +116,7 @@ private func check(_ status: Int32) {
   guard status == SQLITE_OK else { fatalError(String(cString: sqlite3_errstr(status))) }
 }
 
-// Each bounded slot holds a complete binary property list. The caller chooses the eviction victim.
+// Store a list projection alongside the full record. Include its write cost in the comparison.
 final class SQLiteStore {
   let database: OpaquePointer
   let write: OpaquePointer
@@ -131,11 +131,14 @@ final class SQLiteStore {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       PRAGMA fullfsync = ON;
-      CREATE TABLE IF NOT EXISTS history (slot INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS history (
+        slot INTEGER PRIMARY KEY, title TEXT NOT NULL, application TEXT, pin TEXT,
+        firstCopy REAL, lastCopy REAL, copies INTEGER, remote INTEGER, rich INTEGER, payload BLOB NOT NULL
+      );
       """
     check(sqlite3_exec(database, setup, nil, nil, nil))
     var statement: OpaquePointer?
-    let insert = "INSERT OR REPLACE INTO history(slot, payload) VALUES (?, ?)"
+    let insert = "INSERT OR REPLACE INTO history VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     check(sqlite3_prepare_v2(database, insert, -1, &statement, nil))
     write = statement!
   }
@@ -157,7 +160,16 @@ final class SQLiteStore {
         sqlite3_clear_bindings(write)
       }
       check(sqlite3_bind_int64(write, 1, Int64(slot)))
-      check(sqlite3_bind_blob(write, 2, bytes.baseAddress, Int32(bytes.count), nil))
+      let header = Header.from(copy)
+      bind(header.title, at: 2)
+      bind(header.application, at: 3)
+      bind(header.pin, at: 4)
+      check(sqlite3_bind_double(write, 5, header.first.timeIntervalSinceReferenceDate))
+      check(sqlite3_bind_double(write, 6, header.last.timeIntervalSinceReferenceDate))
+      check(sqlite3_bind_int64(write, 7, Int64(header.count)))
+      check(sqlite3_bind_int(write, 8, header.remote ? 1 : 0))
+      check(sqlite3_bind_int(write, 9, header.rich ? 1 : 0))
+      check(sqlite3_bind_blob(write, 10, bytes.baseAddress, Int32(bytes.count), nil))
       guard sqlite3_step(write) == SQLITE_DONE else { throw CocoaError(.fileWriteUnknown) }
     }
   }
@@ -176,6 +188,110 @@ final class SQLiteStore {
       copies.append(try decoder.decode(Copy.self, from: data))
     }
   }
+}
+
+// The fields the history list needs before preparing individual previews.
+struct Header: Equatable {
+  let title: String
+  let application: String?
+  let pin: String?
+  let first: Date
+  let last: Date
+  let count: Int
+  let remote: Bool
+  let rich: Bool
+
+  static func from(_ copy: Copy) -> Header {
+    Header(title: copy.title, application: copy.application, pin: copy.pin, first: copy.firstCopiedAt,
+           last: copy.lastCopiedAt, count: copy.numberOfCopies,
+           remote: copy.contents.contains { $0.type == "com.apple.is-remote-clipboard" && $0.value != nil },
+           rich: copy.contents.contains { $0.type == "public.rtf" || $0.type == "public.html" })
+  }
+}
+
+extension ModelStore {
+  func headers(prefetch: Bool) throws -> [Header] {
+    var descriptor = FetchDescriptor<Entry>()
+    if prefetch { descriptor.relationshipKeyPathsForPrefetching = [\.contents] }
+    return try context.fetch(descriptor).map { item in
+      let contents = item.contents
+      return Header(title: item.title, application: item.application, pin: item.pin, first: item.firstCopiedAt,
+                    last: item.lastCopiedAt, count: item.numberOfCopies,
+                    remote: contents.contains { $0.type == "com.apple.is-remote-clipboard" && $0.value != nil },
+                    rich: contents.contains { $0.type == "public.rtf" || $0.type == "public.html" })
+    }
+  }
+}
+
+extension SQLiteStore {
+  func exerciseRollback() throws {
+    execute("BEGIN")
+    // SwiftData truncates embedded NULs on this host, so check this case separately.
+    let canceled = Copy(title: "A\0B", application: nil, firstCopiedAt: .distantPast, lastCopiedAt: .distantPast,
+                        numberOfCopies: 1, pin: nil, contents: [])
+    try replace(0, with: canceled)
+    precondition(headers().contains(Header.from(canceled)))
+    execute("ROLLBACK")
+  }
+
+  private func bind(_ value: String?, at index: Int32) {
+    guard let value else {
+      check(sqlite3_bind_null(write, index))
+      return
+    }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    check(sqlite3_bind_text(write, index, value, Int32(value.utf8.count), transient))
+  }
+
+  func headers() -> [Header] {
+    var statement: OpaquePointer?
+    let query = "SELECT title, application, pin, firstCopy, lastCopy, copies, remote, rich FROM history"
+    check(sqlite3_prepare_v2(database, query, -1, &statement, nil))
+    defer { sqlite3_finalize(statement) }
+    func string(_ index: Int32) -> String? {
+      guard let pointer = sqlite3_column_text(statement, index) else { return nil }
+      let bytes = UnsafeBufferPointer(start: pointer, count: Int(sqlite3_column_bytes(statement, index)))
+      return String(bytes: bytes, encoding: .utf8)
+    }
+
+    var rows: [Header] = []
+    while true {
+      let result = sqlite3_step(statement)
+      if result == SQLITE_DONE { return rows }
+      precondition(result == SQLITE_ROW)
+      rows.append(Header(title: string(0)!, application: string(1), pin: string(2),
+                         first: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(statement, 3)),
+                         last: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(statement, 4)),
+                         count: Int(sqlite3_column_int64(statement, 5)),
+                         remote: sqlite3_column_int(statement, 6) != 0, rich: sqlite3_column_int(statement, 7) != 0))
+    }
+  }
+}
+
+@MainActor
+func compareListReads(_ paths: [URL], _ copies: [Copy]) throws {
+  let expected = copies.map(Header.from).sorted { $0.title < $1.title }
+  var samples = Array(repeating: Samples(), count: 3)
+  // Reopen each time so a previous read cannot warm the SwiftData object graph.
+  for iteration in 0..<9 {
+    for offset in 0..<3 {
+      let mode = (offset + iteration) % 3
+      try autoreleasepool {
+        var rows: [Header] = []
+        if mode == 2 {
+          let store = SQLiteStore(paths[2])
+          samples[mode].time { rows = store.headers() }
+        } else {
+          let store = try ModelStore(paths[1])
+          try samples[mode].time { rows = try store.headers(prefetch: mode == 1) }
+        }
+        precondition(rows.sorted { $0.title < $1.title } == expected)
+      }
+    }
+  }
+  samples[0].report("List fields, SwiftData")
+  samples[1].report("List fields, SwiftData prefetch")
+  samples[2].report("List fields, SQLite projection")
 }
 
 struct Samples {
@@ -210,6 +326,13 @@ func compare(capacity: Int, large: Bool) throws {
   print("Capacity", capacity, large ? "1 MiB payload" : "short URL", root.path)
   let paths = ["split", "single", "sqlite"].map { root.appending(path: "\($0).sqlite") }
   var expected = (0..<capacity).map { Copy.sample($0) }
+  // Exercise optional fields, empty pins and non-ASCII text in the projection.
+  expected[capacity - 1] = Copy(
+    title: "📎 Note", application: nil, firstCopiedAt: Date(timeIntervalSince1970: 1),
+    lastCopiedAt: Date(timeIntervalSince1970: 2), numberOfCopies: 4, pin: "",
+    contents: [Payload(type: "public.rtf", value: nil),
+               Payload(type: "com.apple.is-remote-clipboard", value: Data())]
+  )
   try autoreleasepool {
     let split = try ModelStore(paths[0])
     let single = try ModelStore(paths[1])
@@ -241,11 +364,10 @@ func compare(capacity: Int, large: Bool) throws {
     samples[1].report("SwiftData single")
     samples[2].report("SQLite")
     // After a canceled replacement, the previous version must survive a reopen.
-    direct.execute("BEGIN")
-    try direct.replace(0, with: Copy.sample(-1))
-    direct.execute("ROLLBACK")
+    try direct.exerciseRollback()
   }
 
+  try compareListReads(paths, expected)
   try verify(paths, expected)
 }
 
