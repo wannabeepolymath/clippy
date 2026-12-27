@@ -148,6 +148,43 @@ extension SharedStateTests {
       try assertStorageCounts(items: 1, contents: 1)
     }
 
+    @Test("Pinning a selected entry after a repeat copy moves exactly one row")
+    @available(macOS 15.0, *)
+    func pinAfterRepeatCopy() {
+      let state = AppState.shared
+      defer { state.navigator.select() }
+      let row = history.add(historyItem("selected"))
+      state.navigator.select(item: row)
+      let repeated = history.add(historyItem("selected", persisted: false))
+      #expect(state.navigator.selection.first === repeated)
+
+      state.togglePin()
+      #expect(history.unpinnedItems.isEmpty)
+      #expect(history.pinnedItems == [repeated])
+      let again = history.add(historyItem("selected", persisted: false))
+      #expect(state.navigator.selection.first === again)
+      state.togglePin()
+      #expect(history.pinnedItems.isEmpty)
+      #expect(history.unpinnedItems == [again])
+    }
+
+    @Test("Deleting a selected entry after a repeat copy removes it from the list and store")
+    @available(macOS 15.0, *)
+    func deleteAfterRepeatCopy() throws {
+      let state = AppState.shared
+      defer { state.navigator.select() }
+      let other = history.add(historyItem("other"))
+      let row = history.add(historyItem("selected"))
+      state.navigator.select(item: row)
+      history.add(historyItem("selected", persisted: false))
+      state.deleteSelection()
+
+      #expect(history.unpinnedItems == [other])
+      let reader = ModelContext(Storage.shared.container)
+      let stored = try reader.fetch(FetchDescriptor<HistoryItem>())
+      #expect(stored.map(\.title) == ["other"])
+    }
+
     @Test("Adding item that is superseded by existing")
     func addingItemThatIsSupersededByExisting() throws {
       let firstContents = [
