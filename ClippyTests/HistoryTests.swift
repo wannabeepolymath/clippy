@@ -459,6 +459,25 @@ extension SharedStateTests {
       #expect(try reader.fetchCount(FetchDescriptor<HistoryItemContent>()) == 5)
     }
 
+    @Test("History prefetch accounts for the database and uncheckpointed writes")
+    func prefetchBudget() {
+      let mib = 1_048_576
+      #expect(Storage.canPrefetch(databaseBytes: mib, logBytes: 4 * mib))
+      #expect(!Storage.canPrefetch(databaseBytes: mib, logBytes: 8 * mib))
+      #expect(!Storage.canPrefetch(databaseBytes: 9 * mib, logBytes: 0))
+      #expect(!Storage.canPrefetch(databaseBytes: nil, logBytes: 0))
+      #expect(!Storage.canPrefetch(databaseBytes: mib, logBytes: nil))
+    }
+
+    @Test("Loading history includes pending edits and unsaved items")
+    func reloadPendingChanges() async throws {
+      let first = history.add(historyItem("original"))
+      first.item.contents[0].value = Data("edited".utf8)
+      _ = historyItem("pending")
+      try await history.load()
+      #expect(history.unpinnedItems.map(\.text).sorted() == ["edited", "pending"])
+    }
+
     @Test("Reloading after a size reduction keeps pins and removes only the excess contents")
     func trimOnLoad() async throws {
       let pinned = history.add(historyItem("keep"))
