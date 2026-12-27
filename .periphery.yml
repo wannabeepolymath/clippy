@@ -1,0 +1,6 @@
+project: Clippy.xcodeproj
+retain_objc_accessible: true
+schemes:
+- Clippy
+targets:
+- Clippy

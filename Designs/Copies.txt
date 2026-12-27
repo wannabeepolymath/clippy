@@ -1,0 +1,6 @@
+Welcome to Clippy.
+Find a link you copied earlier.
+Type a few words to narrow the list.
+Preview a clip with Control + Space.
+Press Return to copy it again.
+Pin a favorite with Option + P.

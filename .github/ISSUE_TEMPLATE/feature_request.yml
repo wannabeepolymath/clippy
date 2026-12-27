@@ -1,0 +1,21 @@
+---
+name: Suggest a feature
+description: Describe a task you would like to make easier with Clippy.
+labels: [enhancement]
+body:
+  - type: checkboxes
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched existing issues for similar requests.
+        - label: I checked the [FAQ](https://github.com/wannabeepolymath/clippy#faq).
+  - type: textarea
+    attributes:
+      label: What are you trying to do?
+      description: Walk us through a recent example. Which step takes extra time or gets in your way?
+      placeholder: I often copy several links from a browser and need to paste them into a single note.
+  - type: textarea
+    attributes:
+      label: How would you like Clippy to help?
+      description: Describe the action you would take and what should happen next. If you use a workaround today, include it here.
+      placeholder: I would like to select several links and paste them with one link per line.

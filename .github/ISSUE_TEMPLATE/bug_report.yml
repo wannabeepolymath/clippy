@@ -1,0 +1,41 @@
+---
+name: Report a bug
+description: Tell us what happened and how to reproduce it in Clippy.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use sample text in place of real clipboard contents. Remove private details from screenshots and recordings before sharing them.
+  - type: checkboxes
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched existing issues for the same behavior.
+        - label: I checked the [FAQ](https://github.com/wannabeepolymath/clippy#faq).
+  - type: input
+    attributes:
+      label: Clippy version
+      description: Open About in Clippy to find the version. If you ran Clippy from source, you can use the commit ID instead.
+      placeholder: "0.1.0 (1)"
+  - type: input
+    attributes:
+      label: macOS version
+      placeholder: "14.7"
+  - type: textarea
+    attributes:
+      label: What happened?
+      description: Describe what you expected and what Clippy did instead.
+      placeholder: I pressed Option + Return to paste into my editor. The text appeared on the clipboard, but the editor stayed empty.
+  - type: textarea
+    attributes:
+      label: How can we reproduce it?
+      description: Include the app you copied from, the keys you pressed, and how often this happens.
+      placeholder: |
+        1. Copy a line of sample text in TextEdit.
+        2. Open Clippy with Shift + Command + C.
+        3. Select the line and press Option + Return.
+  - type: textarea
+    attributes:
+      label: Relevant preferences
+      description: List any settings that affect this behavior, such as automatic pasting or a custom shortcut.
