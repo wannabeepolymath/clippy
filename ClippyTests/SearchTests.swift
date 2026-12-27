@@ -254,3 +254,23 @@ extension SharedStateTests {
     }
   }
 }
+
+@MainActor
+struct ThrottlerTests {
+  @Test("An idle search runs on the next turn while rapid follow-ups wait")
+  func idleSearch() async {
+    let throttler = Throttler(minimumDelay: 2)
+    defer { throttler.cancel() }
+    var calls = [String]()
+    throttler.throttle { calls.append("first") }
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    #expect(calls == ["first"])
+    throttler.throttle { calls.append("second") }
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    #expect(calls == ["first"])
+  }
+}

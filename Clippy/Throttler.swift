@@ -15,7 +15,7 @@ class Throttler {
 
   func throttle(_ block: @escaping () -> Void) {
     // Cancel any existing work item if it has not yet executed
-    cancel()
+    workItem.cancel()
 
     // Re-assign workItem with the new block task,
     // resetting the previousRun time when it executes
@@ -24,15 +24,15 @@ class Throttler {
       block()
     }
 
-    // If the time since the previous run is more than the required minimum delay
-    // => execute the workItem immediately
-    // else
-    // => delay the workItem execution by the minimum delay time
-    let delay = previousRun.timeIntervalSinceNow > minimumDelay ? 0 : minimumDelay
-    queue.asyncAfter(deadline: .now() + Double(delay), execute: workItem)
+    if Date().timeIntervalSince(previousRun) >= minimumDelay {
+      queue.async(execute: workItem)
+    } else {
+      queue.asyncAfter(deadline: .now() + minimumDelay, execute: workItem)
+    }
   }
 
   func cancel() {
     workItem.cancel()
+    previousRun = .distantPast
   }
 }

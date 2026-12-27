@@ -83,11 +83,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     synchronizeMenuIconText()
     Task {
       for await value in Defaults.updates(.showRecentCopyInMenuBar) {
-        if value {
-          statusItem.button?.title = AppState.shared.menuIconText
-        } else {
-          statusItem.button?.title = ""
-        }
+        AppState.shared.showRecentCopyInMenuBar = value
       }
     }
 
@@ -209,16 +205,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func synchronizeMenuIconText() {
-    _ = withObservationTracking {
+    let title = withObservationTracking {
       AppState.shared.menuIconText
     } onChange: {
       DispatchQueue.main.async {
-        if Defaults[.showRecentCopyInMenuBar] {
-          self.statusItem.button?.title = AppState.shared.menuIconText
-        }
         self.synchronizeMenuIconText()
       }
     }
+    statusItem.button?.title = title
   }
 
   private func disableUnusedGlobalHotkeys() {

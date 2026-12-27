@@ -92,14 +92,19 @@ class HistoryItem {
     self.contents = contents
   }
 
-  func supersedes(_ item: HistoryItem) -> Bool {
-    return item.contents
-      .filter { content in
-        !Self.transientTypes.contains(content.type)
-      }
-      .allSatisfy { content in
-        contents.contains(where: { $0.type == content.type && $0.value == content.value })
-      }
+  var comparableContents: [(type: String, value: Data?)] {
+    contents.compactMap { content in
+      let type = content.type
+      guard !Self.transientTypes.contains(type) else { return nil }
+      return (type, content.value)
+    }
+  }
+
+  func supersedes(_ incoming: [(type: String, value: Data?)]) -> Bool {
+    let stored = contents
+    return incoming.allSatisfy { content in
+      stored.contains { $0.type == content.type && $0.value == content.value }
+    }
   }
 
   @MainActor
@@ -119,7 +124,7 @@ class HistoryItem {
     }
 
     // 1k characters is trade-off for performance
-    var title = previewableText
+    var title = previewSource.string
       .shortened(to: 1_000)
       .removingScalarsUnsafeForTitleLayout()
 
@@ -140,20 +145,21 @@ class HistoryItem {
     return title
   }
 
-  var previewableText: String {
-    if !fileURLs.isEmpty {
-      fileURLs
+  // File previews take precedence without decoding the optional text representation.
+  var previewSource: (string: String, hasPlainText: Bool?) {
+    let urls = fileURLs
+    if !urls.isEmpty {
+      let paths = urls
         .compactMap { $0.absoluteString.removingPercentEncoding }
         .joined(separator: "\n")
-    } else if let text = text, !text.isEmpty {
-      text
-    } else if let rtf = rtf, !rtf.string.isEmpty {
-      rtf.string
-    } else if let html = html, !html.string.isEmpty {
-      html.string
-    } else {
-      title
+      return (paths, nil)
     }
+
+    let plain = text
+    if let plain, !plain.isEmpty { return (plain, true) }
+    if let rtf, !rtf.string.isEmpty { return (rtf.string, plain != nil) }
+    if let html, !html.string.isEmpty { return (html.string, plain != nil) }
+    return (title, plain != nil)
   }
 
   var fileURLs: [URL] {

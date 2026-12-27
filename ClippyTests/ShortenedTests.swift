@@ -3,6 +3,38 @@ import Testing
 
 @MainActor
 struct ShortenedTests {
+  @Test("Short lines keep the whole text, including a partial final block")
+  func shortParagraphs() {
+    let input = String(repeating: "log\n", count: 6_000) + "tail"
+    let preview = SizedString(input, maxParagraphBytes: 10_000)
+    #expect(preview.string == input)
+    #expect(preview.byteCount == input.utf8.count)
+    #expect(!preview.isTruncated)
+  }
+
+  @Test("An oversized paragraph after short lines stops at a Unicode scalar boundary")
+  func oversizedParagraph() {
+    let prefix = String(repeating: "log\n", count: 5_000) + String(repeating: "a", count: 9_999)
+    let preview = SizedString(prefix + "🌍\nmore", maxParagraphBytes: 10_000)
+    #expect(preview.string == prefix)
+    #expect(preview.byteCount == prefix.utf8.count)
+    #expect(preview.isTruncated)
+  }
+
+  @Test("Line breaks at the byte limit reset the paragraph",
+        arguments: ["\n", "\r", "\r\n", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}"])
+  func paragraphSeparators(separator: String) {
+    let input = "abc" + separator + "字"
+    #expect(!SizedString(input, maxParagraphBytes: 3).isTruncated)
+    #expect(SizedString(input + "x", maxParagraphBytes: 3).string == input)
+  }
+
+  @Test("Zero and one byte limits still allow line breaks")
+  func smallLimits() {
+    #expect(SizedString("\nabc", maxParagraphBytes: 0).string == "\n")
+    #expect(SizedString("a\nbc", maxParagraphBytes: 1).string == "a\nb")
+  }
+
   @Test("Shortened returns at most max length")
   func shortenedReturnsAtMostMaxLength() {
     #expect("abcdef".shortened(to: 3) == "abc")

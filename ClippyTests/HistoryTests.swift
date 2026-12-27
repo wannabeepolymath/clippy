@@ -33,11 +33,58 @@ extension SharedStateTests {
       #expect(history.items.toArray() == [])
     }
 
+    @Test("Menu text follows the preference and uses the newest copy, not its edited title")
+    func recentCopyMenuText() {
+      let state = AppState.shared
+      let saved = state.showRecentCopyInMenuBar
+      defer { state.showRecentCopyInMenuBar = saved }
+
+      state.showRecentCopyInMenuBar = false
+      let item = historyItem("  hello\nworld  ")
+      item.title = "alias"
+      history.add(item)
+      #expect(state.menuIconText.isEmpty)
+
+      state.showRecentCopyInMenuBar = true
+      #expect(state.menuIconText == "helloworld")
+      state.showRecentCopyInMenuBar = false
+      history.add(historyItem("a new clipboard entry with more text"))
+      #expect(state.menuIconText.isEmpty)
+      state.showRecentCopyInMenuBar = true
+      #expect(state.menuIconText == "a new clipboard entr")
+    }
+
     @Test("Adding")
     func adding() {
       let first = history.add(historyItem("foo"))
       let second = history.add(historyItem("bar"))
       #expect(history.items.toArray() == [second, first])
+    }
+
+    @Test("Clearing an unmatched search immediately restores selection and numeric shortcuts")
+    func clearSearchSelection() async {
+      let savedMode = Defaults[.searchMode]
+      Defaults[.searchMode] = .exact
+      defer {
+        history.searchQuery = ""
+        Defaults[.searchMode] = savedMode
+      }
+
+      let row = history.add(historyItem("original"))
+      let navigator = AppState.shared.navigator
+      navigator.select(item: row)
+      history.searchQuery = "no match"
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+      #expect(history.unpinnedItems.isEmpty)
+      #expect(navigator.selection.isEmpty)
+
+      history.searchQuery = "pending"
+      history.searchQuery = ""
+      #expect(navigator.selection.first == row)
+      #expect(!row.shortcuts.isEmpty)
+      #expect(row.shortcuts.first?.key == KeyShortcut.create(character: "1").first?.key)
     }
 
     @Test("Adding persisted duplicate")

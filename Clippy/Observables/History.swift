@@ -24,10 +24,10 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     }
   }
   var pinnedItems: [HistoryItemDecorator] {
-    searchQuery.isEmpty ? allPinnedItems : filteredPinnedItems
+    searchQuery.isEmpty ? allPinnedItems : filteredPinnedItems ?? allPinnedItems
   }
   var unpinnedItems: [HistoryItemDecorator] {
-    searchQuery.isEmpty ? allUnpinnedItems : filteredUnpinnedItems
+    searchQuery.isEmpty ? allUnpinnedItems : filteredUnpinnedItems ?? allUnpinnedItems
   }
   var availablePins: [String] { pinManager.availablePins }
 
@@ -37,16 +37,18 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   var searchQuery: String = "" {
     didSet(previousSearchQuery) {
       guard searchQuery != previousSearchQuery else { return }
-      throttler.throttle { [self] in
+      if searchQuery.isEmpty {
+        // The full list is already visible. Restore its selection and shortcuts before the next key.
+        throttler.cancel()
         updateSearchResults()
-
-        if searchQuery.isEmpty {
-          AppState.shared.navigator.select(item: firstUnpinnedItem)
-        } else {
-          AppState.shared.navigator.highlightFirst()
-        }
-
+        AppState.shared.navigator.select(item: firstUnpinnedItem)
         AppState.shared.popup.needsResize = true
+      } else {
+        throttler.throttle { [self] in
+          updateSearchResults()
+          AppState.shared.navigator.highlightFirst()
+          AppState.shared.popup.needsResize = true
+        }
       }
     }
   }
@@ -74,8 +76,9 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   private let pinManager = PinManager()
   private var allPinnedItems: [HistoryItemDecorator] { pinManager.pinnedItems }
   private var allUnpinnedItems: [HistoryItemDecorator] = []
-  private var filteredPinnedItems: [HistoryItemDecorator] = []
-  private var filteredUnpinnedItems: [HistoryItemDecorator] = []
+  @ObservationIgnored private var unpinnedOrder = Defaults[.sortBy]
+  private var filteredPinnedItems: [HistoryItemDecorator]?
+  private var filteredUnpinnedItems: [HistoryItemDecorator]?
 
   @ObservationIgnored
   private var sessionLog: [Int: HistoryItem] = [:]
@@ -126,11 +129,12 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   func load() async throws {
     let descriptor = FetchDescriptor<HistoryItem>()
     let results = try Storage.shared.context.fetch(descriptor)
-    let decorators = sorter.sort(results).map { HistoryItemDecorator($0) }
+    unpinnedOrder = Defaults[.sortBy]
+    let decorators = sorter.sort(results, by: unpinnedOrder).map { HistoryItemDecorator($0) }
     pinManager.load(from: decorators)
     allUnpinnedItems = decorators.filter(\.isUnpinned)
-    filteredPinnedItems = allPinnedItems
-    filteredUnpinnedItems = allUnpinnedItems
+    filteredPinnedItems = nil
+    filteredUnpinnedItems = nil
 
     limitHistorySize(to: Defaults[.size])
 
@@ -239,7 +243,7 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     withLogging("Clearing history") {
       allUnpinnedItems.forEach(cleanup)
       allUnpinnedItems.removeAll()
-      filteredUnpinnedItems.removeAll()
+      filteredUnpinnedItems = nil
       sessionLog.removeValues { $0.pin == nil }
 
       try? Storage.shared.context.transaction {
@@ -269,8 +273,8 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
       allPinnedItems.forEach(cleanup)
       allUnpinnedItems.forEach(cleanup)
       allUnpinnedItems.removeAll()
-      filteredPinnedItems.removeAll()
-      filteredUnpinnedItems.removeAll()
+      filteredPinnedItems = nil
+      filteredUnpinnedItems = nil
       pinManager.removeAll()
       sessionLog.removeAll()
 
@@ -312,8 +316,8 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
     pinManager.remove(item)
     allUnpinnedItems.removeAll { $0 == item }
-    filteredPinnedItems.removeAll { $0 == item }
-    filteredUnpinnedItems.removeAll { $0 == item }
+    filteredPinnedItems?.removeAll { $0 == item }
+    filteredUnpinnedItems?.removeAll { $0 == item }
     sessionLog.removeValues { $0 == item.item }
 
     updateUnpinnedShortcuts()
@@ -507,7 +511,8 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
 
   @MainActor
   private func findSimilarItem(_ item: HistoryItem) -> HistoryItem? {
-    if let duplicate = firstStoredItem(where: { $0.item != item && $0.item.supersedes(item) }) {
+    let incoming = item.comparableContents
+    if let duplicate = firstStoredItem(where: { $0.item.supersedes(incoming) && $0.item != item }) {
       return duplicate.item
     }
 
@@ -523,6 +528,15 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   private func updateSearchResults() {
+    if searchQuery.isEmpty {
+      allPinnedItems.forEach { $0.clearHighlight() }
+      allUnpinnedItems.forEach { $0.clearHighlight() }
+      filteredPinnedItems = nil
+      filteredUnpinnedItems = nil
+      updateUnpinnedShortcuts()
+      return
+    }
+
     filteredPinnedItems = filteredItems(
       from: search.search(string: searchQuery, within: allPinnedItems)
     )
@@ -534,9 +548,10 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   private func filteredItems(from results: [Search.SearchResult]) -> [HistoryItemDecorator] {
-    results.map { result in
+    let style = Defaults[.highlightMatch]
+    return results.map { result in
       let item = result.object
-      item.highlight(searchQuery, result.ranges)
+      item.highlight(searchQuery, result.ranges, style: style)
 
       return item
     }
@@ -549,8 +564,9 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   private func insertUnpinned(_ item: HistoryItemDecorator) {
-    let sortedItems = sorter.sort(allUnpinnedItems.map(\.item) + [item.item])
-    guard let index = sortedItems.firstIndex(of: item.item) else { return }
+    // A preference change reloads history asynchronously. Use the order of the current array.
+    if allUnpinnedItems.isEmpty { unpinnedOrder = Defaults[.sortBy] }
+    let index = sorter.insertionIndex(of: item.item, in: allUnpinnedItems, by: unpinnedOrder)
     allUnpinnedItems.insert(item, at: index)
   }
 
@@ -578,15 +594,14 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
   }
 
   private func updateUnpinnedShortcuts() {
-    let shortcutItems = unpinnedItems.filter(\.isVisible)
-    for item in shortcutItems {
-      item.shortcuts = []
-    }
-
     var index = 1
-    for item in shortcutItems.prefix(9) {
-      item.shortcuts = KeyShortcut.create(character: String(index))
-      index += 1
+    for item in unpinnedItems where item.isVisible {
+      if index <= 9 {
+        item.shortcuts = KeyShortcut.create(character: String(index))
+        index += 1
+      } else if !item.shortcuts.isEmpty {
+        item.shortcuts = []
+      }
     }
   }
 }

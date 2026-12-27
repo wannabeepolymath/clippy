@@ -40,6 +40,50 @@ extension SharedStateTests {
       #expect(itemDecorator.thumbnailImage == nil)
     }
 
+    @Test("First preview uses the latest content, and later edits invalidate the cache")
+    func previewAfterEditing() async {
+      let decorator = historyItemDecorator("original")
+      let content = decorator.item.contents[0]
+      content.value = Data("before preview".utf8)
+      #expect(decorator.previewText.string == "before preview")
+
+      for text in ["after preview", "updated again"] {
+        content.value = Data(text.utf8)
+        await waitForPreviewInvalidation()
+        #expect(decorator.previewText.string == text)
+      }
+    }
+
+    @Test("Preview notices replacement contents and preserves the editing limit")
+    func previewAfterReplacement() async {
+      let decorator = historyItemDecorator("original")
+      #expect(!decorator.previewText.isTruncated)
+      decorator.item.contents = [
+        HistoryItemContent(type: NSPasteboard.PasteboardType.string.rawValue, value: Data(repeating: 65, count: 10_001))
+      ]
+      await waitForPreviewInvalidation()
+      #expect(decorator.previewText.isTruncated)
+      #expect(decorator.previewText.byteCount == 10_000)
+    }
+
+    @Test("Empty UTF-8 enables editing, malformed UTF-8 does not")
+    func plainTextAvailability() async {
+      let decorator = historyItemDecorator(Data(), .string)
+      decorator.item.title = "fallback"
+      #expect(decorator.hasPlainText)
+      #expect(decorator.previewText.string == "fallback")
+
+      let content = decorator.item.contents[0]
+      content.value = Data([0xFF])
+      await waitForPreviewInvalidation()
+      #expect(!decorator.hasPlainText)
+      #expect(decorator.previewText.string == "fallback")
+      content.value = Data("edited".utf8)
+      await waitForPreviewInvalidation()
+      #expect(decorator.hasPlainText)
+      #expect(decorator.previewText.string == "edited")
+    }
+
     @Test("RTF")
     func rtf() {
       let rtf = NSAttributedString(string: "foo").rtf(
@@ -47,7 +91,9 @@ extension SharedStateTests {
         documentAttributes: [:]
       )
       let itemDecorator = historyItemDecorator(rtf, .rtf)
+      #expect(!itemDecorator.hasPlainText)
       #expect(itemDecorator.title == "foo")
+      #expect(itemDecorator.previewText.string == "foo")
       #expect(itemDecorator.previewImage == nil)
       #expect(itemDecorator.thumbnailImage == nil)
     }
@@ -57,6 +103,7 @@ extension SharedStateTests {
       let html = "<a href='#'>foo</a>".data(using: .utf8)
       let itemDecorator = historyItemDecorator(html, .html)
       #expect(itemDecorator.title == "foo")
+      #expect(itemDecorator.previewText.string == "foo")
       #expect(itemDecorator.previewImage == nil)
       #expect(itemDecorator.thumbnailImage == nil)
     }
@@ -84,7 +131,9 @@ extension SharedStateTests {
     func file(path: String) {
       let url = URL(fileURLWithPath: path)
       let itemDecorator = historyItemDecorator(url)
+      #expect(itemDecorator.hasPlainText)
       #expect(itemDecorator.title == "file://\(path)")
+      #expect(itemDecorator.previewText.string == "file://\(path)")
       #expect(itemDecorator.previewImage == nil)
       #expect(itemDecorator.thumbnailImage == nil)
     }
@@ -110,6 +159,7 @@ extension SharedStateTests {
 
       autoreleasepool {
         let itemDecorator = historyItemDecorator("foo")
+        _ = itemDecorator.previewText
         weakDecorator = itemDecorator
         #expect(weakDecorator != nil)
       }
@@ -130,6 +180,12 @@ extension SharedStateTests {
       #expect(itemDecorator.attributedTitle == expectedTitle)
       itemDecorator.highlight("", [])
       #expect(itemDecorator.attributedTitle == nil)
+    }
+
+    private func waitForPreviewInvalidation() async {
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
     }
 
     private func historyItemDecorator(
@@ -225,5 +281,24 @@ extension SharedStateTests {
 
       return lowerBound..<upperBound
     }
+  }
+}
+
+extension SharedStateTests.HistoryItemDecoratorTests {
+  @Test("Offscreen highlights keep the original match and refresh after another query")
+  func deferredHighlight() throws {
+    let row = historyItemDecorator("alpha beta")
+    row.highlight("beta", [range(from: 6, to: 9, in: row)], style: .underline)
+    row.title = "new"
+    var expected = AttributedString("alpha beta")
+    expected[try #require(expected.range(of: "beta"))].underlineStyle = .single
+    #expect(row.attributedTitle == expected)
+
+    row.highlight("new", [range(from: 0, to: 2, in: row)], style: .italic)
+    var updated = AttributedString("new")
+    updated.font = .italic(.body)()
+    #expect(row.attributedTitle == updated)
+    row.clearHighlight()
+    #expect(row.attributedTitle == nil)
   }
 }

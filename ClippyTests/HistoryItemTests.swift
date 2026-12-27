@@ -34,6 +34,24 @@ private let objectReplacementTitleCases: [(input: String, title: String)] = [
 extension SharedStateTests {
   @MainActor
   struct HistoryItemTests {
+    @Test("Duplicate comparison keeps all file URLs and ignores transient metadata")
+    func duplicateFiles() {
+      let stored = historyItem("original")
+      let incoming = historyItem("original")
+      let fileType = NSPasteboard.PasteboardType.fileURL.rawValue
+      for name in ["one.txt", "two.txt"] {
+        let data = URL(fileURLWithPath: "/tmp/\(name)").dataRepresentation
+        stored.contents.append(HistoryItemContent(type: fileType, value: data))
+        incoming.contents.append(HistoryItemContent(type: fileType, value: data))
+      }
+      incoming.contents.append(HistoryItemContent(type: NSPasteboard.PasteboardType.source.rawValue))
+      #expect(stored.supersedes(incoming.comparableContents))
+      incoming.contents.append(HistoryItemContent(type: fileType, value: nil))
+      #expect(!stored.supersedes(incoming.comparableContents))
+      stored.contents.append(HistoryItemContent(type: fileType, value: nil))
+      #expect(stored.supersedes(incoming.comparableContents))
+    }
+
     @Test("Sorted pins place letters before symbols")
     func sortedPinsPlacesLettersBeforeSymbols() {
       #expect(

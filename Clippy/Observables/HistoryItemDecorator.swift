@@ -1,4 +1,4 @@
-import AppKit.NSWorkspace
+import AppKit
 import Defaults
 import Foundation
 import Observation
@@ -18,7 +18,8 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
   let id = UUID()
 
   var title: String = ""
-  var attributedTitle: AttributedString?
+  private var match: TitleMatch?
+  var attributedTitle: AttributedString? { match?.attributedTitle }
 
   var isVisible: Bool = true
   var selectionIndex: Int = -1
@@ -43,15 +44,38 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
 
   var hasImage: Bool { item.image != nil }
   var hasFileURLs: Bool { !item.fileURLs.isEmpty }
-  var hasPlainText: Bool { item.text != nil }
+  var hasPlainText: Bool { preview.hasPlainText ?? (item.text != nil) }
   var hasRichText: Bool { item.rtf != nil || item.html != nil }
 
   var previewImageGenerationTask: Task<(), Error>?
   var thumbnailImageGenerationTask: Task<(), Error>?
   var previewImage: NSImage?
-  private(set) var previewText = SizedString("")
   var thumbnailImage: NSImage?
   var applicationImage: ApplicationImage
+
+  private typealias Preview = (text: SizedString, hasPlainText: Bool?)
+  @ObservationIgnored private var cachedPreview: Preview?
+
+  var previewText: SizedString { preview.text }
+
+  private var preview: Preview {
+    access(keyPath: \.preview)
+    if let cachedPreview { return cachedPreview }
+
+    let result = withObservationTracking {
+      let source = item.previewSource
+      return (SizedString(source.string, maxParagraphBytes: Self.previewMaxParagraphSize), source.hasPlainText)
+    } onChange: { [weak self] in
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.withMutation(keyPath: \.preview) {
+          self.cachedPreview = nil
+        }
+      }
+    }
+    cachedPreview = result
+    return result
+  }
 
   @ObservationIgnored
   private(set) lazy var imageSize: String? = item.imageData.map {
@@ -65,10 +89,11 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
   var isUnpinned: Bool { item.pin == nil }
 
   func hash(into hasher: inout Hasher) {
-    // We need to hash title and attributedTitle, so SwiftUI knows it needs to update the view if they chage
+    // Include the highlight inputs without formatting offscreen rows.
     hasher.combine(id)
     hasher.combine(title)
-    hasher.combine(attributedTitle)
+    hasher.combine(match?.ranges)
+    hasher.combine(match?.style)
   }
 
   private(set) var item: HistoryItem
@@ -121,7 +146,12 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
 
     synchronizeItemPin()
     synchronizeItemTitle()
-    synchronizeItemText()
+    // Keep AppKit's rich-text import out of SwiftUI view evaluation.
+    if item.contents.contains(where: {
+      $0.type == NSPasteboard.PasteboardType.rtf.rawValue || $0.type == NSPasteboard.PasteboardType.html.rawValue
+    }) {
+      _ = previewText
+    }
   }
 
   @MainActor
@@ -199,31 +229,18 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
     generateThumbnailImage()
   }
 
-  func highlight(_ query: String, _ ranges: [Range<String.Index>]) {
+  func highlight(_ query: String, _ ranges: [Range<String.Index>], style: HighlightMatch = Defaults[.highlightMatch]) {
     guard !query.isEmpty, !title.isEmpty else {
-      attributedTitle = nil
+      clearHighlight()
       return
     }
 
-    var attributedString = AttributedString(title.shortened(to: 500))
-    for range in ranges {
-      if let lowerBound = AttributedString.Index(range.lowerBound, within: attributedString),
-         let upperBound = AttributedString.Index(range.upperBound, within: attributedString) {
-        switch Defaults[.highlightMatch] {
-        case .bold:
-          attributedString[lowerBound..<upperBound].font = .bold(.body)()
-        case .italic:
-          attributedString[lowerBound..<upperBound].font = .italic(.body)()
-        case .underline:
-          attributedString[lowerBound..<upperBound].underlineStyle = .single
-        default:
-          attributedString[lowerBound..<upperBound].backgroundColor = .findHighlightColor
-          attributedString[lowerBound..<upperBound].foregroundColor = .black
-        }
-      }
-    }
+    match = TitleMatch(title: title, ranges: ranges, style: style)
+  }
 
-    attributedTitle = attributedString
+  func clearHighlight() {
+    guard match != nil else { return }
+    match = nil
   }
 
   private func synchronizeItemPin() {
@@ -253,14 +270,38 @@ class HistoryItemDecorator: Identifiable, Hashable, HasVisibility {
       }
     }
   }
+}
 
-  private func synchronizeItemText() {
-    previewText = withObservationTracking {
-      SizedString(item.previewableText, maxParagraphBytes: Self.previewMaxParagraphSize)
-    } onChange: { [weak self] in
-      DispatchQueue.main.async { [weak self] in
-        self?.synchronizeItemText()
+private final class TitleMatch {
+  let title: String
+  let ranges: [Range<String.Index>]
+  let style: HighlightMatch
+
+  init(title: String, ranges: [Range<String.Index>], style: HighlightMatch) {
+    self.title = title
+    self.ranges = ranges
+    self.style = style
+  }
+
+  lazy var attributedTitle: AttributedString = {
+    var attributedString = AttributedString(title.shortened(to: 500))
+    for range in ranges {
+      if let lowerBound = AttributedString.Index(range.lowerBound, within: attributedString),
+         let upperBound = AttributedString.Index(range.upperBound, within: attributedString) {
+        switch style {
+        case .bold:
+          attributedString[lowerBound..<upperBound].font = .bold(.body)()
+        case .italic:
+          attributedString[lowerBound..<upperBound].font = .italic(.body)()
+        case .underline:
+          attributedString[lowerBound..<upperBound].underlineStyle = .single
+        default:
+          attributedString[lowerBound..<upperBound].backgroundColor = .findHighlightColor
+          attributedString[lowerBound..<upperBound].foregroundColor = .black
+        }
       }
     }
-  }
+
+    return attributedString
+  }()
 }

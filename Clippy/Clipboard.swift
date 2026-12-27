@@ -198,7 +198,7 @@ class Clipboard {
     var contents = [HistoryItemContent]()
     pasteboard.pasteboardItems?.forEach({ item in
       var types = Set(item.types)
-      if types.contains(.string) && isEmptyString(item) && !richText(item) {
+      if types.contains(.string) && Self.isEmptyString(item.string(forType: .string)) && !richText(item) {
         return
       }
 
@@ -271,12 +271,17 @@ class Clipboard {
     return false
   }
 
-  private func isEmptyString(_ item: NSPasteboardItem) -> Bool {
-    guard let string = item.string(forType: .string) else {
+  static func isEmptyString(_ string: String?) -> Bool {
+    guard let string else {
       return true
     }
 
-    return string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    // Avoid copying an entire document just to trim its trailing newline.
+    let whitespace = CharacterSet.whitespacesAndNewlines
+    if let first = string.unicodeScalars.first, !whitespace.contains(first) {
+      return false
+    }
+    return string.trimmingCharacters(in: whitespace).isEmpty
   }
 
   private func richText(_ item: NSPasteboardItem) -> Bool {

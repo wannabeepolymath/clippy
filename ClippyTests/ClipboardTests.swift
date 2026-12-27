@@ -323,3 +323,19 @@ extension SharedStateTests {
   }
   // swiftlint:enable type_body_length
 }
+
+@MainActor
+struct ClipboardWhitespaceTests {
+  @Test("Empty and Unicode whitespace-only copies are blank")
+  func blankText() {
+    #expect(Clipboard.isEmptyString(nil))
+    #expect(Clipboard.isEmptyString(""))
+    #expect(Clipboard.isEmptyString("\u{200B}\t\n"))
+    #expect(Clipboard.isEmptyString("\u{a0}\u{2028}"))
+  }
+
+  @Test("A trailing newline does not make text blank", arguments: ["log entry\n", "🌍\n", " \u{301}\n"])
+  func paddedText(_ text: String) {
+    #expect(!Clipboard.isEmptyString(text))
+  }
+}

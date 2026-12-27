@@ -53,6 +53,21 @@ class Sorter {
     }
   }
 
+  // Inserting after equal keys matches appending the item before a stable sort.
+  func insertionIndex(of item: HistoryItem, in sorted: [HistoryItemDecorator], by order: By) -> Int {
+    var lower = 0
+    var upper = sorted.count
+    while lower < upper {
+      let middle = lower + (upper - lower) / 2
+      if bySortingAlgorithm(item, sorted[middle].item, order) {
+        upper = middle
+      } else {
+        lower = middle + 1
+      }
+    }
+    return lower
+  }
+
   private func bySortingAlgorithm(_ lhs: HistoryItem, _ rhs: HistoryItem, _ by: By) -> Bool {
     switch by {
     case .firstCopiedAt:

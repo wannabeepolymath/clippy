@@ -11,6 +11,10 @@ extension String {
 extension String.UTF8View {
   nonisolated func shortened(maxParagraphBytes: Int) -> SubSequence {
     let limit = Swift.max(0, maxParagraphBytes)
+    if fitsParagraphLimit(limit) {
+      return self[startIndex..<endIndex]
+    }
+
     var cursor = startIndex
     var paragraphBytes = 0
 
@@ -33,6 +37,24 @@ extension String.UTF8View {
     }
 
     return self[startIndex..<endIndex]
+  }
+
+  // If every full half-limit block contains LF or CR, no paragraph can span more
+  // than two blocks. Otherwise let the exact scan handle all line separators.
+  private nonisolated func fitsParagraphLimit(_ limit: Int) -> Bool {
+    withContiguousStorageIfAvailable { bytes in
+      guard bytes.count > limit else { return true }
+      let block = limit / 2
+      guard block > 0 else { return false }
+
+      var start = 0
+      while start <= bytes.count - block {
+        let chunk = bytes[start..<(start + block)]
+        guard chunk.contains(0x0A) || chunk.contains(0x0D) else { return false }
+        start += block
+      }
+      return true
+    } ?? false
   }
 
   private nonisolated func indexAfterLineBreak(at start: Index) -> Index? {

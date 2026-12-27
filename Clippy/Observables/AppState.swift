@@ -30,8 +30,10 @@ class AppState: Sendable {
     }
   }
 
+  var showRecentCopyInMenuBar = Defaults[.showRecentCopyInMenuBar]
   var menuIconText: String {
-    var title = history.firstUnpinnedItem?.text.shortened(to: 100)
+    guard showRecentCopyInMenuBar else { return "" }
+    var title = history.firstUnpinnedItem?.previewText.string.shortened(to: 100)
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     title.unicodeScalars.removeAll(where: CharacterSet.newlines.contains)
     return title.shortened(to: 20)
