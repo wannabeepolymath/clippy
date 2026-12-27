@@ -182,12 +182,11 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     let duplicate = findSimilarItem(incoming)
     let modified = isModified(incoming)
     let existing = duplicate?.item ?? modified
-    var replacedPinnedItem: HistoryItemDecorator?
+    var previous = duplicate
     if let existing {
-      if let decorator = duplicate ?? firstStoredItem(where: { $0.item == existing }) {
-        cleanup(decorator)
-        allUnpinnedItems.removeAll { $0 == decorator }
-        if decorator.isPinned { replacedPinnedItem = decorator }
+      previous = duplicate ?? firstStoredItem(where: { $0.item == existing })
+      if let previous {
+        allUnpinnedItems.removeAll { $0 == previous }
       }
       sessionLog.removeValues { $0 === existing }
     }
@@ -200,13 +199,17 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
       item = existing
       item.lastCopiedAt = incoming.lastCopiedAt
       item.numberOfCopies += incoming.numberOfCopies
-      if item.fromClippy { item.application = incoming.application }
+      if item.fromClippy {
+        item.application = incoming.application
+        previous?.applicationImage = ApplicationImageCache.shared.getImage(item: item)
+      }
     } else {
       item = incoming
       if #available(macOS 15.0, *) {
         Storage.shared.context.insert(item)
       }
       if let existing {
+        if let previous { cleanup(previous) }
         if modified == nil { transferContents(from: existing, to: item) }
         item.firstCopiedAt = existing.firstCopiedAt
         item.numberOfCopies += existing.numberOfCopies
@@ -225,23 +228,29 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
     limitHistorySize(to: item.pin == nil ? Defaults[.size] - 1 : Defaults[.size])
     saveChanges()
     sessionLog[Clipboard.shared.changeCount] = item
-    return (item, replacedPinnedItem)
+    return (item, previous)
   }
 
   @discardableResult
   @MainActor
   func add(_ incoming: HistoryItem) -> HistoryItemDecorator {
-    let (item, replacedPinnedItem) = store(incoming)
+    let (item, previous) = store(incoming)
+    // The navigator and multi-selection hold the row itself. Keep its identity
+    // when a repeat copy only changes metadata on the same model.
     let itemDecorator: HistoryItemDecorator
+    if let previous, previous.item === item {
+      itemDecorator = previous
+    } else {
+      itemDecorator = HistoryItemDecorator(item)
+    }
     if let pin = item.pin {
-      itemDecorator = HistoryItemDecorator(item, shortcuts: KeyShortcut.create(character: pin))
-      if let replacedPinnedItem {
-        pinManager.replace(replacedPinnedItem, with: itemDecorator)
+      itemDecorator.shortcuts = KeyShortcut.create(character: pin)
+      if let previous {
+        pinManager.replace(previous, with: itemDecorator)
       } else {
         pinManager.add(itemDecorator)
       }
     } else {
-      itemDecorator = HistoryItemDecorator(item)
       insertUnpinned(itemDecorator)
     }
 
