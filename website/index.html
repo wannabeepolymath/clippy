@@ -9,7 +9,7 @@
   <link rel="icon" href="assets/clip.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <script src="script.js" defer></script>
-  <noscript><style>.field { display: none; }</style></noscript>
+  <noscript><style>.field, #demo-keys { display: none; }</style></noscript>
 </head>
 <body>
 <svg hidden>
@@ -61,7 +61,7 @@
         <div class="panel" role="group" aria-label="Clippy demo with sample clips">
           <div class="field">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 16l5 5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>
-            <input type="text" id="query" placeholder="Search “git” or “milk”" aria-label="Search the sample clips" role="combobox" aria-expanded="true" aria-controls="clips" aria-autocomplete="list" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <input type="text" id="query" placeholder="Search “git” or “milk”" aria-label="Search the sample clips" aria-describedby="demo-keys" role="combobox" aria-expanded="true" aria-controls="clips" aria-autocomplete="list" autocomplete="off" autocapitalize="off" spellcheck="false">
             <button type="button" class="clear" data-reset aria-label="Clear search" hidden>×</button>
           </div>
           <ul id="clips" role="listbox" aria-label="Sample clips">
@@ -73,7 +73,10 @@
             <li class="row" id="clip-6" role="option" aria-selected="false" style="--x:90px;--y:210px;--r:15deg"><span class="name">On my way, save me a seat!</span><i>⌘6</i></li>
           </ul>
           <div class="empty" hidden><b>No clip by that name</b><button type="button" data-reset>Show all clips</button></div>
-          <p class="status" role="status">Sample clips. Your clipboard stays untouched.</p>
+          <div class="demo-note">
+            <p id="demo-keys">Use the arrow keys and Return here. ⌘1–⌘6 work in the Mac app.</p>
+            <p class="status" role="status">Sample clips. Your clipboard stays untouched.</p>
+          </div>
         </div>
         <img class="finder" src="assets/search.webp" width="800" height="800" loading="lazy" alt="The clipboard character peering through a magnifying glass">
       </div>
