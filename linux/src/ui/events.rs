@@ -68,6 +68,11 @@ fn check(test: impl FnOnce(&Popup, Log)) {
     if !gdk::Display::default().unwrap().backend().is_x11() {
         return;
     }
+    // This test changes the X server keyboard layout and sends real input.
+    assert!(
+        std::env::var("XAUTHORITY").is_ok_and(|path| path.contains("/xvfb-run.")),
+        "use linux/dev/headless x11"
+    );
     let app = application();
     let actions = Log::default();
     let log = actions.clone();

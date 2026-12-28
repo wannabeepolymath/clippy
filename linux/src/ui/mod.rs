@@ -274,15 +274,6 @@ impl Inner {
                     (ui.emit)(FOOTER[index].3.clone());
                 }
             ));
-            let motion = gtk::EventControllerMotion::new();
-            motion.connect_motion(glib::clone!(
-                #[weak(rename_to = ui)]
-                self,
-                move |_, _, _| {
-                    ui.highlight(ui.count() + index as u32, false);
-                }
-            ));
-            button.add_controller(motion);
         }
         self.pins.connect(self, true);
         self.history.connect(self, false);
@@ -367,6 +358,8 @@ impl Inner {
     fn highlight(&self, position: u32, scroll: bool) {
         if let Some(old) = self.footer_selection.take() {
             self.buttons[old].remove_css_class("current");
+            self.search
+                .reset_relation(gtk::AccessibleRelation::ActiveDescendant);
         }
         self.pins.select(position, scroll);
         self.history
@@ -376,6 +369,10 @@ impl Inner {
             if let Some(button) = self.buttons.get(index) {
                 self.footer_selection.set(Some(index));
                 button.add_css_class("current");
+                self.search
+                    .update_relation(&[gtk::accessible::Relation::ActiveDescendant(
+                        button.upcast_ref(),
+                    )]);
             }
         }
     }
@@ -391,9 +388,9 @@ impl Inner {
     fn activate(&self, position: u32, mode: SelectMode) {
         if let Some(id) = self.row_id(position) {
             (self.emit)(Action::Select { id, mode });
-        } else if let Some(index) = position.checked_sub(self.count()) {
-            if let Some(button) = self.buttons.get(index as usize) {
-                button.emit_clicked();
+        } else if mode == SelectMode::Default {
+            if let Some(index) = self.footer_selection.get() {
+                self.buttons[index].emit_clicked();
             }
         }
     }
