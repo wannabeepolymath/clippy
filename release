@@ -163,20 +163,20 @@ verify_app() {
   [[ $(plutil -extract CFBundleIdentifier raw "$info") == "$bundle" &&
      $(plutil -extract CFBundleShortVersionString raw "$info") == "$version" &&
      $(plutil -extract CFBundleVersion raw "$info") == "$build" ]] || die 'Built app identity or version mismatch.'
-  # Some Xcode versions parse a second -verify_arch argument as another input file.
+  codesign --verify --deep --strict --verbose=2 "$1"
+  # lipo accepts one slice here, and codesign -d otherwise shows only the host slice.
   for arch in arm64 x86_64; do
     lipo "$1/Contents/MacOS/Clippy" -verify_arch "$arch" || die "Clippy failed the $arch architecture check."
+    signature=$(codesign -d --arch "$arch" --verbose=4 "$1" 2>&1)
+    grep -Fxq "TeamIdentifier=$team" <<< "$signature" && grep -q '^Authority=Developer ID Application:' <<< "$signature" &&
+      grep -q 'flags=.*runtime' <<< "$signature" && grep -q '^Timestamp=' <<< "$signature" ||
+      die "Expected a timestamped Developer ID signature with hardened runtime for $arch."
+    codesign -d --arch "$arch" --entitlements - --xml "$1" 2>/dev/null | plutil -convert json -o - - |
+      jq -e '."com.apple.security.app-sandbox" == true and
+        (."com.apple.security.get-task-allow" != true) and
+        (."com.apple.security.cs.disable-library-validation" != true)' >/dev/null ||
+      die "Unexpected distribution entitlements for $arch."
   done
-  codesign --verify --deep --strict --verbose=2 "$1"
-  signature=$(codesign -d --verbose=4 "$1" 2>&1)
-  grep -Fxq "TeamIdentifier=$team" <<< "$signature" && grep -q '^Authority=Developer ID Application:' <<< "$signature" &&
-    grep -q 'flags=.*runtime' <<< "$signature" && grep -q '^Timestamp=' <<< "$signature" ||
-    die 'Expected a timestamped Developer ID signature with hardened runtime.'
-  codesign -d --entitlements - --xml "$1" 2>/dev/null | plutil -convert json -o - - |
-    jq -e '."com.apple.security.app-sandbox" == true and
-      (."com.apple.security.get-task-allow" != true) and
-      (."com.apple.security.cs.disable-library-validation" != true)' >/dev/null ||
-    die 'Unexpected distribution entitlements.'
 }
 notarize() {
   local result
