@@ -246,6 +246,7 @@ fn login_preserves_foreign_files_and_repairs_ours() {
         let path = glib::user_config_dir().join("autostart/clippy.desktop");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let foreign = "[Desktop Entry]\nHidden=true\nExec=/bin/true\n";
+        assert!(!path.exists());
         fs::write(&path, foreign).unwrap();
         let reopen = || {
             stack.set_visible_child_name(PAGES[1]);

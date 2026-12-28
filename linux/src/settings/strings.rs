@@ -67,3 +67,5 @@ pub fn pattern_error(reason: &str) -> String {
 
 pub const BUILTIN: &str = "Clippy already ignores this content type.";
 pub const NULL_ROW: &str = "Contains a null character (␀). Remove this row to replace it.";
+pub const LOGIN_CONFLICT: &str =
+    "Move the existing clippy.desktop file out of the autostart folder first.";
