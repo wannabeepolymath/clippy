@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clippy, clipboard history for your Mac</title>
+  <meta name="description" content="Clippy remembers the text, links, and images you copy on your Mac. Open source, for macOS 14 or later.">
+  <meta name="theme-color" content="#ffdc4a">
+  <link rel="icon" href="assets/clip.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="script.js" defer></script>
+  <noscript><style>.field { display: none; }</style></noscript>
+</head>
+<body>
+<svg hidden>
+  <symbol id="star" viewBox="0 0 100 100"><path d="M50 3v94M9 26.5l82 47M9 73.5l82-47" stroke="currentColor" stroke-width="27"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12" fill="none" stroke="currentColor" stroke-width="3.5"/></symbol>
+  <symbol id="apple" viewBox="0 0 24 24"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
+</svg>
+<a class="skip" href="#how">Skip to how it works</a>
+<main>
+  <section class="hero" id="top" data-scene="exit">
+    <header class="wrap">
+      <a class="brand" href="#top"><img src="assets/clip.svg" alt="" width="40" height="40">Clippy</a>
+      <nav aria-label="Main"><a href="#how">How it works</a><a href="#shortcuts">Shortcuts</a><a href="#faq">FAQ</a></nav>
+      <a class="github" href="https://github.com/wannabeepolymath/clippy"><svg><use href="#github"/></svg>GitHub<svg><use href="#arrow"/></svg></a>
+    </header>
+    <div class="poster wrap">
+      <div>
+        <h1><span class="line"><span>Copy now.</span></span> <span class="line"><span>Paste later.</span></span></h1>
+        <p class="lede">Clippy remembers the text, links, and images you copy on your Mac.</p>
+        <p class="action"><a class="btn" href="#get"><svg><use href="#apple"/></svg>Get Clippy</a> macOS 14+</p>
+      </div>
+      <div class="runner"><img src="assets/run.webp" width="1254" height="1254" fetchpriority="high" alt="A grinning clipboard in red sneakers, running with papers flying behind it"></div>
+    </div>
+    <div class="tape">
+      <div class="track">
+        <ul aria-label="Things Clippy keeps">
+          <li>Text<svg><use href="#star"/></svg></li><li>Links<svg><use href="#star"/></svg></li><li>Screenshots<svg><use href="#star"/></svg></li>
+          <li>Code<svg><use href="#star"/></svg></li><li>Colors<svg><use href="#star"/></svg></li><li>Files<svg><use href="#star"/></svg></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="how" data-scene="through" aria-labelledby="how-title">
+    <span class="anchor" id="how"></span>
+    <div class="stage wrap">
+      <div>
+        <h2 id="how-title" data-in><span class="line"><span>How it</span></span> <span class="line"><span>works</span></span></h2>
+        <ol class="steps" data-in>
+          <li style="--n:0"><span class="keys" role="img" aria-label="Command C"><kbd data-key="Meta">⌘</kbd><kbd data-key="KeyC">C</kbd></span>Copy as usual</li>
+          <li style="--n:1"><span class="keys" role="img" aria-label="Shift Command C"><kbd data-key="Shift">⇧</kbd><kbd data-key="Meta">⌘</kbd><kbd data-key="KeyC">C</kbd></span>Open your history</li>
+          <li style="--n:2"><span class="keys" role="img" aria-label="Return"><kbd data-key="Enter">↩</kbd></span>Pick your clip</li>
+          <li style="--n:3"><span class="keys" role="img" aria-label="Command V"><kbd data-key="Meta">⌘</kbd><kbd data-key="KeyV">V</kbd></span>Paste it anywhere</li>
+        </ol>
+      </div>
+      <div class="desk">
+        <div class="menubar" aria-hidden="true"><svg><use href="#apple"/></svg><b>Notes</b><span>File</span><span>Edit</span><img src="assets/clip.svg" alt="" width="20" height="20"><span>9:41</span></div>
+        <div class="panel" role="group" aria-label="Clippy demo with sample clips">
+          <div class="field">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 16l5 5M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>
+            <input type="text" id="query" placeholder="Search “link” or “color”" aria-label="Search the sample clips" role="combobox" aria-expanded="true" aria-controls="clips" aria-autocomplete="list" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button type="button" class="clear" data-reset aria-label="Clear search" hidden>×</button>
+          </div>
+          <ul id="clips" role="listbox" aria-label="Sample clips">
+            <li class="row" id="clip-1" role="option" aria-selected="true" data-tags="link url web" style="--x:-190px;--y:-210px;--r:-16deg"><span class="name">github.com/wannabeepolymath/clippy</span><i>⌘1</i></li>
+            <li class="row" id="clip-2" role="option" aria-selected="false" data-tags="image photo picture screenshot" style="--x:130px;--y:-190px;--r:13deg"><img src="assets/run.webp" alt="" width="34" height="34"><span class="name">Running clipboard</span><i>⌘2</i></li>
+            <li class="row" id="clip-3" role="option" aria-selected="false" data-tags="code snippet terminal" style="--x:-280px;--y:-20px;--r:9deg"><span class="name">git commit -m "Ship it"</span><i>⌘3</i></li>
+            <li class="row" id="clip-4" role="option" aria-selected="false" data-tags="color colour hex red orange" style="--x:150px;--y:70px;--r:-11deg"><span class="swatch"></span><span class="name">#FE4410</span><i>⌘4</i></li>
+            <li class="row" id="clip-5" role="option" aria-selected="false" data-tags="note text list" style="--x:-230px;--y:150px;--r:-8deg"><span class="name">Oat milk, lemons, good coffee</span><i>⌘5</i></li>
+            <li class="row" id="clip-6" role="option" aria-selected="false" data-tags="text reply message" style="--x:90px;--y:210px;--r:15deg"><span class="name">On my way, save me a seat!</span><i>⌘6</i></li>
+          </ul>
+          <div class="empty" hidden><b>No clip by that name</b><button type="button" data-reset>Show all clips</button></div>
+          <p class="status" role="status">Sample clips. Your clipboard stays untouched.</p>
+        </div>
+        <img class="finder" src="assets/search.webp" width="800" height="800" loading="lazy" alt="The clipboard character peering through a magnifying glass">
+      </div>
+    </div>
+  </section>
+
+  <section class="shortcuts wipe wrap" id="shortcuts" data-scene="rise" aria-labelledby="shortcuts-title">
+    <h2 id="shortcuts-title" data-in><span class="line"><span>Shortcuts</span></span></h2>
+    <ul class="list">
+      <li data-in><span class="name">Open Clippy</span><span class="keys" role="img" aria-label="Shift Command C"><kbd data-key="Shift">⇧</kbd><kbd data-key="Meta">⌘</kbd><kbd data-key="KeyC">C</kbd></span></li>
+      <li data-in><span class="name">Copy the selected clip</span><span class="keys" role="img" aria-label="Return"><kbd data-key="Enter">↩</kbd></span></li>
+      <li data-in><span class="name">Paste it directly</span><span class="keys" role="img" aria-label="Option Return"><kbd data-key="Alt">⌥</kbd><kbd data-key="Enter">↩</kbd></span></li>
+      <li data-in><span class="name">Paste as plain text</span><span class="keys" role="img" aria-label="Option Shift Return"><kbd data-key="Alt">⌥</kbd><kbd data-key="Shift">⇧</kbd><kbd data-key="Enter">↩</kbd></span></li>
+      <li data-in><span class="name">Preview a clip</span><span class="keys" role="img" aria-label="Control Space"><kbd data-key="Control">⌃</kbd><kbd data-key="Space" class="wide">Space</kbd></span></li>
+      <li data-in><span class="name">Pin or unpin</span><span class="keys" role="img" aria-label="Option P"><kbd data-key="Alt">⌥</kbd><kbd data-key="KeyP">P</kbd></span></li>
+      <li data-in><span class="name">Delete a clip</span><span class="keys" role="img" aria-label="Option Delete"><kbd data-key="Alt">⌥</kbd><kbd data-key="Backspace">⌫</kbd></span></li>
+      <li data-in><span class="name">Clear history, keep pins</span><span class="keys" role="img" aria-label="Option Command Delete"><kbd data-key="Alt">⌥</kbd><kbd data-key="Meta">⌘</kbd><kbd data-key="Backspace">⌫</kbd></span></li>
+    </ul>
+    <p class="aside">These are the defaults. Pick your own opening shortcut in Preferences, under General.</p>
+  </section>
+
+  <section class="faq wrap" id="faq" data-scene="rise" aria-labelledby="faq-title">
+    <div class="ask">
+      <h2 id="faq-title" data-in><span class="line"><span>Questions,</span></span> <span class="line"><span>answered.</span></span></h2>
+      <p>See more <a href="https://github.com/wannabeepolymath/clippy#readme">tips and settings on GitHub</a>.</p>
+    </div>
+    <div class="answers">
+      <details data-in open><summary>Can I keep something out of my history?</summary><p>Yes. Hold Option and Shift and click the menu bar icon to skip your next copy. Hold Option and click to pause, then do it again to resume. You can also exclude apps or text patterns in Preferences, under Ignore.</p></details>
+      <details data-in><summary>What about passwords?</summary><p>Clippy skips items marked as transient, concealed, or automatically generated. Each app decides which markers it attaches, so add any app you want left out to the ignore list.</p></details>
+      <details data-in><summary>What do pins do?</summary><p>Pin a clip with Option P and it stays when you clear unpinned items. It suits project links and replies you send often. Clearing everything removes pins too.</p></details>
+      <details data-in><summary>Why does Return copy without pasting?</summary><p>That is the default. Press Option Return to paste once, or turn on Paste automatically in Preferences, under General. If pasting still fails, allow Clippy in System Settings, under Privacy &amp; Security, Accessibility.</p></details>
+      <details data-in><summary>What if my shortcut is already taken?</summary><p>Choose another one in Preferences, under General, Open. You can also reassign the other action in the Mac’s own Keyboard Shortcuts settings.</p></details>
+      <details data-in><summary>Will it run on my Mac?</summary><p>You need macOS 14 Sonoma or later. There is no packaged download yet, so you also need Xcode to run Clippy from source.</p></details>
+    </div>
+  </section>
+
+  <section class="get wipe wrap" id="get" data-scene="rise" aria-labelledby="get-title">
+    <h2 id="get-title" data-in><span class="line"><span>Get Clippy</span></span></h2>
+    <div class="install">
+      <ol data-in>
+        <li>Clone the repository and open <b>Clippy.xcodeproj</b> in Xcode.</li>
+        <li>Choose the <b>Clippy</b> scheme and <b>My Mac</b>.</li>
+        <li>Press <span class="keys" role="img" aria-label="Command R"><kbd data-key="Meta">⌘</kbd><kbd data-key="KeyR">R</kbd></span> and look for Clippy in your menu bar.</li>
+      </ol>
+      <p class="action"><a class="btn" href="https://github.com/wannabeepolymath/clippy"><svg><use href="#github"/></svg>Get source on GitHub</a> macOS 14+ and Xcode</p>
+    </div>
+    <div class="peek"><img src="assets/peek.webp" width="1000" height="667" loading="lazy" alt="The clipboard character winking over the edge of the page"></div>
+  </section>
+</main>
+<footer class="wrap">
+  <strong>Clippy</strong>
+  <a href="https://github.com/wannabeepolymath/clippy">Source on GitHub</a>
+  <a href="#top">Back to top</a>
+</footer>
+</body>
+</html>
