@@ -28,11 +28,9 @@ impl Session {
         let wayland = env::var("WLR_BACKENDS").as_deref() == Ok("headless");
         if !wayland && !env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
             // Test harness capture hides eprintln! for successful tests.
-            writeln!(
-                std::io::stderr(),
-                "SKIPPED: requires linux/dev/headless wayland or x11"
-            )
-            .unwrap();
+            std::io::stderr()
+                .write_all(b"SKIPPED: requires linux/dev/headless wayland or x11\n")
+                .unwrap();
             return None;
         }
         static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -760,9 +758,18 @@ fn busy_main_loop_bounds_pending_copies() {
         *filler.last_mut().unwrap() = b'\n';
         write.write_all(&filler).unwrap();
         drop(write);
+        // A new xclip owner can cancel an in-flight X11 transfer under load.
+        let (tx, settled) = channel();
+        let source = Clipboard::connect(move |_| {
+            let _ = tx.send(());
+        })
+        .unwrap();
         for i in 0..12 {
-            s.copy(&format!("pending {i}"));
-            thread::sleep(Duration::from_millis(40));
+            source
+                .set(vec![(TEXT.into(), format!("pending {i}").into_bytes())])
+                .unwrap();
+            settled.recv_timeout(TIMEOUT).unwrap();
+            thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(lines.next().unwrap().len(), filler.len() - 1);
         s.invoke(&["quit"]);
