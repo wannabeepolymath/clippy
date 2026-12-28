@@ -40,6 +40,15 @@ In **Preferences → General**, you can change the opening shortcut, choose a se
 
 Clippy skips items marked as transient, concealed, or automatically generated. Apps decide which markers to attach. To check what an app sends, copy a harmless sample and inspect it with [Pasteboard Viewer](https://github.com/sindresorhus/Pasteboard-Viewer). Add the relevant type to the ignore list.
 
+## Performance improvements
+
+- **Large clips.** Clippy skips unnecessary trimming, paragraph scans, and text decoding.
+- **Repeat copies.** Clippy prepares each clip once for duplicate checks and reuses matching rows when possible on macOS 15 and later.
+- **History.** Clippy preloads content for small histories, inserts clips without re-sorting the list, and saves merges and removals together.
+- **Search.** Clippy responds to the first keystroke immediately, groups rapid follow-ups, and restores shortcuts in one pass when you clear the search.
+- **Previews.** Clippy caches text previews and formats search highlights on demand.
+- **Menu bar.** Clippy skips hidden labels and avoids redrawing unchanged icons.
+
 ## Terminal settings
 
 To pause history during a script, run the first command before copying and the second when you want Clippy to resume.
