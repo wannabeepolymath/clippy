@@ -129,7 +129,6 @@ details p { max-width: 38em; padding: 0 24px 26px; }
 .get ol { display: grid; gap: 14px; padding-left: 1.2em; list-style: decimal; font-size: clamp(21px, 1.9 * var(--u), 28px); font-weight: 600; letter-spacing: -.025em; line-height: 1.35; }
 .get li::marker { font-weight: 1000; }
 .get li b { font-weight: 900; }
-.get kbd { font-size: .85em; }
 .get .action { margin-top: 32px; }
 .peek { align-self: end; overflow: clip; }
 .peek img { width: 100%; transform: translateY(calc(clamp(0, (var(--up) - var(--p)) / .3, 1) * 100%)); }
