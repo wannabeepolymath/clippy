@@ -20,6 +20,9 @@ pub enum Backend {
     X11Test,
 }
 
+/// Keep one handle per session. Call both `connect` and `paste` off the UI
+/// thread: either may block waiting for a display server reply. Wayland uses
+/// the first seat and requires WAYLAND_DISPLAY even with an inherited socket.
 pub struct Paster(Connection);
 
 enum Connection {
