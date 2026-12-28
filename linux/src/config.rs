@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
     #[serde(flatten)]
@@ -17,7 +17,7 @@ pub struct Config {
     pub linux: Linux,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Linux {
     pub remove_formatting_by_default: bool,
@@ -50,20 +50,70 @@ fn path() -> PathBuf {
 }
 
 pub fn read() -> Config {
-    let file = path();
-    let error = match fs::read_to_string(&file) {
+    let (config, reason) = read_with_reason();
+    if let Some(error) = reason {
+        eprintln!(
+            "Clippy: cannot read {}: {error}. Using defaults.",
+            path().display()
+        );
+    }
+    config
+}
+
+/// Keep a parse failure available for the preferences notice.
+pub fn read_with_reason() -> (Config, Option<String>) {
+    match fs::read_to_string(path()) {
         Ok(text) => match toml::from_str(&text) {
-            Ok(config) => return config,
-            Err(error) => error.to_string(),
+            Ok(config) => (config, None),
+            Err(error) => (Config::default(), Some(error.message().into())),
         },
-        Err(e) if e.kind() == ErrorKind::NotFound => return Config::default(),
-        Err(e) => e.to_string(),
+        Err(e) if e.kind() == ErrorKind::NotFound => (Config::default(), None),
+        Err(e) => (Config::default(), Some(e.to_string())),
+    }
+}
+
+// The binary still compiles config separately until Preferences is wired up.
+#[allow(dead_code)]
+pub fn save(config: &Config) -> Result<()> {
+    save_to(&path(), config)
+}
+
+fn save_to(file: &Path, config: &Config) -> Result<()> {
+    let dir = file.parent().expect("config directory");
+    private_dir(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    let defaults = toml::Table::try_from(Config::default())?;
+    let mut values = toml::Table::try_from(config)?;
+    values.retain(|key, value| defaults.get(key) != Some(value));
+    let text = toml::to_string_pretty(&values)?;
+
+    // GLib's atomic writer preserves the old mode, even for a world-readable file.
+    let replace = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+        let temp = dir.join(glib::uuid_string_random().as_str());
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = output
+            .write_all(bytes)
+            .and_then(|_| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
     };
-    eprintln!(
-        "Clippy: cannot read {}: {error}. Using defaults.",
-        file.display()
-    );
-    Config::default()
+    match fs::read(file) {
+        Ok(bytes) => {
+            if toml::from_slice::<Config>(&bytes).is_err() {
+                replace(&file.with_extension("toml.bak"), &bytes)?;
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    replace(file, text.as_bytes())?;
+    Ok(())
 }
 
 fn create_defaults(file: &Path) -> Result<()> {
@@ -121,5 +171,69 @@ mod tests {
             toml::from_str::<Config>(&defaults).unwrap().history,
             Settings::default()
         );
+    }
+
+    fn round_trip(initial: &[u8], config: Config, backup: bool) {
+        let dir = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let bak = dir.join("config.toml.bak");
+        fs::write(&file, initial).unwrap();
+        for _ in 0..2 {
+            save_to(&file, &config).unwrap();
+            let saved = fs::read_to_string(&file).unwrap();
+            assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
+            if config == Config::default() {
+                assert!(saved.trim().is_empty());
+            }
+            assert_eq!(bak.exists(), backup);
+            if backup {
+                assert_eq!(fs::read(&bak).unwrap(), initial);
+                assert_eq!(
+                    fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn valid_original_is_replaced_privately_without_a_backup() {
+        round_trip(b"size = 300", Config::default(), false);
+    }
+
+    #[test]
+    fn all_settings_round_trip_and_invalid_original_survives_repeated_saves() {
+        let config = toml::from_str(
+            r#"
+            size = 450
+            sort_by = "number_of_copies"
+            search_mode = "mixed"
+            pin_to = "bottom"
+            show_special_symbols = false
+            reserved_keys = ["a"]
+            enabled_kinds = ["image/*"]
+            ignored_kinds = ["application/private"]
+            ignored_apps = ["com.example.test"]
+            ignore_all_apps_except_listed = true
+            ignore_regexp = ["^private", "("]
+            ignore_events = true
+            ignore_only_next_event = true
+            remove_formatting_by_default = true
+            clear_system_clipboard = true
+            thumbnail_height = 80
+        "#,
+        )
+        .unwrap();
+        round_trip(b"size = 'big'", config, true);
     }
 }

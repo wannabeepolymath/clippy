@@ -1,0 +1,66 @@
+use clippy_core::{SearchMode, SortBy, HTML, IMAGE, RTF, TEXT, URI_LIST};
+
+pub const TITLE: &str = "Clippy Preferences";
+pub const PAGES: [&str; 3] = ["General", "History", "Privacy"];
+pub const BEHAVIOR: &str = "Behavior";
+pub const LOGIN: &str = "Launch at login";
+pub const SEARCH: &str = "Search mode";
+pub const MODES: [(SearchMode, &str); 4] = [
+    (SearchMode::Exact, "Exact"),
+    (SearchMode::Fuzzy, "Fuzzy"),
+    (SearchMode::Regexp, "Regular expression"),
+    (SearchMode::Mixed, "Mixed"),
+];
+pub const FORMATTING: &str = "Remove formatting by default";
+pub const APPEARANCE: &str = "Appearance";
+pub const SYMBOLS: &str = "Show special symbols";
+pub const SYMBOL_HINT: &str = "Mark spaces, line breaks and tabs in titles.";
+pub const HEIGHT: &str = "Thumbnail height (px)";
+pub const SHORTCUT: &str = "Keyboard shortcut";
+pub const SHORTCUT_HINT: &str = "Assign this command to a key in your desktop’s keyboard settings.";
+pub const COMMAND: &str = "clippy toggle";
+pub const COPY: &str = "Copy command";
+pub const HISTORY: &str = "Clipboard history";
+pub const SIZE: &str = "History size";
+pub const SIZE_HINT: &str = "Unpinned clips to keep";
+pub const SORT: &str = "Sort by";
+pub const ORDER: [(SortBy, &str); 3] = [
+    (SortBy::LastCopiedAt, "Last copied"),
+    (SortBy::FirstCopiedAt, "First copied"),
+    (SortBy::NumberOfCopies, "Number of copies"),
+];
+pub const STORE: &str = "What to store";
+pub const KINDS: [(&str, &[&str]); 3] = [
+    ("Text", &[TEXT, HTML, RTF]),
+    ("Images", &[IMAGE]),
+    ("Files", &[URI_LIST]),
+];
+pub const CLEAR: &str = "Clear the system clipboard too";
+pub const CLEAR_HINT: &str = "When you clear history";
+pub const RECORDING: &str = "Recording";
+pub const PAUSE: &str = "Pause recording";
+pub const NEXT: &str = "Pause for the next copy only";
+pub const PATTERNS: &str = "Ignored text patterns";
+pub const PATTERN_HINT: &str = "Skip copies that match any of these regular expressions.";
+pub const ADD_PATTERN: &str = "Add pattern";
+pub const REMOVE_PATTERN: &str = "Remove pattern";
+pub const TYPES: &str = "Ignored content types";
+pub const TYPE_HINT: &str = "These names extend Clippy’s built-in exclusions.";
+pub const ADD_TYPE: &str = "Add content type";
+pub const REMOVE_TYPE: &str = "Remove content type";
+pub const INVALID: &str = "Clippy couldn’t read config.toml";
+pub const BACKUP: &str = "Using defaults. The first edit saves a copy as config.toml.bak.";
+pub const SAVE_ERROR: &str = "Couldn’t save preferences";
+pub const LOGIN_ERROR: &str = "Couldn’t update launch at login";
+pub const PATH_ERROR: &str = "The executable path must be valid UTF-8.";
+pub const PATTERN_ERROR: &str = "Pattern inactive";
+
+pub fn pattern_error(reason: &str) -> String {
+    let explanation = match reason {
+        "unclosed group" => "Missing a closing parenthesis “)”",
+        "unopened group" => "Unexpected closing parenthesis “)”",
+        "unclosed character class" => "Missing a closing bracket “]”",
+        _ => reason,
+    };
+    format!("{PATTERN_ERROR} — {explanation}")
+}

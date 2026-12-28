@@ -1,0 +1,494 @@
+//! GTK preferences. Keep the window for repeated calls to `present`.
+#[path = "../config.rs"]
+pub mod config;
+mod ignore;
+mod login;
+mod strings;
+
+pub use config::Config;
+use gtk::{accessible::Property, gdk, glib, prelude::*, Orientation::*};
+use std::{cell::RefCell, rc::Rc};
+use strings::*;
+
+pub struct SettingsWindow(gtk::ApplicationWindow);
+
+struct Editor {
+    config: RefCell<Config>,
+    on_change: Box<dyn Fn(&Config)>,
+    notice: gtk::Label,
+}
+
+impl Editor {
+    fn change(&self, edit: impl FnOnce(&mut Config)) {
+        let mut config = self.config.borrow_mut();
+        edit(&mut config);
+        match config::save(&config) {
+            Ok(()) => self.notice.set_visible(false),
+            Err(e) => {
+                self.notice.set_label(&format!("{SAVE_ERROR} — {e}"));
+                self.notice.set_visible(true);
+            }
+        }
+        (self.on_change)(&config);
+    }
+}
+
+impl SettingsWindow {
+    /// Changes are saved immediately and reported even if persistence fails.
+    pub fn new(
+        app: &gtk::Application,
+        initial: Config,
+        invalid_reason: Option<String>,
+        on_change: impl Fn(&Config) + 'static,
+    ) -> Self {
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title(TITLE)
+            .default_width(560)
+            .default_height(614)
+            .hide_on_close(true)
+            .css_classes(["background", "clippy-settings"])
+            .build();
+        let css = gtk::CssProvider::new();
+        css.load_from_string(include_str!("../../assets/settings.css"));
+        let display = WidgetExt::display(&window);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        window.connect_destroy(move |_| {
+            gtk::style_context_remove_provider_for_display(&display, &css)
+        });
+
+        let body = gtk::Box::new(Vertical, 0);
+        window.set_child(Some(&body));
+        let notice = banner(&body);
+        if let Some(reason) = invalid_reason {
+            notice.set_label(&format!("{INVALID} — {reason}\n{BACKUP}"));
+            notice.set_visible(true);
+        }
+        let login_error = banner(&body);
+        let editor = Rc::new(Editor {
+            config: initial.clone().into(),
+            on_change: Box::new(on_change),
+            notice,
+        });
+
+        let stack = gtk::Stack::new();
+        let switcher = gtk::StackSwitcher::new();
+        switcher.set_stack(Some(&stack));
+        let header = gtk::HeaderBar::new();
+        header.set_title_widget(Some(&switcher));
+        window.set_titlebar(Some(&header));
+        let [general, history, privacy] = PAGES.map(|name| {
+            let page = gtk::Box::new(Vertical, 20);
+            page.add_css_class("page");
+            let scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .child(&page)
+                .build();
+            stack.add_titled(&scroll, Some(name), name);
+            page
+        });
+        body.append(&stack);
+        editor.general(&general, &initial, login_error);
+        editor.history(&history, &initial);
+        editor.privacy(&privacy, &initial);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |keys, key, _, state| {
+            if key == gdk::Key::Escape {
+                if let Some(window) = keys.widget().and_downcast::<gtk::Window>() {
+                    window.close();
+                }
+            } else if state.contains(gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gdk::Key::Page_Down | gdk::Key::Page_Up)
+            {
+                let index = PAGES
+                    .iter()
+                    .position(|p| Some(*p) == stack.visible_child_name().as_deref())
+                    .unwrap_or(0);
+                let step = if key == gdk::Key::Page_Down {
+                    1
+                } else {
+                    PAGES.len() - 1
+                };
+                stack.set_visible_child_name(PAGES[(index + step) % PAGES.len()]);
+            } else {
+                return glib::Propagation::Proceed;
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(keys);
+        Self(window)
+    }
+
+    pub fn present(&self) {
+        self.0.present();
+    }
+}
+
+fn banner(body: &gtk::Box) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .visible(false)
+        .xalign(0.)
+        .accessible_role(gtk::AccessibleRole::Alert)
+        .css_classes(["notice"])
+        .build();
+    body.append(&label);
+    label
+}
+
+fn group(page: &gtk::Box, title: &str) -> gtk::Box {
+    let block = gtk::Box::new(Vertical, 8);
+    let heading = gtk::Label::builder()
+        .label(title)
+        .xalign(0.)
+        .accessible_role(gtk::AccessibleRole::Heading)
+        .css_classes(["heading"])
+        .build();
+    block.append(&heading);
+    let rows = gtk::Box::new(Vertical, 0);
+    rows.add_css_class("group");
+    block.append(&rows);
+    page.append(&block);
+    rows
+}
+
+fn hint(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .xalign(0.)
+        .wrap(true)
+        .css_classes(["hint"])
+        .build()
+}
+
+fn row(group: &gtk::Box, name: &str, detail: &str, control: &impl IsA<gtk::Widget>) {
+    let control = control.as_ref();
+    let row = gtk::Box::new(Horizontal, 12);
+    row.add_css_class("preference");
+    let labels = gtk::Box::new(Vertical, 2);
+    labels.set_hexpand(true);
+    labels.set_valign(gtk::Align::Center);
+    labels.append(
+        &gtk::Label::builder()
+            .label(name)
+            .xalign(0.)
+            .wrap(true)
+            .build(),
+    );
+    if !detail.is_empty() {
+        labels.append(&hint(detail));
+        control.update_property(&[Property::Description(detail)]);
+    }
+    control.update_property(&[Property::Label(name)]);
+    control.set_valign(gtk::Align::Center);
+    row.append(&labels);
+    row.append(control);
+    group.append(&row);
+}
+
+fn toggle(group: &gtk::Box, name: &str, detail: &str, active: bool) -> gtk::Switch {
+    let control = gtk::Switch::builder().active(active).build();
+    row(group, name, detail, &control);
+    control
+}
+
+impl Editor {
+    fn bind(self: &Rc<Self>, control: &gtk::Switch, update: impl Fn(&mut Config, bool) + 'static) {
+        let editor = self.clone();
+        control
+            .connect_active_notify(move |button| editor.change(|c| update(c, button.is_active())));
+    }
+
+    fn choice<T: Copy + Eq + 'static>(
+        self: &Rc<Self>,
+        group: &gtk::Box,
+        name: &str,
+        options: &'static [(T, &str)],
+        initial: T,
+        update: impl Fn(&mut Config, T) + 'static,
+    ) {
+        let control = gtk::DropDown::from_strings(&options.iter().map(|o| o.1).collect::<Vec<_>>());
+        control.set_selected(
+            options
+                .iter()
+                .position(|o| o.0 == initial)
+                .expect("listed option") as u32,
+        );
+        let editor = self.clone();
+        control.connect_selected_notify(move |button| {
+            if let Some(&(value, _)) = options.get(button.selected() as usize) {
+                editor.change(|c| update(c, value));
+            }
+        });
+        row(group, name, "", &control);
+    }
+
+    fn general(self: &Rc<Self>, page: &gtk::Box, initial: &Config, error: gtk::Label) {
+        let rows = group(page, BEHAVIOR);
+        row(&rows, LOGIN, "", &login::switch(error));
+        self.choice(
+            &rows,
+            SEARCH,
+            &MODES,
+            initial.history.search_mode,
+            |c, mode| c.history.search_mode = mode,
+        );
+        self.bind(
+            &toggle(
+                &rows,
+                FORMATTING,
+                "",
+                initial.linux.remove_formatting_by_default,
+            ),
+            |c, value| c.linux.remove_formatting_by_default = value,
+        );
+
+        let rows = group(page, APPEARANCE);
+        self.bind(
+            &toggle(
+                &rows,
+                SYMBOLS,
+                SYMBOL_HINT,
+                initial.history.show_special_symbols,
+            ),
+            |c, value| c.history.show_special_symbols = value,
+        );
+        let height = spin(initial.linux.thumbnail_height.into(), 512.);
+        let editor = self.clone();
+        height.connect_value_changed(move |s| {
+            editor.change(|c| c.linux.thumbnail_height = s.value_as_int() as u16)
+        });
+        row(&rows, HEIGHT, "", &height);
+
+        let rows = group(page, SHORTCUT);
+        let content = gtk::Box::new(Vertical, 8);
+        content.add_css_class("preference");
+        content.append(&hint(SHORTCUT_HINT));
+        let line = gtk::Box::new(Horizontal, 8);
+        let command = gtk::Entry::builder()
+            .text(COMMAND)
+            .editable(false)
+            .hexpand(true)
+            .css_classes(["monospace"])
+            .build();
+        command.update_property(&[Property::Label(SHORTCUT)]);
+        line.append(&command);
+        let copy = icon_button("edit-copy-symbolic", COPY);
+        copy.connect_clicked(|b| b.clipboard().set_text(COMMAND));
+        line.append(&copy);
+        content.append(&line);
+        rows.append(&content);
+    }
+
+    fn history(self: &Rc<Self>, page: &gtk::Box, initial: &Config) {
+        let rows = group(page, HISTORY);
+        let size = spin(initial.history.size as f64, 10_000.);
+        let editor = self.clone();
+        size.connect_value_changed(move |s| {
+            editor.change(|c| c.history.size = s.value_as_int() as usize)
+        });
+        row(&rows, SIZE, SIZE_HINT, &size);
+        self.choice(&rows, SORT, &ORDER, initial.history.sort_by, |c, value| {
+            c.history.sort_by = value
+        });
+        self.bind(
+            &toggle(
+                &rows,
+                CLEAR,
+                CLEAR_HINT,
+                initial.linux.clear_system_clipboard,
+            ),
+            |c, value| c.linux.clear_system_clipboard = value,
+        );
+
+        let rows = group(page, STORE);
+        for (name, kinds) in KINDS {
+            let active = includes(&initial.history.enabled_kinds, kinds);
+            self.bind(&toggle(&rows, name, "", active), move |c, value| {
+                set_kinds(&mut c.history.enabled_kinds, kinds, value)
+            });
+        }
+    }
+
+    fn privacy(self: &Rc<Self>, page: &gtk::Box, initial: &Config) {
+        let rows = group(page, RECORDING);
+        let paused = initial.history.ignore_events;
+        let once = paused && initial.history.ignore_only_next_event;
+        let pause = toggle(&rows, PAUSE, "", paused && !once);
+        let next = toggle(&rows, NEXT, "", once);
+        // The two pause durations are alternatives. The engine needs both
+        // flags for the one-copy case, set in a single change.
+        for (button, other, once) in [(&pause, &next, false), (&next, &pause, true)] {
+            let editor = self.clone();
+            let other = other.downgrade();
+            button.connect_active_notify(move |button| {
+                let Some(other) = other.upgrade() else { return };
+                let active = button.is_active();
+                if !active && other.is_active() {
+                    return;
+                }
+                other.set_active(false);
+                editor.change(|c| {
+                    c.history.ignore_events = active;
+                    c.history.ignore_only_next_event = active && once;
+                });
+            });
+        }
+        ignore::lists(page, self, &initial.history);
+    }
+}
+
+fn spin(value: f64, max: f64) -> gtk::SpinButton {
+    let spin = gtk::SpinButton::with_range(1., max, 1.);
+    spin.set_numeric(true);
+    spin.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
+    spin.set_value(value);
+    spin
+}
+
+fn icon_button(icon: &str, name: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_tooltip_text(Some(name));
+    button.update_property(&[Property::Label(name)]);
+    button
+}
+
+fn includes(enabled: &[String], kinds: &[&str]) -> bool {
+    kinds.iter().all(|kind| enabled.iter().any(|k| k == kind))
+}
+
+fn set_kinds(enabled: &mut Vec<String>, kinds: &[&str], active: bool) {
+    enabled.retain(|k| !kinds.contains(&k.as_str()));
+    if active {
+        enabled.extend(kinds.iter().map(|s| s.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn kind_switches_require_complete_groups_and_preserve_unrelated_formats() {
+        let mut enabled = vec![
+            clippy_core::TEXT.into(),
+            "image/png".into(),
+            "custom".into(),
+        ];
+        assert!(KINDS.iter().all(|(_, kinds)| !includes(&enabled, kinds)));
+        for (_, kinds) in KINDS {
+            set_kinds(&mut enabled, kinds, true);
+            assert!(includes(&enabled, kinds));
+            assert!(enabled.iter().any(|s| s == "custom"));
+        }
+        assert_eq!(enabled.len(), 7);
+        for (_, kinds) in KINDS {
+            set_kinds(&mut enabled, kinds, false);
+            assert!(!includes(&enabled, kinds));
+        }
+        assert_eq!(enabled, ["image/png", "custom"]);
+    }
+
+    fn widgets<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
+        let mut result = vec![];
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Ok(found) = widget.clone().downcast::<T>() {
+                result.push(found);
+            } else {
+                result.extend(widgets::<T>(&widget));
+            }
+            child = widget.next_sibling();
+        }
+        result
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop with a fresh temporary XDG_CONFIG_HOME"]
+    fn controls_save_report_failures_and_reopen() {
+        let root = glib::user_config_dir();
+        assert!(
+            root.starts_with(std::env::temp_dir()),
+            "provide a fresh temporary XDG_CONFIG_HOME"
+        );
+        let dir = root.join("clippy");
+        let login = root.join("autostart/clippy.desktop");
+        assert!(!dir.exists() && !login.exists());
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let mut initial = Config::default();
+        initial.history.ignore_regexp.push("(".into());
+        let observed = Rc::new(RefCell::new(Config::default()));
+        let changes = observed.clone();
+        let window = SettingsWindow::new(&app, initial, None, move |c| {
+            *changes.borrow_mut() = c.clone()
+        });
+        window.present();
+        window.present();
+        assert_eq!(app.windows().len(), 1);
+        let stack = widgets::<gtk::Stack>(&window.0).remove(0);
+        let general = stack.visible_child().unwrap();
+        let switches = widgets::<gtk::Switch>(&general);
+        switches[0].set_active(true);
+        assert!(login.is_file());
+        window.0.close();
+        fs::remove_file(&login).unwrap();
+        window.present();
+        assert!(!switches[0].is_active());
+
+        fs::write(&dir, "blocked").unwrap();
+        switches[1].set_active(true);
+        let banner = widgets::<gtk::Label>(&window.0)
+            .into_iter()
+            .find(|l| l.has_css_class("notice"))
+            .unwrap();
+        assert!(banner.is_visible() && banner.text().contains(SAVE_ERROR));
+        fs::remove_file(&dir).unwrap();
+        let height = widgets::<gtk::SpinButton>(&general).remove(0);
+        height.set_text("99999");
+        height.update();
+        assert_eq!(height.value_as_int(), 56);
+        height.set_text("80");
+        height.update();
+        assert_eq!(config::read().linux.thumbnail_height, 80);
+
+        stack.set_visible_child_name(PAGES[1]);
+        let history = stack.visible_child().unwrap();
+        let size = widgets::<gtk::SpinButton>(&history).remove(0);
+        size.set_text("0");
+        size.update();
+        assert_eq!(size.value_as_int(), 200);
+        let store = widgets::<gtk::Switch>(&history);
+        for switch in &store[1..] {
+            assert!(switch.is_active());
+            switch.set_active(false);
+        }
+        assert!(config::read().history.enabled_kinds.is_empty());
+
+        stack.set_visible_child_name(PAGES[2]);
+        let page = stack.visible_child().unwrap();
+        let entry = widgets::<gtk::Entry>(&page).remove(0);
+        assert!(entry.has_css_class("error"));
+        entry.set_text("^secret");
+        assert!(!entry.has_css_class("error") && !banner.is_visible());
+        let switches = widgets::<gtk::Switch>(&page);
+        switches[0].set_active(true);
+        switches[1].set_active(true);
+        assert!(!switches[0].is_active());
+        let config = config::read();
+        assert_eq!(*observed.borrow(), config);
+        assert!(config.history.ignore_events && config.history.ignore_only_next_event);
+        assert!(config.linux.remove_formatting_by_default);
+        assert_eq!(config.history.ignore_regexp, ["^secret"]);
+        window.0.destroy();
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
