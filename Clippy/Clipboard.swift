@@ -113,8 +113,8 @@ class Clipboard {
     pasteboard.setString(item.application ?? "", forType: .source)
     sync()
 
-    Task {
-      Notifier.notify(body: item.title, sound: .knock)
+    Task { [title = item.title] in
+      Notifier.notify(body: title, sound: .knock)
       checkForChangesInPasteboard()
     }
   }

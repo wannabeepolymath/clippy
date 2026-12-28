@@ -218,8 +218,8 @@ class History: ItemsContainer { // swiftlint:disable:this type_body_length
         if !item.fromClippy { item.application = existing.application }
         deleteFromStorage(existing)
       } else {
-        Task {
-          Notifier.notify(body: item.title, sound: .write)
+        Task { [title = item.title] in
+          Notifier.notify(body: title, sound: .write)
         }
       }
     }
