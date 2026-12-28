@@ -2,6 +2,8 @@
 //! popup is needed. Callbacks can synchronously replace rows and supply images.
 //! The owner decides when to hide after a selection or a footer action.
 
+#[cfg(test)]
+mod events;
 mod keys;
 mod list;
 mod model;
@@ -379,7 +381,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    #[test]
+    #[gtk::test]
     #[ignore = "requires a GTK display and session bus"]
     fn popup_actions_and_recycling() {
         gtk::init().expect("GTK display");
