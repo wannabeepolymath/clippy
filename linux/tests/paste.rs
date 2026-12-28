@@ -222,8 +222,8 @@ fn focused_entry() {
     });
     paster.paste(Keys::CtrlV).unwrap();
     wait("paste with Alt down", || entry.text() == "okok");
-    assert!(!saw(Key::F2, Mods::ALT_MASK));
-    wait("Alt restored", || saw(Key::F2, Mods::ALT_MASK));
+    let after = if wayland { Mods::ALT_MASK } else { Mods::empty() };
+    wait("Alt state after paste", || saw(Key::F2, after));
     wait("unmodified character", || entry.text() == "okokq");
     assert!(saw(Key::q, Mods::empty()));
     assert!(other.wait().unwrap().success());
@@ -247,6 +247,11 @@ fn focused_entry() {
     wait("100 pastes", || entry.text().as_str() == expected);
 
     if !wayland {
+        entry.set_text("");
+        run("xdotool", &["keydown", "v"]);
+        wait("held v", || entry.text() == "v");
+        paster.paste(Keys::CtrlV).unwrap();
+        wait("paste with V down", || entry.text() == "vok");
         run("setxkbmap", &["-layout", "us", "-variant", "dvorak"]);
         entry.set_text("");
         paster.paste(Keys::CtrlV).unwrap();
@@ -261,4 +266,173 @@ fn focused_entry() {
     owner.kill().unwrap();
     owner.wait().unwrap();
     window.close();
+}
+
+// These change the entire server's keyboard. Run single-threaded only under Xvfb.
+mod x11 {
+    use super::*;
+    use x11rb::{
+        protocol::{
+            xkb::{ConnectionExt as _, Group, ID},
+            xproto::ModMask,
+        },
+        rust_connection::RustConnection,
+    };
+
+    fn session() -> Option<(Paster, RustConnection)> {
+        if !env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+            return None;
+        }
+        let (c, _) = x11rb::connect(None).unwrap();
+        c.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        run("setxkbmap", &["-option", "", "-layout", "us"]);
+        Some((Paster::connect().unwrap(), c))
+    }
+
+    fn set(c: &RustConnection, group: Group, lock: ModMask) {
+        c.xkb_latch_lock_state(
+            ID::USE_CORE_KBD.into(),
+            255u16.into(),
+            lock,
+            true,
+            group,
+            255u16.into(),
+            false,
+            0,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    }
+
+    #[test]
+    fn layout_shortcut() {
+        let Some((p, c)) = session() else { return };
+        p.paste(Keys::CtrlShiftV).unwrap();
+        run(
+            "setxkbmap",
+            &["-layout", "us,ru", "-option", "grp:ctrl_shift_toggle"],
+        );
+        let result = p.paste(Keys::CtrlShiftV);
+        let state = c
+            .xkb_get_state(ID::USE_CORE_KBD.into())
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(u8::from(state.locked_group), 0, "paste result: {result:?}");
+        assert!(result.unwrap_err().to_string().contains("Ctrl+Shift"));
+    }
+
+    #[test]
+    fn locked_modifiers() {
+        let Some((p, c)) = session() else { return };
+        for (mask, name) in [
+            (ModMask::M1, "Alt"),
+            (ModMask::SHIFT, "Shift"),
+            (ModMask::M4, "Super"),
+        ] {
+            set(&c, Group::M1, mask);
+            let result = p.paste(Keys::CtrlV);
+            set(&c, Group::M1, ModMask::default());
+            assert!(result.unwrap_err().to_string().contains(name));
+        }
+        for mask in [ModMask::LOCK, ModMask::M2, ModMask::CONTROL] {
+            set(&c, Group::M1, mask);
+            p.paste(Keys::CtrlV).unwrap();
+        }
+        set(&c, Group::M1, ModMask::SHIFT);
+        p.paste(Keys::CtrlShiftV).unwrap();
+        set(&c, Group::M1, ModMask::default());
+    }
+
+    fn layout(v: &str) {
+        let map = r#"xkb_keymap {
+            xkb_keycodes { include "evdev+aliases(qwerty)" };
+            xkb_types { include "complete"
+                type "INVERTED" { modifiers=Shift; map[None]=Level2; map[Shift]=Level1; level_name[Level1]="Shift"; level_name[Level2]="None"; };
+            };
+            xkb_compatibility { include "complete" };
+            xkb_symbols { include "pc+us+inet(evdev)" name[Group2]="Two"; name[Group3]="Three";
+                replace key <AB04> { V_SYMBOLS };
+                replace key <FK10> { [ F10 ], actions[Group1]=[LatchMods(modifiers=Mod1)] };
+                replace key <AC01> { [a,A], [b,B], [c,C] };
+            };
+            xkb_geometry { include "pc(pc105)" };
+        };"#
+        .replace("V_SYMBOLS", v);
+        let mut child = Command::new("xkbcomp")
+            .args(["-w", "0", "-", &env::var("DISPLAY").unwrap()])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(map.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn latched_alt() {
+        let Some((p, c)) = session() else { return };
+        layout("[ v,V ]");
+        run("xdotool", &["key", "F10"]);
+        let state = c
+            .xkb_get_state(ID::USE_CORE_KBD.into())
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(state.latched_mods.contains(ModMask::M1));
+        let result = p.paste(Keys::CtrlV);
+        set(&c, Group::M1, ModMask::default());
+        assert!(result.unwrap_err().to_string().contains("Alt"));
+        p.paste(Keys::CtrlV).unwrap();
+    }
+
+    #[test]
+    fn effective_group() {
+        let Some((p, c)) = session() else { return };
+        for action in ["groupsWrap", "groupsClamp", "groupsRedirect=Group2"] {
+            layout(&format!("{action}, [ v,V ], [ x,X ]"));
+            set(&c, Group::M3, ModMask::default());
+            let result = p.paste(Keys::CtrlV);
+            if action == "groupsWrap" {
+                result.unwrap();
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no key producing 'v'"));
+            }
+        }
+    }
+
+    #[test]
+    fn effective_level() {
+        let Some((p, _c)) = session() else { return };
+        layout(r#"type="INVERTED", [ v, x ]"#);
+        assert!(p
+            .paste(Keys::CtrlV)
+            .unwrap_err()
+            .to_string()
+            .contains("no key producing 'v'"));
+        layout(r#"type="INVERTED", [ x, v ]"#);
+        p.paste(Keys::CtrlV).unwrap();
+    }
+    #[test]
+    fn released_alt_stays_up() {
+        let Some((p, c)) = session() else { return };
+        run("xdotool", &["keydown", "Alt_L"]);
+        p.paste(Keys::CtrlV).unwrap();
+        drop(p);
+        let state = c
+            .xkb_get_state(ID::USE_CORE_KBD.into())
+            .unwrap()
+            .reply()
+            .unwrap();
+        run("xdotool", &["keyup", "Alt_L"]);
+        assert!(!state.mods.contains(ModMask::M1));
+    }
 }

@@ -101,3 +101,38 @@ impl Wayland {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+
+    #[test]
+    fn blocked_flush_does_not_replay() {
+        // A stand-in compositor that stops reading before the first paste.
+        let (mut socket, mut peer) = UnixStream::pair().unwrap();
+        let w = {
+            let conn = Connection::from_socket(socket.try_clone().unwrap()).unwrap();
+            let queue = conn.new_event_queue::<State>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let keyboard: Keyboard = registry.bind(1, 1, &qh, ());
+            queue.flush().unwrap();
+            Wayland { queue: queue.into(), keyboard, start: Instant::now() }
+        };
+        socket.set_nonblocking(true).unwrap();
+        while socket.write(&[0; 4096]).is_ok() {}
+        drop(socket);
+        let error = w.paste(Keys::CtrlShiftV).unwrap_err();
+        eprintln!("blocked send: {error}");
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = [0; 8192];
+        while matches!(peer.read(&mut buf), Ok(n) if n > 0) {}
+        if std::env::var("WLR_BACKENDS").as_deref() == Ok("headless") {
+            w.paste(Keys::CtrlV).unwrap();
+        }
+        assert_eq!(peer.read(&mut buf).unwrap(), 0, "failed paste replayed on the old socket");
+    }
+}
