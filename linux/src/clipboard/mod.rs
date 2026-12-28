@@ -38,11 +38,13 @@ const IMAGES: &[&str] = &[
 ];
 type Contents = Vec<(String, Vec<u8>)>;
 type Offers = HashMap<String, Arc<Vec<u8>>>;
+type Choices<T> = Vec<(&'static str, T)>;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub contents: Vec<(String, Vec<u8>)>,
+    /// The offer carries Clippy's private marker.
     pub from_clippy: bool,
     pub concealed: bool,
 }
@@ -53,12 +55,22 @@ pub enum Backend {
     X11,
 }
 
+fn utf8_mime(name: &str) -> bool {
+    let Some((mime, parameter)) = name.split_once(';') else {
+        return false;
+    };
+    mime.trim().eq_ignore_ascii_case("text/plain")
+        && parameter.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("charset") && value.trim().eq_ignore_ascii_case("utf-8")
+        })
+}
+
 impl Snapshot {
-    // Read at most one variant in each group. Treat an unreadable password
+    // Keep one successful variant per group. Treat an unreadable password
     // hint as private too, so an interrupted transfer cannot expose a secret.
-    fn select(&mut self, has: impl Fn(&str) -> bool) -> Vec<&'static str> {
-        self.from_clippy = has(MARKER);
-        self.concealed = has(HINT);
+    fn select<T>(&mut self, lookup: impl Fn(&str) -> Option<T>) -> Vec<Choices<T>> {
+        self.from_clippy = lookup(MARKER).is_some();
+        self.concealed = lookup(HINT).is_some();
         [
             &[HINT][..],
             TEXT,
@@ -68,20 +80,28 @@ impl Snapshot {
             IMAGES,
         ]
         .into_iter()
-        .filter_map(|group| group.iter().copied().find(|name| has(name)))
+        // Pop candidates in preference order until one succeeds.
+        .map(|group| {
+            group
+                .iter()
+                .rev()
+                .filter_map(|&name| lookup(name).map(|target| (name, target)))
+                .collect::<Vec<_>>()
+        })
+        .filter(|choices| !choices.is_empty())
         .collect()
     }
 
-    fn add(&mut self, name: &str, bytes: Vec<u8>) {
+    fn add(&mut self, name: &str, bytes: Vec<u8>) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
         let kind = if name == HINT {
             self.concealed = bytes.strip_suffix(&[0]).unwrap_or(&bytes) == b"secret";
-            return;
+            return true;
         } else if TEXT.contains(&name) {
             if std::str::from_utf8(&bytes).is_err() {
-                return;
+                return false;
             }
             "text/plain"
         } else if RTF.contains(&name) {
@@ -90,6 +110,7 @@ impl Snapshot {
             name
         };
         self.contents.push((kind.to_owned(), bytes));
+        true
     }
 }
 
@@ -166,6 +187,8 @@ pub struct Clipboard {
 
 impl Clipboard {
     /// Prefer Wayland data-control, including on systems with XWayland.
+    /// Reports the newest settled selection. Clears and intermediate values
+    /// replaced before they could be read are not reported.
     pub fn connect(mut on_change: impl FnMut(Snapshot) + Send + 'static) -> io::Result<Self> {
         let (wake, reader) = UnixStream::pair()?;
         let (tx, incoming) = mpsc::channel();

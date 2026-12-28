@@ -27,7 +27,7 @@ pub(super) struct X11 {
     data: HashMap<Atom, Arc<Vec<u8>>>,
     sends: HashMap<(Window, Atom), Outgoing>,
     read: Option<Incoming>,
-    pending: Vec<&'static str>,
+    pending: Vec<super::Choices<Atom>>,
     snapshot: Snapshot,
     timestamp: Timestamp,
 }
@@ -35,7 +35,9 @@ pub(super) struct X11 {
 struct Incoming {
     window: Window,
     name: &'static str,
-    incr: bool,
+    target: Atom,
+    minimum: Option<usize>,
+    latin1: bool,
     bytes: Vec<u8>,
     deadline: Instant,
 }
@@ -82,6 +84,7 @@ impl X11 {
                 "text/html",
                 "text/uri-list",
                 TARGETS,
+                "TIMESTAMP",
                 "INCR",
                 "CLIPBOARD",
             ],
@@ -124,6 +127,16 @@ impl X11 {
                 Some(&atom) => atom,
                 None => self.conn.intern_atom(false, name.as_bytes())?.reply()?.atom,
             };
+            let bytes = if name == "STRING" && !bytes.is_ascii() {
+                Arc::new(
+                    String::from_utf8_lossy(&bytes)
+                        .chars()
+                        .map(|c| u8::try_from(c).unwrap_or(b'?'))
+                        .collect(),
+                )
+            } else {
+                bytes
+            };
             by_atom.insert(atom, bytes);
         }
         let owner = if by_atom.is_empty() { NONE } else { self.owner };
@@ -136,11 +149,10 @@ impl X11 {
         Ok(())
     }
 
-    fn request(&mut self, name: &'static str) -> Result<()> {
+    fn request(&mut self, name: &'static str, target: Atom) -> Result<()> {
         // A fresh requestor isolates late replies and INCR chunks from a
         // previous copy, including two consecutive copies from the same app.
         let window = window(&self.conn, self.root)?;
-        let target = self.atoms[name];
         self.conn.convert_selection(
             window,
             self.atoms["CLIPBOARD"],
@@ -151,7 +163,9 @@ impl X11 {
         self.read = Some(Incoming {
             window,
             name,
-            incr: false,
+            target,
+            minimum: None,
+            latin1: false,
             bytes: Vec::new(),
             deadline: Instant::now() + TIMEOUT,
         });
@@ -167,8 +181,11 @@ impl X11 {
 
     fn next(&mut self) -> Result<()> {
         self.cancel_read()?;
-        if let Some(name) = self.pending.pop() {
-            self.request(name)?;
+        while let Some(group) = self.pending.last_mut() {
+            if let Some((name, target)) = group.pop() {
+                return self.request(name, target);
+            }
+            self.pending.pop();
         }
         Ok(())
     }
@@ -177,7 +194,7 @@ impl X11 {
         let Some(r) = self.read.as_mut() else {
             return Ok(());
         };
-        let target = self.atoms[r.name];
+        let target = r.target;
         // Delete on read to signal readiness for the next INCR chunk.
         let remaining = MAX_BYTES - r.bytes.len();
         let reply = self
@@ -191,8 +208,9 @@ impl X11 {
                 (remaining / 4 + 1) as u32,
             )?
             .reply()?;
-        if reply.type_ == self.atoms["INCR"] && !r.incr {
-            r.incr = true;
+        if reply.type_ == self.atoms["INCR"] && r.minimum.is_none() {
+            // ICCCM specifies a lower bound. xclip sends an empty header.
+            r.minimum = Some(reply.value32().and_then(|mut v| v.next()).unwrap_or(0) as usize);
             return Ok(());
         }
         if reply.bytes_after != 0
@@ -203,31 +221,83 @@ impl X11 {
         }
         if !reply.value.is_empty() {
             r.bytes.extend_from_slice(&reply.value);
-            if r.incr {
+            r.latin1 = TEXT.contains(&r.name) && reply.type_ == self.atoms["STRING"];
+            if r.minimum.is_some() {
                 return Ok(());
             }
         }
+        if r.bytes.len() < r.minimum.unwrap_or(0) {
+            return self.next();
+        }
+        if r.latin1 && !r.bytes.is_ascii() {
+            if r.bytes.len() + r.bytes.iter().filter(|b| !b.is_ascii()).count() > MAX_BYTES {
+                return self.next();
+            }
+            r.bytes = r
+                .bytes
+                .iter()
+                .copied()
+                .map(char::from)
+                .collect::<String>()
+                .into_bytes();
+        }
         if r.name == TARGETS {
-            self.pending = self.snapshot.select(|name| {
-                let atom = self.atoms[name].to_ne_bytes();
-                r.bytes.as_chunks::<4>().0.contains(&atom)
-            });
+            let targets = r.bytes.as_chunks::<4>().0;
+            let lookup = |name: &str| {
+                let atom = self.atoms[name];
+                targets.contains(&atom.to_ne_bytes()).then_some(atom)
+            };
+            // MIME spelling is case sensitive to the X server. Preserve the
+            // offered atom, bounding name lookups for oversized TARGETS lists.
+            let mut variant = lookup(TEXT[0]);
+            if variant.is_none() {
+                for atom in targets.iter().take(256).copied().map(Atom::from_ne_bytes) {
+                    if self.atoms.values().any(|&known| known == atom) {
+                        continue;
+                    }
+                    if let Ok(reply) = self.conn.get_atom_name(atom)?.reply() {
+                        if super::utf8_mime(&String::from_utf8_lossy(&reply.name)) {
+                            variant = Some(atom);
+                            break;
+                        }
+                    }
+                }
+            }
+            let native = |s: &str| if s == TEXT[0] { variant } else { lookup(s) };
+            self.pending = self.snapshot.select(native);
             self.pending.reverse();
-        } else {
-            self.snapshot.add(r.name, std::mem::take(&mut r.bytes));
+        } else if self.snapshot.add(r.name, std::mem::take(&mut r.bytes)) {
+            self.pending.pop();
         }
         self.next()
     }
 
-    fn serve(&mut self, req: SelectionRequestEvent) -> Result<()> {
+    fn serve(&mut self, req: SelectionRequestEvent, sequence: u64) -> Result<()> {
         let mut property = if req.property == NONE {
             req.target
         } else {
             req.property
         };
         let window = req.requestor;
-        if req.target == self.atoms[TARGETS] {
-            let targets: Vec<_> = self.data.keys().copied().chain([req.target]).collect();
+        let timestamp = self.atoms["TIMESTAMP"];
+        if sequence < self.set_sequence {
+            property = NONE;
+        } else if req.target == timestamp {
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::INTEGER,
+                &[self.timestamp],
+            )?;
+        } else if req.target == self.atoms[TARGETS] {
+            // MULTIPLE is deliberately unsupported and refused like other unknown targets.
+            let targets: Vec<_> = self
+                .data
+                .keys()
+                .copied()
+                .chain([req.target, timestamp])
+                .collect();
             self.conn.change_property32(
                 PropMode::REPLACE,
                 window,
@@ -236,14 +306,14 @@ impl X11 {
                 &targets,
             )?;
         } else if let Some(bytes) = self.data.get(&req.target) {
+            let target = if req.target == self.atoms["TEXT"] {
+                self.atoms["UTF8_STRING"]
+            } else {
+                req.target
+            };
             if bytes.len() <= CHUNK {
-                self.conn.change_property8(
-                    PropMode::REPLACE,
-                    window,
-                    property,
-                    req.target,
-                    bytes,
-                )?;
+                self.conn
+                    .change_property8(PropMode::REPLACE, window, property, target, bytes)?;
             } else {
                 self.conn.change_window_attributes(
                     window,
@@ -259,7 +329,7 @@ impl X11 {
                 self.sends.insert(
                     (window, property),
                     Outgoing {
-                        target: req.target,
+                        target,
                         bytes: bytes.clone(),
                         offset: 0,
                         deadline: Instant::now() + TIMEOUT,
@@ -328,7 +398,7 @@ impl X11 {
                     self.data.clear();
                 }
                 if e.owner != NONE {
-                    self.request(TARGETS)?;
+                    self.request(TARGETS, self.atoms[TARGETS])?;
                 }
             }
             Event::SelectionNotify(e)
@@ -340,13 +410,13 @@ impl X11 {
                     self.receive()?;
                 }
             }
-            Event::SelectionRequest(req) => self.serve(req)?,
+            Event::SelectionRequest(req) => self.serve(req, sequence)?,
             Event::PropertyNotify(e) if e.state == Property::DELETE => {
                 self.send_chunk((e.window, e.atom))?
             }
             Event::PropertyNotify(e)
                 if self.read.as_ref().is_some_and(|r| {
-                    r.incr && r.window == e.window && self.atoms[r.name] == e.atom
+                    r.minimum.is_some() && r.window == e.window && r.target == e.atom
                 }) =>
             {
                 self.receive()?
@@ -406,7 +476,7 @@ mod tests {
 
     #[test]
     fn queued_owner_change_before_set() -> Result<()> {
-        if !std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+        if !xvfb() {
             return Ok(());
         }
         let mut watcher = X11::connect()?;
@@ -418,6 +488,130 @@ mod tests {
             watcher.event(event)?;
         }
         assert!(watcher.data.contains_key(&watcher.atoms["text/plain"]));
+        Ok(())
+    }
+
+    fn xvfb() -> bool {
+        // Xvfb resets when its last client disconnects. Keep it alive across cases.
+        static CLIENT: std::sync::OnceLock<RustConnection> = std::sync::OnceLock::new();
+        if !std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+            return false;
+        }
+        CLIENT.get_or_init(|| x11rb::connect(None).unwrap().0);
+        true
+    }
+
+    #[test]
+    fn incr_minimum() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let mut x = X11::connect()?;
+        let a = x.atoms[HINT];
+        for (hint, private) in [
+            (b"sec".as_slice(), true),
+            (b"public", false),
+            (b"secret", true),
+        ] {
+            x.snapshot.concealed = true;
+            x.request(HINT, a)?;
+            let w = x.read.as_ref().unwrap().window;
+            x.conn
+                .change_property32(PropMode::REPLACE, w, a, x.atoms["INCR"], &[6])?;
+            x.receive()?;
+            for bytes in [hint, b""] {
+                x.conn.change_property8(PropMode::REPLACE, w, a, a, bytes)?;
+                x.receive()?;
+            }
+            assert_eq!(x.snapshot.concealed, private);
+        }
+        Ok(())
+    }
+
+    // Process a real selection request, optionally changing ownership before dispatch.
+    fn paste(name: &str, replace: bool) -> Result<(GetPropertyReply, Timestamp)> {
+        let mut x = X11::connect()?;
+        let reader = X11::connect()?;
+        let sample = ("text/plain".into(), "café λ".as_bytes().to_vec());
+        x.set(offers(vec![sample])?)?;
+        let a = reader.atoms[name];
+        reader
+            .conn
+            .convert_selection(reader.owner, x.atoms["CLIPBOARD"], a, a, CURRENT_TIME)?
+            .check()?;
+        if replace {
+            x.set(offers(vec![("text/plain".into(), b"next".to_vec())])?)?;
+        }
+        loop {
+            let event = x.conn.wait_for_event_with_sequence()?;
+            let done = matches!(event.0, Event::SelectionRequest(_));
+            x.event(event)?;
+            if done {
+                break;
+            }
+        }
+        x.conn.get_input_focus()?.reply()?;
+        let reply = reader
+            .conn
+            .get_property(false, reader.owner, a, AtomEnum::ANY, 0, 256)?
+            .reply()?;
+        Ok((reply, x.timestamp))
+    }
+
+    #[test]
+    fn queued_paste() -> Result<()> {
+        if xvfb() {
+            assert!(paste("UTF8_STRING", true)?.0.value.is_empty());
+            assert_eq!(paste("UTF8_STRING", false)?.0.value, "café λ".as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_encodings() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let x = X11::connect()?;
+        assert_eq!(paste("STRING", false)?.0.value, b"caf\xe9 ?");
+        let text = paste("TEXT", false)?.0;
+        assert_eq!(text.type_, x.atoms["UTF8_STRING"]);
+        assert_eq!(text.value, "café λ".as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let x = X11::connect()?;
+        let a = x.atoms["TIMESTAMP"];
+        let targets = paste(TARGETS, false)?.0;
+        assert!(targets.value32().unwrap().any(|id| id == a));
+        let (reply, time) = paste("TIMESTAMP", false)?;
+        assert_ne!(time, CURRENT_TIME);
+        assert_eq!(reply.type_, u32::from(AtomEnum::INTEGER));
+        assert_eq!(reply.value32().unwrap().next(), Some(time));
+        Ok(())
+    }
+
+    #[test]
+    fn latin1_input() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let mut x = X11::connect()?;
+        let a = x.atoms["STRING"];
+        x.request("STRING", a)?;
+        let w = x.read.as_ref().unwrap().window;
+        x.conn
+            .change_property8(PropMode::REPLACE, w, a, a, b"caf\xe9")?;
+        x.receive()?;
+        assert_eq!(
+            x.snapshot.contents,
+            vec![("text/plain".into(), "café".as_bytes().to_vec())]
+        );
         Ok(())
     }
 }

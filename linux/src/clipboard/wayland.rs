@@ -3,10 +3,11 @@ use rustix::{
     event::{PollFd, PollFlags},
     fs::{fcntl_getfl, fcntl_setfl, OFlags},
     io::{read, write, Errno},
-    pipe::pipe,
+    pipe::{pipe_with, PipeFlags},
 };
 use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    rc::Rc,
     sync::Arc,
     time::Instant,
 };
@@ -43,11 +44,15 @@ struct State {
 }
 
 struct Incoming {
+    offer: Rc<Offer>,
+    choices: super::Choices<String>,
     name: &'static str,
     fd: OwnedFd,
     bytes: Vec<u8>,
     deadline: Instant,
 }
+
+const WRITE_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Outgoing {
     fd: OwnedFd,
@@ -60,27 +65,61 @@ fn nonblocking(fd: &OwnedFd) -> rustix::io::Result<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)
 }
 
+struct Offer {
+    receive: Box<dyn Fn(String, BorrowedFd<'_>)>,
+    destroy: Box<dyn Fn()>,
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        (self.destroy)();
+    }
+}
+
+impl Incoming {
+    fn start(offer: Rc<Offer>, mut choices: super::Choices<String>) -> Option<Self> {
+        let (name, native) = choices.pop()?;
+        let (fd, sender) = pipe_with(PipeFlags::CLOEXEC).ok()?;
+        // Leave the source's end blocking.
+        nonblocking(&fd).ok()?;
+        (offer.receive)(native, sender.as_fd());
+        Some(Self {
+            offer,
+            choices,
+            name,
+            fd,
+            bytes: Vec::new(),
+            deadline: Instant::now() + TIMEOUT,
+        })
+    }
+}
+
 impl State {
-    fn selection(&mut self, receive: impl Fn(String, BorrowedFd<'_>)) {
+    fn selection(
+        &mut self,
+        receive: impl Fn(String, BorrowedFd<'_>) + 'static,
+        destroy: impl Fn() + 'static,
+    ) {
+        let offer = Rc::new(Offer {
+            receive: Box::new(receive),
+            destroy: Box::new(destroy),
+        });
         self.reads.clear();
         self.snapshot = Snapshot::default();
         if !self.watching {
             return;
         }
-        for name in self.snapshot.select(|s| self.names.iter().any(|n| n == s)) {
-            let Ok((fd, sender)) = pipe() else { continue };
-            // Only our end may be nonblocking. The source can use a normal
-            // blocking write even when its payload is larger than the pipe.
-            if nonblocking(&fd).is_ok() {
-                receive(name.into(), sender.as_fd());
-                self.reads.push(Incoming {
-                    name,
-                    fd,
-                    bytes: Vec::new(),
-                    deadline: Instant::now() + TIMEOUT,
-                });
-            }
-        }
+        let groups = self.snapshot.select(|s| {
+            self.names
+                .iter()
+                .find(|n| *n == s || (s == super::TEXT[0] && super::utf8_mime(n)))
+                .cloned()
+        });
+        self.reads.extend(
+            groups
+                .into_iter()
+                .filter_map(|choices| Incoming::start(offer.clone(), choices)),
+        );
     }
 
     fn send(&mut self, fd: OwnedFd, bytes: Arc<Vec<u8>>) {
@@ -89,7 +128,7 @@ impl State {
                 fd,
                 bytes,
                 offset: 0,
-                deadline: Instant::now() + TIMEOUT,
+                deadline: Instant::now() + WRITE_IDLE,
             });
         }
     }
@@ -102,7 +141,9 @@ impl State {
             while Instant::now() < r.deadline {
                 match read(&r.fd, &mut buf) {
                     Ok(0) => {
-                        self.snapshot.add(r.name, std::mem::take(&mut r.bytes));
+                        if self.snapshot.add(r.name, std::mem::take(&mut r.bytes)) {
+                            return false;
+                        }
                         break;
                     }
                     Ok(n) if r.bytes.len() + n <= MAX_BYTES => r.bytes.extend_from_slice(&buf[..n]),
@@ -111,13 +152,20 @@ impl State {
                     _ => break,
                 }
             }
+            if let Some(next) = Incoming::start(r.offer.clone(), std::mem::take(&mut r.choices)) {
+                *r = next;
+                return true;
+            }
             false
         });
         self.writes.retain_mut(|w| {
             while w.offset < w.bytes.len() && Instant::now() < w.deadline {
                 match write(&w.fd, &w.bytes[w.offset..]) {
                     Ok(0) => break,
-                    Ok(n) => w.offset += n,
+                    Ok(n) => {
+                        w.offset += n;
+                        w.deadline = Instant::now() + WRITE_IDLE;
+                    }
                     Err(Errno::AGAIN) => return true,
                     Err(Errno::INTR) => continue,
                     _ => break,
@@ -175,6 +223,7 @@ impl Wayland {
         callback: &mut dyn FnMut(Snapshot),
     ) -> Result<()> {
         let s = &mut self.state;
+        let mut ack: Option<std::sync::mpsc::Sender<std::io::Result<()>>> = None;
         loop {
             self.queue.dispatch_pending(s)?;
             if s.finished {
@@ -184,13 +233,28 @@ impl Wayland {
             if s.reads.is_empty() && !s.snapshot.contents.is_empty() {
                 callback(std::mem::take(&mut s.snapshot));
             }
-            self.queue.flush()?;
+            let mut display = PollFlags::IN;
+            let mut wake = PollFlags::IN;
+            match self.queue.flush() {
+                Ok(()) => {
+                    if let Some(reply) = ack.take() {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    display |= PollFlags::OUT;
+                    wake = PollFlags::empty();
+                }
+                Err(e) => return Err(e.into()),
+            }
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
             let mut fds = vec![
-                PollFd::new(&self.queue, PollFlags::IN),
-                PollFd::new(&commands.wake, PollFlags::IN),
+                PollFd::new(&self.queue, display),
+                PollFd::new(&commands.wake, wake),
             ];
             fds.extend(s.reads.iter().map(|r| PollFd::new(&r.fd, PollFlags::IN)));
             fds.extend(s.writes.iter().map(|w| PollFd::new(&w.fd, PollFlags::OUT)));
@@ -201,7 +265,7 @@ impl Wayland {
                 .chain(s.writes.iter().map(|w| w.deadline))
                 .min();
             wait(&mut fds, deadline)?;
-            if !fds[0].revents().is_empty() {
+            if !(fds[0].revents() & !PollFlags::OUT).is_empty() {
                 guard.read()?;
             } else {
                 drop(guard);
@@ -211,8 +275,7 @@ impl Wayland {
                     return Ok(());
                 };
                 (self.set)(command.data);
-                self.queue.flush()?;
-                let _ = command.reply.send(Ok(()));
+                ack = Some(command.reply);
             }
         }
     }
@@ -244,8 +307,8 @@ macro_rules! dispatch {
                 match event {
                     $dev::Event::DataOffer { .. } => s.names.clear(),
                     $dev::Event::Selection { id: Some(offer) } => {
-                        s.selection(|name, fd| offer.receive(name, fd));
-                        offer.destroy();
+                        let proxy=offer.clone();
+                        s.selection(move |name, fd| proxy.receive(name, fd),move || offer.destroy());
                     }
                     $dev::Event::Selection { id: None } => {
                         s.reads.clear();
@@ -296,3 +359,86 @@ dispatch!(
     wlr_offer::ZwlrDataControlOfferV1,
     wlr_source::ZwlrDataControlSourceV1
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        thread,
+        time::Duration,
+    };
+
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+
+    #[test]
+    fn flush_backpressure() -> Result<()> {
+        let (mut client, mut server) = UnixStream::pair()?;
+        client.set_nonblocking(true)?;
+        let mut filled = 0;
+        while let Ok(n) = client.write(&[0; 4096]) {
+            filled += n;
+        }
+        let conn = Connection::from_socket(client)?;
+        let queue = conn.new_event_queue::<State>();
+        conn.display().get_registry(&queue.handle(), ());
+        let wl = Wayland {
+            queue,
+            set: Box::new(|_| {}),
+            state: State::default(),
+        };
+        let (wake, stop) = UnixStream::pair()?;
+        let incoming = std::sync::mpsc::channel().1;
+        let peer = thread::spawn(move || {
+            server.set_read_timeout(Some(TIMEOUT)).unwrap();
+            thread::sleep(Duration::from_millis(80));
+            let result = server.read_exact(&mut vec![0; filled + 12]);
+            drop(stop);
+            (server, result)
+        });
+        wl.run(Commands { wake, incoming }, &mut |_| {})?;
+        peer.join().unwrap().1?;
+        Ok(())
+    }
+
+    #[test]
+    fn pipe_flags() {
+        use rustix::io::{fcntl_getfd, FdFlags};
+        let mut s = State {
+            watching: true,
+            names: vec!["image/png".into()],
+            ..State::default()
+        };
+        s.selection(
+            |_, fd| assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC)),
+            || {},
+        );
+        assert!(fcntl_getfd(&s.reads[0].fd)
+            .unwrap()
+            .contains(FdFlags::CLOEXEC));
+    }
+
+    #[test]
+    fn slow_reader() -> Result<()> {
+        let (reader, writer) = rustix::pipe::pipe()?;
+        let mut s = State::default();
+        s.send(writer, Arc::new(vec![42; 5_000_000]));
+        let initial = s.writes[0].deadline;
+        let mut buf = [0; 65536];
+        let mut count = 0;
+        for i in 0.. {
+            s.transfer();
+            let n = read(&reader, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            count += n;
+            if i == 1 {
+                assert!(s.writes[0].deadline > initial);
+            }
+        }
+        assert_eq!(count, 5_000_000);
+        Ok(())
+    }
+}
