@@ -222,7 +222,11 @@ fn focused_entry() {
     });
     paster.paste(Keys::CtrlV).unwrap();
     wait("paste with Alt down", || entry.text() == "okok");
-    let after = if wayland { Mods::ALT_MASK } else { Mods::empty() };
+    let after = if wayland {
+        Mods::ALT_MASK
+    } else {
+        Mods::empty()
+    };
     wait("Alt state after paste", || saw(Key::F2, after));
     wait("unmodified character", || entry.text() == "okokq");
     assert!(saw(Key::q, Mods::empty()));
