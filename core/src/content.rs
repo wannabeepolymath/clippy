@@ -67,6 +67,7 @@ impl Settings {
     pub(crate) fn patterns(&self) -> Vec<Regex> {
         self.ignore_regexp
             .iter()
+            .filter(|pattern| !pattern.trim().is_empty())
             .filter_map(|p| Regex::new(p).ok())
             .collect()
     }
