@@ -9,7 +9,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     rc::Rc,
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
 };
 
 // The headless benchmark uses the same monotonic clock as GLib. No clip data.
@@ -29,16 +32,26 @@ pub struct App {
     query: RefCell<String>,
     stale: Cell<bool>,
     thumbnails: async_channel::Sender<i64>,
+    window: gtk::Window,
+    _resident_lock: std::fs::File,
 }
 
 impl App {
     pub fn start(application: &gtk::Application) -> Result<Rc<Self>> {
+        let database = config::database()?;
+        // GApplication falls back to local commands when the bus is unavailable.
+        let lock = std::fs::File::open(database.parent().expect("data directory"))?;
+        lock.try_lock().map_err(|e| {
+            format!("Cannot contact the resident over D-Bus or lock its data directory: {e}")
+        })?;
         let config = config::read();
-        let history = History::open(&config::database()?, config.history)?;
-        let (tx, snapshots) = async_channel::unbounded();
+        let history = History::open(&database, config.history)?;
+        const MAX_PENDING_COPIES: usize = 4;
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        let (tx, snapshots) = async_channel::bounded(MAX_PENDING_COPIES);
         let clipboard = Clipboard::connect(move |snapshot| {
-            if !snapshot.concealed {
-                let _ = tx.try_send(snapshot);
+            if !snapshot.concealed && tx.try_send(snapshot).is_err() {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
             }
         })?;
         mark("ready");
@@ -60,14 +73,34 @@ impl App {
                 query: RefCell::default(),
                 stale: Cell::new(true),
                 thumbnails,
+                window: application
+                    .windows()
+                    .into_iter()
+                    .find(|w| w.is::<gtk::ApplicationWindow>())
+                    .expect("popup window"),
+                _resident_lock: lock,
             }
         });
         let weak = Rc::downgrade(&app);
         glib::spawn_future_local(async move {
             while let Ok(snapshot) = snapshots.recv().await {
                 let Some(app) = weak.upgrade() else { break };
-                if let Err(e) = app.record(snapshot) {
-                    eprintln!("Clippy: cannot save clipboard entry: {e}");
+                let batch = std::iter::once(snapshot)
+                    .chain(std::iter::from_fn(|| snapshots.try_recv().ok()));
+                for copy in batch.take(MAX_PENDING_COPIES) {
+                    if let Err(e) = app.record(copy) {
+                        eprintln!("Clippy: cannot save clipboard entry: {e}");
+                    }
+                }
+                // Even a rejected copy may have evicted a newly unpinned entry.
+                app.changed();
+                let lost = DROPPED.swap(0, Ordering::Relaxed);
+                if lost > 0 {
+                    eprintln!("Clippy: dropped {lost} clipboard changes while busy");
+                }
+                if !snapshots.is_empty() {
+                    drop(app);
+                    glib::timeout_future(std::time::Duration::ZERO).await;
                 }
             }
         });
@@ -88,12 +121,23 @@ impl App {
             .add(contents, None, glib::real_time() / 1000)?;
         if added.is_some() {
             mark("committed");
-            self.changed();
         }
         Ok(())
     }
 
-    pub fn show(&self, application: &gtk::Application, toggle: bool) {
+    pub fn show(&self, toggle: bool) {
+        // GtkAlertDialog owns the modal surface until its response arrives.
+        if let Some(dialog) = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| {
+                w.is_modal() && w.is_visible() && w.transient_for().as_ref() == Some(&self.window)
+            })
+        {
+            dialog.present();
+            mark("confirmation");
+            return;
+        }
         if toggle && self.popup.is_visible() {
             self.popup.hide();
             return;
@@ -104,7 +148,7 @@ impl App {
         self.popup.show();
         mark("present");
         if *TIMING {
-            if let Some(clock) = application.windows().iter().find_map(|w| w.frame_clock()) {
+            if let Some(clock) = self.window.frame_clock() {
                 let handler = Rc::new(Cell::new(None));
                 let id = clock.connect_after_paint(glib::clone!(
                     #[strong]
@@ -149,6 +193,10 @@ impl App {
             }
             Action::Select { id, mode } => {
                 let mut contents = self.history.borrow().contents(id)?;
+                if contents.is_empty() {
+                    self.refresh();
+                    return Ok(());
+                }
                 if self.settings.remove_formatting_by_default
                     || mode == SelectMode::PasteWithoutFormatting
                 {
@@ -208,7 +256,7 @@ impl App {
             .default_button(0)
             .build();
         let weak = Rc::downgrade(self);
-        dialog.choose(gtk::Window::NONE, gio::Cancellable::NONE, move |result| {
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
             if let (Ok(1), Some(app)) = (result, weak.upgrade()) {
                 if let Err(e) = app.clear(all) {
                     eprintln!("Clippy: cannot clear history: {e}");
