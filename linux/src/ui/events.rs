@@ -310,3 +310,231 @@ fn thumbnail_batch_stops_on_hide_or_replacement() {
     }
     assert_eq!(counts, [1, 1, 3]);
 }
+
+#[gtk::test]
+#[ignore = "isolated Xvfb"]
+fn pins_fit_their_rows_and_scroll_after_four() {
+    check(|popup, _| {
+        for n in [1, 2, 4, 8, 1] {
+            popup.set_rows((21..21 + n).map(row).collect(), (1..=20).map(row).collect());
+            let scroll = &popup.0.pins.scroll;
+            let height = 36 * n.min(4) as i32;
+            for _ in 0..10 {
+                settle();
+                if scroll.height() == height && scroll.vadjustment().upper() == (36 * n) as f64 {
+                    break;
+                }
+            }
+            assert_eq!(scroll.height(), height, "{n} pins");
+            assert_eq!(scroll.vadjustment().upper(), (36 * n) as f64);
+        }
+    });
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb"]
+fn bottom_pins_follow_visual_order_and_keep_shortcuts() {
+    check(|popup, log| {
+        let pins = || {
+            (21..=28)
+                .map(|id| Row {
+                    pin: (id == 22).then(|| "g".to_owned()),
+                    ..row(id)
+                })
+                .collect()
+        };
+        popup.set_rows(pins(), (1..=20).map(row).collect());
+        popup.set_pins_position(clippy_core::PinTo::Bottom);
+        settle();
+        let ui = &popup.0;
+        assert_eq!(
+            ui.history.scroll.next_sibling(),
+            Some(ui.separator.clone().upcast())
+        );
+        assert_eq!(
+            ui.separator.next_sibling(),
+            Some(ui.pins.scroll.clone().upcast())
+        );
+        keys("Return ctrl+End Return");
+        assert!(visible(&ui.pins));
+        keys("ctrl+Home Return Page_Down");
+        assert!(visible(&ui.history));
+        keys("ctrl+End Up Up Up Up Up Up Up Up Return Down Return");
+        assert!(visible(&ui.pins));
+        keys("Up Return alt+1 alt+g");
+        assert!(visible(&ui.history));
+        assert_eq!(
+            *log.borrow(),
+            [
+                selected(1),
+                selected(28),
+                selected(1),
+                selected(20),
+                selected(21),
+                selected(20),
+                selected(1),
+                selected(22),
+            ]
+        );
+
+        popup.set_rows(pins(), vec![row(20)]);
+        keys("alt+2 Return");
+        assert!(log.borrow().ends_with(&[selected(22), selected(20)]));
+        keys("ctrl+End");
+        popup.set_rows((21..=27).map(row).collect(), vec![row(20)]);
+        keys("Return");
+        assert_eq!(log.borrow_mut().pop(), Some(selected(27)));
+        assert!(visible(&ui.pins));
+        popup.set_rows(pins(), (1..=20).map(row).collect());
+        keys("Return");
+        assert_eq!(log.borrow_mut().pop(), Some(selected(27)));
+        keys("g");
+        popup.set_rows(pins(), (5..=19).map(row).collect());
+        keys("Return");
+        assert_eq!(log.borrow_mut().pop(), Some(selected(5)));
+        assert!(visible(&ui.history));
+        popup.set_pins_position(clippy_core::PinTo::Top);
+        keys("Return ctrl+Home Return");
+        assert!(log.borrow().ends_with(&[selected(5), selected(21)]));
+    });
+}
+
+fn preview(text: &str) -> Preview {
+    Preview {
+        content: PreviewContent::Text(text.into()),
+        application: Some("Text Editor".into()),
+        first_copied_at: 1_760_000_000_000,
+        last_copied_at: 1_760_003_600_000,
+        number_of_copies: 3,
+    }
+}
+
+fn descendant<T: IsA<gtk::Widget>>(widget: &impl IsA<gtk::Widget>) -> Option<T> {
+    let mut next = widget.first_child();
+    while let Some(child) = next {
+        next = child.next_sibling();
+        if !child.is_visible() {
+            continue;
+        }
+        if child.is::<T>() {
+            return child.downcast().ok();
+        }
+        if let Some(found) = descendant::<T>(&child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb, GTK_A11Y=test"]
+fn preview_follows_selection_and_drops_stale_replies() {
+    check(|popup, _| {
+        let requests = Rc::new(RefCell::new(vec![]));
+        let received = requests.clone();
+        popup.set_preview_options(false, Duration::from_millis(30));
+        popup.on_preview_request(move |_, id| received.borrow_mut().push(id));
+        let window = &popup.0.window;
+        let pane = || descendant::<gtk::Popover>(window).filter(|p| p.is_mapped());
+        let height = window.height();
+        keys("Down");
+        assert!(requests.borrow().is_empty());
+        assert!(pane().is_none());
+        keys("F4");
+        assert_eq!(*requests.borrow(), [2]);
+        let image = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8,
+            &glib::Bytes::from_static(&[1, 2, 3]),
+            3,
+        )
+        .upcast::<gdk::Texture>();
+        let weak = image.downgrade();
+        popup.set_preview(
+            2,
+            Preview {
+                content: PreviewContent::Image(image),
+                ..preview("")
+            },
+        );
+        settle();
+        assert!(descendant::<gtk::Picture>(&pane().unwrap())
+            .unwrap()
+            .is_mapped());
+        assert_eq!((window.width(), window.height()), (450, height));
+        keys("Down");
+        assert_eq!(*requests.borrow(), [2, 3]);
+        assert!(weak.upgrade().is_none());
+        popup.set_preview(3, preview("Selected"));
+        popup.set_preview(2, preview("Stale"));
+        settle();
+        let text = descendant::<gtk::TextView>(&pane().unwrap()).unwrap();
+        assert_eq!(
+            text.buffer()
+                .text(&text.buffer().start_iter(), &text.buffer().end_iter(), true),
+            "Selected"
+        );
+        assert!(gtk::test_accessible_has_property(
+            &text,
+            gtk::AccessibleProperty::Label
+        ));
+        keys("F4 Down");
+        popup.set_preview(4, preview("Closed"));
+        assert!(pane().is_none());
+        assert_eq!(*requests.borrow(), [2, 3]);
+        keys("F4 x");
+        assert!(pane().is_none());
+        assert_eq!(popup.0.search.text(), "x");
+        popup.set_rows(vec![], vec![row(12)]);
+        keys("F4");
+        // GTK can dismiss the preview independently of its parent.
+        let dismissed = pane().unwrap();
+        popup.set_preview(12, preview("Current clip"));
+        assert!(dismissed.child().is_some());
+        dismissed.popdown();
+        settle();
+        popup.set_preview(12, preview("Late reply"));
+        assert!(dismissed.child().is_none());
+        keys("F4");
+        assert!(pane().is_some());
+        popup.hide();
+        assert!(pane().is_none());
+        popup.show();
+        settle();
+        assert!(pane().is_none());
+        assert_eq!(*requests.borrow(), [2, 3, 4, 12, 12]);
+    });
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb"]
+fn preview_waits_for_rest_and_respects_manual_close() {
+    check(|popup, _| {
+        let requests = Rc::new(RefCell::new(vec![]));
+        let received = requests.clone();
+        popup.on_preview_request(move |popup, id| {
+            received.borrow_mut().push(id);
+            popup.set_preview(id, preview("Ready"));
+        });
+        popup.set_preview_options(true, Duration::from_millis(180));
+        keys("Down");
+        assert!(requests.borrow().is_empty());
+        settle();
+        assert_eq!(*requests.borrow(), [2]);
+        keys("F4");
+        popup.set_rows(vec![], (1..=20).map(row).collect());
+        settle();
+        assert_eq!(*requests.borrow(), [2]);
+        keys("Down");
+        settle();
+        assert_eq!(*requests.borrow(), [2, 3]);
+        popup.hide();
+        popup.show();
+        settle();
+        assert_eq!(*requests.borrow(), [2, 3]);
+        popup.hide();
+        settle();
+        assert_eq!(*requests.borrow(), [2, 3]);
+    });
+}
