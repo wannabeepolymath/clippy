@@ -1,0 +1,170 @@
+#!/bin/bash
+# ./release check   Verify credentials, repository, signing and version. No uploads.
+# ./release yes     Build, sign, notarize, verify, then publish the checked DMG.
+set +x
+set -euo pipefail
+umask 077
+
+die() { printf 'Release stopped. %s\n' "$*" >&2; exit 1; }
+[[ $# == 1 && ( $1 == check || $1 == yes ) ]] || die 'Use ./release check or ./release yes'
+# Do not pass Apple credentials to the build, package plugins or GitHub CLI.
+apple=${APPLE_ID:-}
+team=${APPLE_TEAM_ID:-}
+password=${APPLE_APP_PASSWORD:-}
+unset APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD
+export GH_PROMPT_DISABLED=1 GH_HOST=github.com
+cd "$(dirname "$0")"
+root=$PWD
+repo=wannabeepolymath/clippy
+project=Clippy.xcodeproj
+bundle=io.github.wannabeepolymath.Clippy
+for tool in git gh jq xcodebuild xcrun security codesign ditto hdiutil spctl shasum plutil expect lipo; do
+  command -v "$tool" >/dev/null || die "Missing $tool"
+done
+for tool in notarytool stapler; do xcrun --find "$tool" >/dev/null || die "Missing $tool in Xcode"; done
+
+# Use the app target's Release settings, not the test targets or Debug settings.
+settings=$(plutil -convert json -o - "$project/project.pbxproj" | jq -er '
+  .objects as $o | $o[] | select(.isa=="PBXNativeTarget" and .name=="Clippy") |
+  $o[.buildConfigurationList].buildConfigurations[] | $o[.] |
+  select(.name=="Release") | .buildSettings |
+  [.MARKETING_VERSION, .CURRENT_PROJECT_VERSION, .PRODUCT_BUNDLE_IDENTIFIER] | @tsv')
+read -r version build identifier <<< "$settings"
+[[ $identifier == "$bundle" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $build =~ ^[1-9][0-9]*$ ]] ||
+  die 'Expected Clippy Release version x.y.z and a positive integer build number.'
+tag=v$version
+name=Clippy-$version.dmg
+echo "Clippy $version (build $build) → $repo $tag / $name"
+
+# Build only the published main snapshot. Unrelated local files cannot enter the archive.
+gh api "repos/$repo" --jq '.permissions.push' | grep -qx true ||
+  die "Run gh auth login with write access to $repo."
+commit=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+[[ $commit =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$commit^{commit}" ||
+  die 'Fetch the current GitHub main branch first.'
+inputs=(Clippy ClippyTests ClippyUITests "$project" Clippy.xctestplan appcast.xml LICENSE README.md)
+git diff --quiet "$commit" -- "${inputs[@]}" || die 'Commit and push the app changes to main first.'
+[[ -z $(git ls-files --others --exclude-standard -- "${inputs[@]}") ]] || die 'Untracked app files would be missing from the build.'
+git cat-file -e "$commit:$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+check_version() {
+  local tags releases
+  tags=$(gh api "repos/$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
+  if grep -Fxq "refs/tags/$tag" <<< "$tags"; then die "$tag already exists. Bump the app version."; fi
+  releases=$(gh api "repos/$repo/releases?per_page=100" --paginate --jq '.[].tag_name')
+  if grep -Fxq "$tag" <<< "$releases"; then die "A release or draft already exists for $tag. Inspect it in GitHub."; fi
+  printf '%s\n' "$releases" | jq -Rse --arg version "$version" '
+    def parts: split(".") | map(tonumber);
+    split("\n") | map(select(test("^v?[0-9]+[.][0-9]+[.][0-9]+$")) | ltrimstr("v") | parts) |
+    all(.[]; . < ($version | parts))' >/dev/null || die 'A newer or equal release already exists.'
+}
+check_version
+echo "GitHub main verified at $commit"
+[[ -n $apple && -n $team && -n $password ]] || die 'Export APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD first.'
+[[ $team =~ ^[A-Z0-9]{10}$ ]] || die 'APPLE_TEAM_ID must be a 10-character Apple team ID.'
+identity=$(security find-identity -v -p codesigning |
+  awk -v team="$team" '/"Developer ID Application: / && index($0, "(" team ")\"") {print $2}')
+[[ $identity =~ ^[a-fA-F0-9]{40}$ ]] || die 'Expected one valid Developer ID Application identity for APPLE_TEAM_ID in Keychain.'
+
+notary() {
+  printf '%s\n' "$password" | expect -f "$root/scripts/notary.exp" "$@" --apple-id "$apple" --team-id "$team"
+}
+notary history | jq -e '.history | type=="array"' >/dev/null || die 'Apple authentication failed.'
+echo 'Signing identity and Apple notarization access verified.'
+[[ $1 == yes ]] || { echo 'Ready. Run ./release yes to publish.'; exit 0; }
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/clippy-release.XXXXXXXX")
+# The workspace is private. Files inside the distributed app need normal read permissions.
+umask 022
+mount="$work/mounted"
+cleanup() {
+  if [[ -d "$mount/Clippy.app" ]] && mount | grep -F " on $mount (" >/dev/null; then
+    hdiutil detach "$mount" || { echo "Eject $mount before removing $work" >&2; return; }
+  fi
+  rm -rf -- "$work"
+}
+trap 'status=$?; cleanup; exit "$status"' EXIT
+trap 'exit 130' INT TERM HUP
+mkdir "$work/source" "$work/image" "$mount"
+git archive "$commit" -- "${inputs[@]}" | tar -xf - -C "$work/source"
+cd "$work/source"
+echo 'Archiving the universal Release app...'
+xcodebuild -quiet -project "$project" -scheme Clippy -configuration Release \
+  -destination 'generic/platform=macOS' -derivedDataPath "$work/DerivedData" \
+  -archivePath "$work/Clippy.xcarchive" -onlyUsePackageVersionsFromResolvedFile \
+  CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$team" CODE_SIGN_IDENTITY="$identity" \
+  CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO ONLY_ACTIVE_ARCH=NO 'ARCHS=arm64 x86_64' archive
+cd "$work"
+# Xcode exports and signs embedded Sparkle services with their own entitlements.
+cat > ExportOptions.plist <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>method</key><string>developer-id</string>
+  <key>teamID</key><string>$team</string>
+  <key>signingStyle</key><string>manual</string>
+  <key>signingCertificate</key><string>$identity</string>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict></plist>
+PLIST
+xcodebuild -quiet -exportArchive -archivePath Clippy.xcarchive -exportPath "$work/export" \
+  -exportOptionsPlist ExportOptions.plist
+app="$work/image/Clippy.app"
+ditto export/Clippy.app "$app"
+
+verify_app() {
+  local info="$1/Contents/Info.plist" signature
+  [[ $(plutil -extract CFBundleIdentifier raw "$info") == "$bundle" &&
+     $(plutil -extract CFBundleShortVersionString raw "$info") == "$version" &&
+     $(plutil -extract CFBundleVersion raw "$info") == "$build" ]] || die 'Built app identity or version mismatch.'
+  lipo -verify_arch arm64 x86_64 "$1/Contents/MacOS/Clippy" || die 'The app must support Apple silicon and Intel.'
+  codesign --verify --deep --strict --verbose=2 "$1"
+  signature=$(codesign -d --verbose=4 "$1" 2>&1)
+  grep -Fxq "TeamIdentifier=$team" <<< "$signature" && grep -q '^Authority=Developer ID Application:' <<< "$signature" &&
+    grep -q 'flags=.*runtime' <<< "$signature" && grep -q '^Timestamp=' <<< "$signature" ||
+    die 'Expected a timestamped Developer ID signature with hardened runtime.'
+  codesign -d --entitlements - --xml "$1" 2>/dev/null | plutil -convert json -o - - |
+    jq -e '."com.apple.security.app-sandbox" == true and
+      (."com.apple.security.get-task-allow" != true) and
+      (."com.apple.security.cs.disable-library-validation" != true)' >/dev/null ||
+    die 'Unexpected distribution entitlements.'
+}
+notarize() {
+  local result
+  echo "Submitting $1 to Apple..."
+  result=$(notary submit "$1" --wait --timeout 2h)
+  jq -r '"Apple submission \(.id) — \(.status)"' <<< "$result"
+  jq -e '.status == "Accepted"' <<< "$result" >/dev/null || die "Apple did not accept $1."
+  xcrun stapler staple "$2"
+  xcrun stapler validate "$2"
+}
+verify_app "$app"
+ditto -c -k --keepParent "$app" Clippy.zip
+notarize Clippy.zip "$app"
+spctl --assess --type execute --verbose "$app"
+ln -s /Applications image/Applications
+hdiutil create -srcfolder image -volname Clippy -format UDZO -fs HFS+ "$name"
+codesign --sign "$identity" --timestamp "$name"
+notarize "$name" "$name"
+codesign --verify --strict "$name"
+hdiutil verify "$name"
+spctl --assess --type open --context context:primary-signature --verbose "$name"
+hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$name"
+verify_app "$mount/Clippy.app"
+xcrun stapler validate "$mount/Clippy.app"
+spctl --assess --type execute --verbose "$mount/Clippy.app"
+hdiutil detach "$mount"
+shasum -a 256 "$name" > "$name.sha256"
+
+# A failed upload or comparison must never leave a public, partial release.
+check_version
+[[ $(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) == "$commit" ]] || die 'GitHub main changed during the build. Run again.'
+echo "Creating a draft for $tag..."
+gh release create "$tag" "$name" "$name.sha256" --repo "$repo" --target "$commit" \
+  --title "Clippy $version" --draft --notes "Clippy $version (build $build) for macOS 14 or later. Open $name and drag Clippy into Applications. Supports Apple silicon and Intel."
+gh release download "$tag" --repo "$repo" --dir downloaded
+cmp "$name" "downloaded/$name"
+cmp "$name.sha256" "downloaded/$name.sha256"
+(cd downloaded && shasum -a 256 -c "$name.sha256")
+gh release edit "$tag" --repo "$repo" --draft=false --latest --target "$commit"
+url=$(gh release view "$tag" --repo "$repo" --json url,isDraft --jq 'select(.isDraft == false) | .url')
+[[ -n $url ]] || die 'Could not confirm publication. Check the GitHub release.'
+echo "$url"
