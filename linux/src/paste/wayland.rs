@@ -1,0 +1,103 @@
+use super::{Keys, Result};
+use rustix::fs::{memfd_create, MemfdFlags};
+use std::{cell::RefCell, fs::File, io::Write, os::fd::AsFd, time::Instant};
+use wayland_client::{
+    backend::WaylandError,
+    delegate_noop,
+    globals::{registry_queue_init, GlobalListContents},
+    protocol::{
+        wl_keyboard::{KeyState, KeymapFormat},
+        wl_registry,
+        wl_seat::WlSeat,
+    },
+    Connection, Dispatch, EventQueue, QueueHandle,
+};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1 as Manager,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1 as Keyboard,
+};
+
+// XKB codes are evdev + 8. Only V generates key events. The protocol
+// transmits the depressed modifier mask separately on this keyboard.
+const V: u32 = 47;
+const SHIFT: u32 = 1;
+const CONTROL: u32 = 4;
+const KEYMAP: &str = r#"xkb_keymap {
+    xkb_keycodes { minimum = 8; maximum = 255; <AB04> = 55; };
+    xkb_types { include "complete" };
+    xkb_compatibility { include "complete" };
+    xkb_symbols { key <AB04> { [ v, V ] }; };
+};"#;
+
+pub(super) struct Wayland {
+    queue: RefCell<EventQueue<State>>,
+    keyboard: Keyboard,
+    start: Instant,
+}
+
+struct State;
+delegate_noop!(State: ignore WlSeat);
+delegate_noop!(State: Manager);
+delegate_noop!(State: Keyboard);
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Wayland {
+    pub(super) fn connect() -> Result<Self> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+        let qh = queue.handle();
+        let manager: Manager = globals.bind(&qh, 1..=1, ())?;
+        let seat: WlSeat = globals.bind(&qh, 1..=1, ())?;
+        let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
+        let mut fd = File::from(memfd_create(c"clippy-keymap", MemfdFlags::CLOEXEC)?);
+        fd.write_all(KEYMAP.as_bytes())?;
+        fd.write_all(&[0])?;
+        keyboard.keymap(
+            KeymapFormat::XkbV1 as u32,
+            fd.as_fd(),
+            KEYMAP.len() as u32 + 1,
+        );
+        queue.roundtrip(&mut State)?;
+        Ok(Self {
+            queue: queue.into(),
+            keyboard,
+            start: Instant::now(),
+        })
+    }
+
+    pub(super) fn paste(&self, keys: Keys) -> Result<()> {
+        // Drain seat/registry changes without waiting for the compositor.
+        let mut queue = self.queue.borrow_mut();
+        if let Some(reader) = queue.prepare_read() {
+            match reader.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        queue.dispatch_pending(&mut State)?;
+        let mask = match keys {
+            Keys::CtrlV => CONTROL,
+            Keys::CtrlShiftV => CONTROL | SHIFT,
+        };
+        let time = self.start.elapsed().as_millis() as u32;
+        // Always queue both releases before the first fallible operation.
+        self.keyboard.modifiers(mask, 0, 0, 0);
+        self.keyboard.key(time, V, KeyState::Pressed as u32);
+        self.keyboard.key(time, V, KeyState::Released as u32);
+        self.keyboard.modifiers(0, 0, 0, 0);
+        queue.flush()?;
+        Ok(())
+    }
+}
