@@ -775,3 +775,49 @@ fn unsupported_ignore_has_diagnostic() {
     assert_eq!(errors[0].0, bad);
     assert!(!errors[0].1.is_empty());
 }
+
+#[test]
+fn mixed_search_falls_back_per_group() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        search_mode: SearchMode::Mixed,
+        ..Settings::default()
+    })?;
+    let pin = add(&mut h, "^foo", 1);
+    h.toggle_pin(pin)?;
+    let row = add(&mut h, "foo bar", 2);
+    assert_eq!(hits(&h, "^foo"), [pin, row]);
+    h.set_settings(Settings {
+        pin_to: PinTo::Bottom,
+        ..h.settings().clone()
+    })?;
+    assert_eq!(hits(&h, "^foo"), [row, pin]);
+    Ok(())
+}
+
+#[test]
+fn unicode_fuzzy_offsets_use_original_bytes() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        search_mode: SearchMode::Fuzzy,
+        ..Settings::default()
+    })?;
+    add(&mut h, "İ École", 1);
+    assert_eq!(h.search("école")[0].ranges[0], 3..9);
+    assert_eq!(h.search("iÉ")[0].ranges, [0..2, 3..5]);
+    Ok(())
+}
+
+#[test]
+fn fuzzy_query_limit_only_affects_fuzzy() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        search_mode: SearchMode::Fuzzy,
+        ..Settings::default()
+    })?;
+    let query = "é".repeat(257);
+    let row = add(&mut h, &query, 1);
+    assert_eq!(hits(&h, &"é".repeat(256)), [row]);
+    assert!(h.search(&query).is_empty());
+    assert!(h.search(&"x".repeat(50_000)).is_empty());
+    h.set_settings(Settings::default())?;
+    assert_eq!(hits(&h, &query), [row]);
+    Ok(())
+}

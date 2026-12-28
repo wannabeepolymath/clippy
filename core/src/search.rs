@@ -1,7 +1,7 @@
 use crate::{History, Item, PinTo, SearchMode};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use regex::RegexBuilder;
-use std::{cmp::Reverse, ops::Range};
+use std::{borrow::Cow, cmp::Reverse, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -27,27 +27,34 @@ impl History {
                 .collect();
         }
         let mode = self.settings.search_mode;
-        if matches!(mode, SearchMode::Exact | SearchMode::Mixed) {
-            let hits = simple(groups, &regex::escape(query), true);
-            if !hits.is_empty() || mode == SearchMode::Exact {
-                return hits;
-            }
-        }
-        if matches!(mode, SearchMode::Regexp | SearchMode::Mixed) {
-            let hits = simple(groups, query, false);
-            if !hits.is_empty() || mode == SearchMode::Regexp {
-                return hits;
-            }
-        }
-        let matcher = SkimMatcherV2::default()
-            .ignore_case()
-            .element_limit(512 * 1024);
         let mut hits = Vec::new();
-        for group in groups {
+        for group in groups.into_iter().filter(|g| !g.is_empty()) {
+            let start = hits.len();
+            if matches!(mode, SearchMode::Exact | SearchMode::Mixed) {
+                hits.extend(simple(group, &regex::escape(query), true));
+                if hits.len() != start || mode == SearchMode::Exact {
+                    continue;
+                }
+            }
+            if matches!(mode, SearchMode::Regexp | SearchMode::Mixed) {
+                hits.extend(simple(group, query, false));
+                if hits.len() != start || mode == SearchMode::Regexp {
+                    continue;
+                }
+            }
+            // Longer queries skip fuzzy matching. Exact and regexp remain unlimited.
+            const MAX_FUZZY_QUERY_CHARS: usize = 256;
+            if query.chars().nth(MAX_FUZZY_QUERY_CHARS).is_some() {
+                continue;
+            }
+            let query = fuzzy_case(query);
+            let matcher = SkimMatcherV2::default()
+                .ignore_case()
+                .element_limit(512 * 1024);
             let mut scored = group
                 .iter()
                 .filter_map(|item| {
-                    let (score, ranges) = fuzzy(&matcher, &item.title, query)?;
+                    let (score, ranges) = fuzzy(&matcher, &item.title, &query)?;
                     Some((
                         Reverse(score),
                         Hit {
@@ -64,16 +71,15 @@ impl History {
     }
 }
 
-fn simple(groups: [&[Item]; 2], pattern: &str, insensitive: bool) -> Vec<Hit> {
+fn simple(group: &[Item], pattern: &str, insensitive: bool) -> Vec<Hit> {
     let Ok(re) = RegexBuilder::new(pattern)
         .case_insensitive(insensitive)
         .build()
     else {
         return vec![];
     };
-    groups
-        .into_iter()
-        .flatten()
+    group
+        .iter()
         .filter_map(|item| {
             let found = re.find(&item.title)?;
             Some(Hit {
@@ -84,9 +90,27 @@ fn simple(groups: [&[Item]; 2], pattern: &str, insensitive: bool) -> Vec<Hit> {
         .collect()
 }
 
+// Keep one scalar per original index. No normalization or full folding (ß/SS).
+fn fuzzy_case(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        s.chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c
+                } else {
+                    c.to_lowercase().next().unwrap_or(c)
+                }
+            })
+            .collect(),
+    )
+}
+
 fn fuzzy(matcher: &SkimMatcherV2, s: &str, query: &str) -> Option<(i64, Vec<Range<usize>>)> {
     let end = s.char_indices().nth(5000).map_or(s.len(), |(i, _)| i);
-    let (score, positions) = matcher.fuzzy_indices(&s[..end], query)?;
+    let (score, positions) = matcher.fuzzy_indices(&fuzzy_case(&s[..end]), query)?;
     let mut positions = positions.into_iter().peekable();
     let mut ranges: Vec<Range<usize>> = vec![];
     for (index, (offset, ch)) in s.char_indices().enumerate() {
