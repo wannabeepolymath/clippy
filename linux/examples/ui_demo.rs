@@ -1,8 +1,11 @@
 //! cargo run -p clippy --example ui_demo -- [--large] [--timing] [--empty-window] [--reopen]
+//!     [--bottom] [--one-pin | --many-pins]
 //! The demo prints selections without closing, so modes can be compared.
 //! Escape on an empty query or Quit ends it. With --reopen, the first
 //! dismissal reopens the same window after 100 ms for warm timing.
-use clippy::ui::{Action, Popup, Row};
+//! F4 opens the preview, and --timing reports each opening from the key press.
+use clippy::ui::{Action, Popup, Preview, PreviewContent, Row};
+use clippy_core::PinTo;
 use gtk::{gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, OnceCell},
@@ -20,6 +23,12 @@ fn main() -> glib::ExitCode {
     }
     let empty = flag("--empty-window");
     let reopen = flag("--reopen");
+    let bottom = flag("--bottom");
+    let pins = match (flag("--one-pin"), flag("--many-pins")) {
+        (true, _) => 1,
+        (_, true) => 8,
+        _ => 2,
+    };
     let app = gtk::Application::builder()
         .application_id("io.github.wannabeepolymath.Clippy.Demo")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -37,7 +46,12 @@ fn main() -> glib::ExitCode {
             memory();
             return;
         }
-        let samples = samples(count);
+        let mut samples = samples(count);
+        for (index, row) in samples.iter_mut().enumerate().take(8) {
+            row.pin = (index < pins).then(|| "grabcdef"[index..=index].to_string());
+        }
+        let samples = Rc::new(samples);
+        let clips = samples.clone();
         let initial = filter(&samples, "");
         let demo = Rc::downgrade(&holder);
         let application = app.downgrade();
@@ -52,7 +66,7 @@ fn main() -> glib::ExitCode {
                         let (pins, history) = filter(&samples, &query);
                         set_rows(popup, pins, history, timing);
                     }
-                    Action::NeedThumbnail(id) => popup.set_thumbnail(id, &texture(id)),
+                    Action::NeedThumbnail(id) => popup.set_thumbnail(id, &texture(id, 56, 56)),
                     Action::Closed if reopen && !reopened.replace(true) => {
                         let popup = popup.clone();
                         let application = application.clone();
@@ -61,7 +75,7 @@ fn main() -> glib::ExitCode {
                             popup.toggle();
                             if timing {
                                 if let Some(app) = application.upgrade() {
-                                    first_frame(&app, start, show, "reopen");
+                                    first_frame(&window(&app), start, show, "reopen");
                                 }
                             }
                         });
@@ -75,11 +89,46 @@ fn main() -> glib::ExitCode {
                 }
             })
         });
+        if bottom {
+            popup.set_pins_position(PinTo::Bottom);
+        }
+        let pressed = Rc::new(Cell::new(None));
+        let key = pressed.clone();
+        popup.on_preview_request(glib::clone!(
+            #[weak]
+            app,
+            move |popup, id| {
+                println!("Preview {id}");
+                popup.set_preview(id, preview(&clips[id as usize - 1]));
+                if let Some(press) = key.take().filter(|_| timing) {
+                    // GTK parents the popover to the popup's body, after its rows.
+                    let popover = window(&app)
+                        .child()
+                        .and_then(|body| body.last_child())
+                        .and_downcast::<gtk::Popover>()
+                        .expect("open preview");
+                    first_frame(&popover, start, press, "F4");
+                }
+            }
+        ));
+        // Controllers run newest first, so this sees F4 before the popup does.
+        let keys = gtk::EventControllerLegacy::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_event(move |_, event| {
+            // The popup handles the press synchronously. Any later event clears it.
+            let f4 = event.event_type() == gdk::EventType::KeyPress
+                && event
+                    .downcast_ref::<gdk::KeyEvent>()
+                    .is_some_and(|key| key.keyval() == gdk::Key::F4);
+            pressed.set(f4.then(glib::monotonic_time));
+            glib::Propagation::Proceed
+        });
+        window(app).add_controller(keys);
         set_rows(popup, initial.0, initial.1, timing);
         let show = glib::monotonic_time();
         popup.show();
         if timing {
-            first_frame(app, start, show, "show");
+            first_frame(&window(app), start, show, "show");
             memory();
         }
     });
@@ -95,11 +144,21 @@ fn set_rows(popup: &Popup, pins: Vec<Row>, history: Vec<Row>, timing: bool) {
     }
 }
 
-fn first_frame(app: &gtk::Application, start: i64, show: i64, phase: &'static str) {
-    let window = app.windows().into_iter().next().expect("demo window");
-    let clock = window.frame_clock().expect("realized window");
+fn window(app: &gtk::Application) -> gtk::Window {
+    app.windows().into_iter().next().expect("demo window")
+}
+
+fn first_frame(native: &impl IsA<gtk::Native>, start: i64, show: i64, phase: &'static str) {
+    let surface = native.surface().expect("realized window");
+    // The shared clock can tick before Wayland gives a popup its size.
+    let popup = surface.is::<gdk::Popup>();
+    let clock = surface.frame_clock();
+    let surface = surface.downgrade();
     let seen = Cell::new(false);
     clock.connect_after_paint(move |clock| {
+        if popup && surface.upgrade().is_none_or(|s| s.width() < 100) {
+            return;
+        }
         if seen.replace(true) {
             return;
         }
@@ -194,32 +253,74 @@ fn samples(count: usize) -> Vec<Row> {
         .collect()
 }
 
-fn texture(id: i64) -> gdk::Texture {
-    let mut pixels = Vec::new();
-    for y in 0i32..56 {
-        for x in 0i32..56 {
-            let rgb: [u8; 3] = if y > 45 - (x - 34).abs() / 3 {
-                [24, 43, 61]
-            } else if y > 31 + (x - 17).abs() / 2 {
-                [66, 84, 119]
-            } else if (x - 37).pow(2) + (y - 19).pow(2) < 64 {
-                [255, 238, 173]
+fn preview(row: &Row) -> Preview {
+    const CODE: &str = r#"use std::collections::HashMap;
+
+fn frequencies(text: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for word in text.split_whitespace() {
+        *counts.entry(word.to_lowercase()).or_default() += 1;
+    }
+    counts
+}
+
+fn main() {
+    for (word, count) in frequencies("the quick brown fox jumps over the lazy dog") {
+        println!("{count:>4}  {word}");
+    }
+}"#;
+    let content = if row.has_image {
+        PreviewContent::Image(texture(row.id, 1280, 720))
+    } else {
+        PreviewContent::Text(match row.id {
+            3 | 8 => CODE.to_string(),
+            6 | 13 => (1..=60)
+                .map(|n| format!("{n}. {}\n\n", row.title))
+                .collect(),
+            // One paragraph over the limit, so its end is cut off.
+            14 => format!("{} ", row.title).repeat(400),
+            _ => row.title.clone(),
+        })
+    };
+    let now = glib::real_time() / 1000;
+    Preview {
+        content,
+        application: (row.id % 4 != 0).then(|| "Text Editor".to_string()),
+        first_copied_at: now - row.id * 86_400_000,
+        last_copied_at: now - row.id * 60_000,
+        number_of_copies: row.id as u32 % 5 + 1,
+    }
+}
+
+/// The scene is 56 units high and extends to any width.
+fn texture(id: i64, width: i32, height: i32) -> gdk::Texture {
+    let scale = 56. / height as f32;
+    let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (x, y) = (x as f32 * scale, y as f32 * scale);
+            let rgb = if y > 45. - (x - 34.).abs() / 3. {
+                [24., 43., 61.]
+            } else if y > 31. + (x - 17.).abs() / 2. {
+                [66., 84., 119.]
+            } else if (x - 37.).powi(2) + (y - 19.).powi(2) < 64. {
+                [255., 238., 173.]
             } else {
                 match id {
-                    5 => [220 + y as u8 / 2, 91 + y as u8 * 2, 86],
-                    10 => [45 + y as u8 * 2, 94 + y as u8 * 2, 178],
-                    _ => [150 + y as u8, 101 + y as u8, 180],
+                    5 => [220. + y / 2., 91. + y * 2., 86.],
+                    10 => [45. + y * 2., 94. + y * 2., 178.],
+                    _ => [150. + y, 101. + y, 180.],
                 }
             };
-            pixels.extend_from_slice(&rgb);
+            pixels.extend(rgb.map(|channel| channel as u8));
         }
     }
     gdk::MemoryTexture::new(
-        56,
-        56,
+        width,
+        height,
         gdk::MemoryFormat::R8g8b8,
         &glib::Bytes::from_owned(pixels),
-        56 * 3,
+        width as usize * 3,
     )
     .upcast()
 }

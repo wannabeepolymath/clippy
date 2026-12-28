@@ -7,11 +7,14 @@ mod events;
 mod keys;
 mod list;
 mod model;
+mod preview;
 mod theme;
 
+use clippy_core::PinTo;
 use gtk::{accessible::Property, gdk, glib, prelude::*};
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use list::Section;
+pub use preview::{Preview, PreviewContent};
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,14 +103,17 @@ pub struct Popup(Rc<Inner>);
 
 struct Inner {
     window: gtk::ApplicationWindow,
+    body: gtk::Box,
     search: gtk::SearchEntry,
     pins: Section,
     history: Section,
+    pins_at_bottom: Cell<bool>,
     separator: gtk::Separator,
     empty: gtk::Label,
     buttons: Vec<gtk::Button>,
     footer_selection: Cell<Option<usize>>,
     query_changed: Cell<bool>,
+    preview: preview::Pane,
     emit: Box<dyn Fn(Action)>,
 }
 
@@ -119,7 +125,6 @@ impl Popup {
             .decorated(false)
             .resizable(false)
             .default_width(450)
-            .hide_on_close(true)
             .css_classes(["clippy-popup"])
             .build();
         if gtk::prelude::WidgetExt::display(&window)
@@ -177,14 +182,17 @@ impl Popup {
         }
         let inner = Rc::new(Inner {
             window,
+            body,
             search,
             pins,
             history,
+            pins_at_bottom: Cell::new(false),
             separator,
             empty,
             buttons,
             footer_selection: Cell::new(None),
             query_changed: Cell::new(false),
+            preview: preview::Pane::default(),
             emit: Box::new(on_action),
         });
         inner.connect();
@@ -197,20 +205,27 @@ impl Popup {
     pub fn set_rows(&self, pinned: Vec<Row>, unpinned: Vec<Row>) {
         let ui = &self.0;
         let pos = ui.position();
-        let keep = if ui.query_changed.replace(false) {
-            None
-        } else {
-            ui.row_id(pos).map(|id| {
-                pinned
-                    .iter()
-                    .chain(&unpinned)
-                    .position(|row| row.id == id)
-                    .map_or(pos, |index| index as u32)
-            })
-        };
+        let new_query = ui.query_changed.replace(false);
+        let selected = ui.row_id(pos).filter(|_| !new_query);
         ui.pins.replace(pinned);
         ui.history.replace(unpinned);
-        ui.reset(keep);
+        ui.reset(selected.map(|id| {
+            (0..ui.count())
+                .find(|pos| ui.row_id(*pos) == Some(id))
+                .unwrap_or(pos)
+        }));
+    }
+
+    /// Each section keeps its own selection and scroll position.
+    pub fn set_pins_position(&self, position: PinTo) {
+        let ui = &self.0;
+        ui.pins_at_bottom.set(position == PinTo::Bottom);
+        let [first, second] = ui.sections();
+        ui.body.reorder_child_after(&first.scroll, Some(&ui.search));
+        ui.body
+            .reorder_child_after(&ui.separator, Some(&first.scroll));
+        ui.body
+            .reorder_child_after(&second.scroll, Some(&ui.separator));
     }
 
     /// Late replies for recycled list items are ignored.
@@ -225,10 +240,11 @@ impl Popup {
         self.0.reset(None);
         self.0.window.present();
         self.0.search.grab_focus();
+        self.0.follow_selection();
     }
 
     pub fn hide(&self) {
-        self.0.window.set_visible(false);
+        self.0.hide();
     }
 
     pub fn toggle(&self) {
@@ -253,16 +269,38 @@ impl Inner {
                 (ui.emit)(Action::Closed);
             }
         ));
-        self.window.connect_is_active_notify(|window| {
-            if !window.is_active() {
-                window.set_visible(false);
+        self.window.connect_close_request(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_| {
+                ui.hide();
+                glib::Propagation::Stop
             }
-        });
+        ));
+        // Destroying the window skips hide.
+        self.window.connect_unrealize(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_| ui.stop_preview()
+        ));
+        self.window.connect_is_active_notify(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |window| {
+                if !window.is_active() {
+                    ui.hide();
+                }
+            }
+        ));
         self.search.connect_changed(glib::clone!(
             #[weak(rename_to = ui)]
             self,
             move |entry| {
                 ui.query_changed.set(true);
+                ui.close_preview();
+                ui.schedule_preview();
                 (ui.emit)(Action::Query(entry.text().to_string()));
             }
         ));
@@ -312,7 +350,13 @@ impl Inner {
         });
     }
 
-    fn reset(&self, keep: Option<u32>) {
+    /// Wayland popups must close before their parent.
+    fn hide(&self) {
+        self.stop_preview();
+        self.window.set_visible(false);
+    }
+
+    fn reset(self: &Rc<Self>, keep: Option<u32>) {
         let pins = self.pins.len();
         let history = self.history.len();
         self.pins.scroll.set_visible(pins != 0);
@@ -328,16 +372,34 @@ impl Inner {
             self.highlight(pos.min(last), true);
             return;
         }
+        for section in [&self.pins, &self.history] {
+            section.reset_scroll();
+        }
         let first = if history > 0 {
-            pins
+            self.offset(false)
         } else if pins > 0 {
             0
         } else {
             gtk::INVALID_LIST_POSITION
         };
         self.highlight(first, false);
-        for section in [&self.pins, &self.history] {
-            section.reset_scroll();
+    }
+
+    /// From top to bottom. Positions count through both, then the footer.
+    fn sections(&self) -> [&Section; 2] {
+        if self.pins_at_bottom.get() {
+            [&self.history, &self.pins]
+        } else {
+            [&self.pins, &self.history]
+        }
+    }
+
+    /// The position of a section's first row.
+    fn offset(&self, pinned: bool) -> u32 {
+        if pinned == self.pins_at_bottom.get() {
+            self.sections()[0].len()
+        } else {
+            0
         }
     }
 
@@ -346,24 +408,25 @@ impl Inner {
     }
 
     fn position(&self) -> u32 {
+        let [first, second] = self.sections();
         if let Some(index) = self.footer_selection.get() {
             self.count() + index as u32
-        } else if self.pins.selected() < self.pins.len() {
-            self.pins.selected()
+        } else if first.selected() < first.len() {
+            first.selected()
         } else {
-            self.pins.len().saturating_add(self.history.selected())
+            first.len().saturating_add(second.selected())
         }
     }
 
-    fn highlight(&self, position: u32, scroll: bool) {
+    fn highlight(self: &Rc<Self>, position: u32, scroll: bool) {
         if let Some(old) = self.footer_selection.take() {
             self.buttons[old].remove_css_class("current");
             self.search
                 .reset_relation(gtk::AccessibleRelation::ActiveDescendant);
         }
-        self.pins.select(position, scroll);
-        self.history
-            .select(position.wrapping_sub(self.pins.len()), scroll);
+        let [first, second] = self.sections();
+        first.select(position, scroll);
+        second.select(position.wrapping_sub(first.len()), scroll);
         if let Some(index) = position.checked_sub(self.count()) {
             let index = index as usize;
             if let Some(button) = self.buttons.get(index) {
@@ -375,13 +438,15 @@ impl Inner {
                     )]);
             }
         }
+        self.follow_selection();
     }
 
     fn row_id(&self, position: u32) -> Option<i64> {
-        if position < self.pins.len() {
-            self.pins.id(position)
+        let [first, second] = self.sections();
+        if position < first.len() {
+            first.id(position)
         } else {
-            self.history.id(position - self.pins.len())
+            second.id(position - first.len())
         }
     }
 

@@ -1,3 +1,13 @@
+//! | Keys | Action |
+//! | --- | --- |
+//! | Up / Down, Ctrl+P / Ctrl+N, Page Up / Page Down | Move through the clips |
+//! | Home / End with an empty search, Ctrl+Home / Ctrl+End | First or last clip |
+//! | Enter, Ctrl+Enter, Alt+Enter, Alt+Shift+Enter | Select, copy, paste, paste without formatting |
+//! | Alt+1 to Alt+9, Alt+letter | Select from the history, from the pins |
+//! | F4 | Open or close the preview now |
+//! | Alt+Delete, Ctrl+Shift+P | Delete, pin or unpin |
+//! | Escape, Ctrl+U | Clear the search. Escape on an empty search closes the popup |
+//! | Tab / Shift+Tab, or Ctrl+F12, Ctrl+Shift+F12, Ctrl+comma, F1, Ctrl+Q | The footer, from left to right |
 use super::{Action, Inner, SelectMode, FOOTER};
 use gtk::{
     gdk::{self, Key, ModifierType as Mods},
@@ -59,7 +69,7 @@ impl Inner {
         self.window.add_controller(keys);
     }
 
-    fn key(&self, key: Key, mods: Mods) -> bool {
+    fn key(self: &Rc<Self>, key: Key, mods: Mods) -> bool {
         let count = self.count();
         let pos = self.position();
         let last = count + FOOTER.len() as u32 - 1;
@@ -89,7 +99,7 @@ impl Inner {
         }
 
         let last = count.saturating_sub(1);
-        let page = if pos < self.pins.len() {
+        let page = if self.pins.selected() < self.pins.len() {
             self.pins.page()
         } else {
             self.history.page()
@@ -118,7 +128,7 @@ impl Inner {
             return true;
         }
         match key {
-            Key::Escape if self.search.text().is_empty() => self.window.set_visible(false),
+            Key::Escape if self.search.text().is_empty() => self.hide(),
             Key::Escape => self.search.set_text(""),
             Key::u if mods == CTRL => self.search.set_text(""),
             Key::Return | Key::KP_Enter => {
@@ -139,6 +149,7 @@ impl Inner {
             Key::F12 if mods == CTRL => (self.emit)(Action::Clear),
             Key::F12 if mods == CTRL | SHIFT => (self.emit)(Action::ClearAll),
             Key::comma if mods == CTRL => (self.emit)(Action::Preferences),
+            Key::F4 if mods.is_empty() => return self.toggle_preview(),
             Key::F1 if mods.is_empty() => (self.emit)(Action::About),
             Key::q if mods == CTRL => (self.emit)(Action::Quit),
             _ if mods.contains(ALT) && (mods - (ALT | CTRL | SHIFT)).is_empty() => {
@@ -146,11 +157,16 @@ impl Inner {
                     return false;
                 };
                 let index = match ch {
-                    '1'..='9' => Some(self.pins.len() + (ch as u32 - '1' as u32)),
-                    _ => self.pins.find_pin(&ch.to_string()),
+                    // A missing number must never reach the pins or the footer.
+                    '1'..='9' => Some(ch as u32 - '1' as u32)
+                        .filter(|index| *index < self.history.len())
+                        .map(|index| self.offset(false) + index),
+                    _ => self
+                        .pins
+                        .find_pin(&ch.to_string())
+                        .map(|index| self.offset(true) + index),
                 };
-                // A missing number shortcut must never activate the footer.
-                if let Some(index) = index.filter(|i| *i < count) {
+                if let Some(index) = index {
                     self.activate(index, shortcut_mode(mods));
                 } else {
                     return false;

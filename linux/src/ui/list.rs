@@ -46,7 +46,6 @@ impl Section {
     }
 
     pub fn connect(&self, ui: &Rc<Inner>, pinned: bool) {
-        let offset = move |ui: &Inner| if pinned { 0 } else { ui.pins.len() };
         self.factory.connect_setup(glib::clone!(
             #[weak]
             ui,
@@ -71,9 +70,14 @@ impl Section {
                     ui,
                     #[weak]
                     item,
-                    move |_, _, _| {
+                    move |motion, _, _| {
+                        // GTK repeats the last position without a time after a
+                        // layout change, such as the preview closing.
+                        if motion.current_event_time() == 0 {
+                            return;
+                        }
                         if item.position() != gtk::INVALID_LIST_POSITION {
-                            ui.highlight(offset(&ui) + item.position(), false);
+                            ui.highlight(ui.offset(pinned) + item.position(), false);
                         }
                     }
                 ));
@@ -129,7 +133,7 @@ impl Section {
             ui,
             move |_, position| {
                 ui.search.grab_focus();
-                ui.activate(offset(&ui) + position, SelectMode::Default);
+                ui.activate(ui.offset(pinned) + position, SelectMode::Default);
             }
         ));
     }
@@ -193,6 +197,13 @@ impl Section {
         // Otherwise SingleSelection scans the replacement model for the
         // old object, materializing the whole history just to discard it.
         self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+        // Even an unused automatic scrollbar has a minimum height of 46 px.
+        let fits = rows.len() as i32 * HEIGHT <= self.scroll.max_content_height();
+        self.scroll.set_vscrollbar_policy(if fits {
+            gtk::PolicyType::Never
+        } else {
+            gtk::PolicyType::Automatic
+        });
         self.store.replace(rows);
     }
 
