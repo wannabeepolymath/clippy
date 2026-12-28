@@ -164,7 +164,7 @@ fn filter(rows: &[Row], query: &str) -> (Vec<Row>, Vec<Row>) {
 fn samples(count: usize) -> Vec<Row> {
     const TEXT: &[&str] = &[
         "https://github.com/wannabeepolymath/Clippy",
-        "Thanks for the update! I’ll take a look today.",
+        "Dusk in the mountains.png",
         "git commit -m \"Ship it\"",
         "Oat milk, lemons, good coffee",
         "Sunset over the hills.png",
@@ -189,7 +189,7 @@ fn samples(count: usize) -> Vec<Row> {
             ),
             pin: ["g", "r"].get(index).map(|s| s.to_string()),
             ranges: vec![],
-            has_image: matches!(index, 4 | 9 | 15),
+            has_image: matches!(index, 1 | 4 | 9 | 15),
         })
         .collect()
 }

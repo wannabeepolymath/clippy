@@ -103,19 +103,21 @@ impl Section {
                 let data = data(item);
                 let row = data.borrow::<Row>();
                 let line = line(item);
-                if row.has_image {
-                    // A replacement model can bind the same ID to a new
-                    // widget before the old widget receives its unbind.
-                    let mut images = section.thumbnails.borrow_mut();
-                    if let Some(icon) = line.first_child().and_downcast::<gtk::Image>() {
-                        if images.get(&row.id).is_some_and(|thumb| thumb.image == icon) {
-                            images.remove(&row.id);
-                        }
-                    }
-                }
                 // Keep the label and motion controller across binds.
-                if pinned || row.has_image {
-                    line.remove(&line.first_child().expect("leading icon"));
+                if pinned {
+                    line.remove(&line.first_child().expect("pin"));
+                }
+                if row.has_image {
+                    let icon = line
+                        .first_child()
+                        .and_downcast::<gtk::Image>()
+                        .expect("thumbnail");
+                    // A new binding for this ID may already exist.
+                    let mut images = section.thumbnails.borrow_mut();
+                    if images.get(&row.id).is_some_and(|thumb| thumb.image == icon) {
+                        images.remove(&row.id);
+                    }
+                    line.remove(&icon);
                 }
                 if let Some(child) = line.first_child().and_then(|title| title.next_sibling()) {
                     line.remove(&child);
@@ -166,7 +168,8 @@ impl Section {
                     requested: false,
                 },
             );
-        } else if pinned {
+        }
+        if pinned {
             let icon = gtk::Image::from_icon_name("view-pin-symbolic");
             icon.add_css_class("pin");
             line.prepend(&icon);
@@ -217,7 +220,6 @@ impl Section {
             // Replace any pending scroll request, including one queued
             // immediately before Escape hid the window.
             self.view.scroll_to(0, gtk::ListScrollFlags::NONE, None);
-            self.scroll.vadjustment().set_value(0.);
         }
     }
 
@@ -241,21 +243,33 @@ impl Section {
     }
 
     pub fn request_visible(&self, emit: &dyn Fn(Action)) {
-        let mut ids = Vec::new();
-        for (&id, thumb) in self.thumbnails.borrow_mut().iter_mut() {
-            if thumb.requested || !thumb.image.is_mapped() {
+        // A synchronous callback may hide the popup, replace the list or
+        // supply more than one texture. Recheck each binding before emitting.
+        let pending: Vec<_> = self
+            .thumbnails
+            .borrow()
+            .iter()
+            .filter(|(_, t)| !t.requested)
+            .map(|(&id, t)| (id, t.image.clone()))
+            .collect();
+        for (id, image) in pending {
+            if !self.scroll.is_mapped() {
+                break;
+            }
+            let mut thumbnails = self.thumbnails.borrow_mut();
+            let Some(thumb) = thumbnails.get_mut(&id) else {
+                continue;
+            };
+            if thumb.requested || thumb.image != image || !image.is_mapped() {
                 continue;
             }
-            if let Some(rect) = thumb.image.compute_bounds(&self.scroll) {
+            if let Some(rect) = image.compute_bounds(&self.scroll) {
                 if rect.y() < self.scroll.height() as f32 && rect.y() + rect.height() > 0. {
                     thumb.requested = true;
-                    ids.push(id);
+                    drop(thumbnails);
+                    emit(Action::NeedThumbnail(id));
                 }
             }
-        }
-        // Release the borrow before calling back into the owner.
-        for id in ids {
-            emit(Action::NeedThumbnail(id));
         }
     }
 }
