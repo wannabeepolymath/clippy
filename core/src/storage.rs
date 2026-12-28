@@ -16,6 +16,21 @@ pub fn open(path: &Path) -> Result<Connection> {
             return Err(e.into());
         }
     }
+    #[cfg(unix)]
+    for suffix in ["", "-wal", "-shm"] {
+        use std::os::unix::fs::PermissionsExt;
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::symlink_metadata(&name) {
+            Ok(meta) if !meta.is_file() => return Err("Expected a regular history file".into()),
+            Ok(meta) if meta.permissions().mode() & 0o7777 != 0o600 => {
+                std::fs::set_permissions(name, std::fs::Permissions::from_mode(0o600))?
+            }
+            Ok(_) => (),
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -23,12 +38,14 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 pub fn initialize(db: &mut Connection) -> Result<()> {
+    let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+    if !matches!(version, 0 | 1) {
+        return Err(format!("Unsupported history schema version {version}").into());
+    }
     db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
-    match db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
-        1 => return Ok(()),
-        0 => (),
-        version => return Err(format!("Unsupported history schema version {version}").into()),
+    if version == 1 {
+        return Ok(());
     }
 
     let tx = db.transaction()?;
@@ -116,7 +133,12 @@ pub fn candidates(
 ) -> Result<HashSet<i64>> {
     let mut stmt = tx.prepare_cached("SELECT item_id FROM contents WHERE digest=?1 AND kind=?2")?;
     let mut candidates = HashSet::new();
+    // All kinds currently participate, including opaque source or browser metadata.
+    let mut seen = HashSet::new();
     for (index, (content, hash)) in contents.iter().zip(hashes).enumerate() {
+        if contents.len() > 1 && !seen.insert((&content.kind, hash)) {
+            continue;
+        }
         let ids = stmt.query_map(params![hash.as_bytes(), content.kind], |r| {
             r.get::<_, i64>(0)
         })?;
@@ -176,5 +198,27 @@ pub fn save_order(tx: &Transaction, items: &[Item]) -> Result<()> {
     for (index, item) in items.iter().enumerate() {
         stmt.execute(params![index, item.id])?;
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_pairs_need_one_lookup() -> Result<()> {
+    use rusqlite::StatementStatus;
+    let mut h = crate::History::in_memory(Settings::default())?;
+    let offer = vec![
+        Content {
+            kind: crate::TEXT.into(),
+            data: b"sample".to_vec()
+        };
+        1000
+    ];
+    let id = h.add(offer.clone(), None, 1)?;
+    let sql = "SELECT item_id FROM contents WHERE digest=?1 AND kind=?2";
+    h.db.prepare_cached(sql)?.reset_status(StatementStatus::Run);
+    assert_eq!(h.add(offer, None, 2)?, id);
+    assert_eq!(
+        h.db.prepare_cached(sql)?.get_status(StatementStatus::Run),
+        1
+    );
     Ok(())
 }

@@ -315,6 +315,8 @@ fn capacity_counts_only_unpinned_and_repeats_need_no_slot() -> Result<()> {
     assert!(h.add(vec![plain("disabled")], None, 7)?.is_none());
     assert_eq!(add(&mut h, "sticky", 8), pin);
     h.toggle_pin(c)?;
+    assert_eq!(h.contents(c)?, [plain("three")]);
+    assert!(h.add(vec![plain("disabled")], None, 9)?.is_none());
     assert!(h.contents(c)?.is_empty());
     assert_eq!(hits(&h, ""), [pin]);
     Ok(())
@@ -473,10 +475,15 @@ fn failed_add_and_trim_roll_back_database_and_list_together() -> Result<()> {
 fn unknown_schema_is_preserved() -> Result<()> {
     let dir = TempDir::new("future");
     let db = Connection::open(dir.path())?;
+    db.pragma_update(None, "journal_mode", "delete")?;
     db.pragma_update(None, "user_version", 2)?;
     drop(db);
     assert!(History::open(&dir.path(), Settings::default()).is_err());
     let db = Connection::open(dir.path())?;
+    assert_eq!(
+        db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?,
+        "delete"
+    );
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
         2
@@ -643,7 +650,7 @@ fn remove_formatting_keeps_files_and_leaves_nontext_alone() {
 }
 
 #[test]
-fn unpinning_at_capacity_evicts_the_sorted_tail() -> Result<()> {
+fn unpinning_defers_eviction_until_next_copy() -> Result<()> {
     let mut h = History::in_memory(Settings {
         size: 1,
         ..Settings::default()
@@ -652,15 +659,19 @@ fn unpinning_at_capacity_evicts_the_sorted_tail() -> Result<()> {
     h.toggle_pin(early)?;
     let later = add(&mut h, "later", 2);
     h.toggle_pin(early)?;
-    assert_eq!(hits(&h, ""), [later]);
+    assert_eq!(hits(&h, ""), [later, early]);
+    assert_eq!(h.contents(early)?, [plain("early")]);
+    assert_eq!(add(&mut h, "later", 3), later);
     assert!(h.contents(early)?.is_empty());
     h.toggle_pin(later)?;
     let newest = add(&mut h, "newest", 3);
     assert_eq!(add(&mut h, "later", 4), later);
     h.toggle_pin(later)?;
-    assert_eq!(hits(&h, ""), [later]);
+    assert_eq!(hits(&h, ""), [later, newest]);
+    let next = add(&mut h, "next", 5);
+    assert_eq!(hits(&h, ""), [next]);
     assert!(h.contents(newest)?.is_empty());
-    assert_eq!(h.contents(later)?, [plain("later")]);
+    assert!(h.contents(later)?.is_empty());
     Ok(())
 }
 
@@ -819,5 +830,43 @@ fn fuzzy_query_limit_only_affects_fuzzy() -> Result<()> {
     assert!(h.search(&"x".repeat(50_000)).is_empty());
     h.set_settings(Settings::default())?;
     assert_eq!(hits(&h, &query), [row]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_database_and_sidecars_are_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("permissions");
+    let path = dir.path();
+    let files = [
+        path.clone(),
+        path.with_extension("sqlite-wal"),
+        path.with_extension("sqlite-shm"),
+    ];
+    let link = dir.0.join("alias");
+    std::os::unix::fs::symlink(&path, &link)?;
+    let db = Connection::open(&path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.execute("CREATE TABLE seed (v)", [])?;
+    for f in &files {
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644))?;
+    }
+    assert!(History::open(&link, Settings::default()).is_err());
+    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o644);
+    let mut h = History::open(&path, Settings::default())?;
+    add(&mut h, "private", 1);
+    let modes = || {
+        files
+            .each_ref()
+            .map(|f| f.metadata().unwrap().permissions().mode() & 0o777)
+    };
+    assert_eq!(modes(), [0o600; 3]);
+    drop(h);
+    drop(db);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    let h = History::open(&path, Settings::default())?;
+    assert_eq!(modes(), [0o600; 3]);
+    assert_eq!(h.unpinned()[0].title, "private");
     Ok(())
 }
