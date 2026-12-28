@@ -18,7 +18,7 @@ root=$PWD
 repo=wannabeepolymath/clippy
 project=Clippy.xcodeproj
 bundle=io.github.wannabeepolymath.Clippy
-for tool in git gh jq xcodebuild xcrun security codesign ditto hdiutil spctl shasum plutil expect lipo; do
+for tool in git gh jq xcodebuild xcrun security codesign ditto diskutil hdiutil spctl shasum plutil expect lipo; do
   command -v "$tool" >/dev/null || die "Missing $tool"
 done
 for tool in notarytool stapler; do xcrun --find "$tool" >/dev/null || die "Missing $tool in Xcode"; done
@@ -39,13 +39,32 @@ echo "Clippy $version (build $build) → $repo $tag / $name"
 # Build only the published main snapshot. Unrelated local files cannot enter the archive.
 gh api "repos/$repo" --jq '.permissions.push' | grep -qx true ||
   die "Run gh auth login with write access to $repo."
-commit=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
-[[ $commit =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$commit^{commit}" ||
-  die 'Fetch the current GitHub main branch first.'
+github_main() {
+  local sha
+  sha=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || die 'Could not read GitHub main.'
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die 'Invalid GitHub main commit.'
+  if ! git -C "$root" cat-file -e "$sha^{commit}" 2>/dev/null; then
+    git -C "$root" fetch --quiet --no-tags --no-write-fetch-head "https://github.com/$repo.git" "$sha" ||
+      die 'Could not fetch the GitHub main commit.'
+  fi
+  echo "$sha"
+}
+commit=$(github_main)
 inputs=(Clippy ClippyTests ClippyUITests "$project" Clippy.xctestplan appcast.xml LICENSE README.md)
 git diff --quiet "$commit" -- "${inputs[@]}" || die 'Commit and push the app changes to main first.'
 [[ -z $(git ls-files --others --exclude-standard -- "${inputs[@]}") ]] || die 'Untracked app files would be missing from the build.'
 git cat-file -e "$commit:$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+check_source() {
+  local latest
+  latest=$(github_main) || exit 1
+  [[ $latest != "$commit" ]] || return 0
+  git -C "$root" merge-base --is-ancestor "$commit" "$latest" ||
+    die 'GitHub main no longer includes the built commit. Check the history before releasing.'
+  # A website push is fine. Keep the tag on the exact commit used by git archive.
+  git -C "$root" diff --quiet "$commit" "$latest" -- .gitattributes "${inputs[@]}" ||
+    die 'Release inputs changed on GitHub main. Build the updated app before publishing.'
+  echo "Release inputs unchanged. Keeping the built commit $commit."
+}
 check_version() {
   local tags releases
   tags=$(gh api "repos/$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
@@ -73,12 +92,21 @@ echo 'Signing identity and Apple notarization access verified.'
 [[ $1 == yes ]] || { echo 'Ready. Run ./release yes to publish.'; exit 0; }
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/clippy-release.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
 # The workspace is private. Files inside the distributed app need normal read permissions.
 umask 022
 mount="$work/mounted"
 cleanup() {
-  if [[ -d "$mount/Clippy.app" ]] && mount | grep -F " on $mount (" >/dev/null; then
-    hdiutil detach "$mount" || { echo "Eject $mount before removing $work" >&2; return; }
+  if mount | grep -F " on $mount (" >/dev/null; then
+    diskutil eject "$mount" || { echo "Eject $mount before removing $work" >&2; return; }
+  fi
+  if [[ $status != 0 && -s "$work/$name.sha256" ]]; then
+    local saved
+    saved=$(mktemp -d "$HOME/Library/Developer/Clippy-$version.XXXXXXXX") ||
+      { echo "Keeping verified files in $work" >&2; return; }
+    mv "$work/$name" "$work/$name.sha256" "$saved/" ||
+      { echo "Could not save all files. Check $work and $saved" >&2; return; }
+    echo "Verified DMG and checksum for $commit saved in $saved" >&2
   fi
   rm -rf -- "$work"
 }
@@ -144,22 +172,30 @@ ditto -c -k --keepParent "$app" Clippy.zip
 notarize Clippy.zip "$app"
 spctl --assess --type execute --verbose "$app"
 ln -s /Applications image/Applications
-hdiutil create -srcfolder image -volname Clippy -format UDZO -fs HFS+ "$name"
+if diskutil image create from --help >/dev/null 2>&1; then
+  diskutil image create from --volumeName Clippy --format UDZO image "$name"
+else
+  hdiutil create -srcfolder image -volname Clippy -format UDZO -fs HFS+ "$name"
+fi
 codesign --sign "$identity" --timestamp "$name"
 notarize "$name" "$name"
 codesign --verify --strict "$name"
 hdiutil verify "$name"
 spctl --assess --type open --context context:primary-signature --verbose "$name"
-hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$name"
+if diskutil image attach --help >/dev/null 2>&1; then
+  diskutil image attach --readOnly --nobrowse --mountPoint "$mount" "$name"
+else
+  hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$name"
+fi
 verify_app "$mount/Clippy.app"
 xcrun stapler validate "$mount/Clippy.app"
 spctl --assess --type execute --verbose "$mount/Clippy.app"
-hdiutil detach "$mount"
+diskutil eject "$mount"
 shasum -a 256 "$name" > "$name.sha256"
 
 # A failed upload or comparison must never leave a public, partial release.
 check_version
-[[ $(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) == "$commit" ]] || die 'GitHub main changed during the build. Run again.'
+check_source
 echo "Creating a draft for $tag..."
 gh release create "$tag" "$name" "$name.sha256" --repo "$repo" --target "$commit" \
   --title "Clippy $version" --draft --notes "Clippy $version (build $build) for macOS 14 or later. Open $name and drag Clippy into Applications. Supports Apple silicon and Intel."
@@ -167,6 +203,7 @@ gh release download "$tag" --repo "$repo" --dir downloaded
 cmp "$name" "downloaded/$name"
 cmp "$name.sha256" "downloaded/$name.sha256"
 (cd downloaded && shasum -a 256 -c "$name.sha256")
+check_source
 gh release edit "$tag" --repo "$repo" --draft=false --latest --target "$commit"
 url=$(gh release view "$tag" --repo "$repo" --json url,isDraft --jq 'select(.isDraft == false) | .url')
 [[ -n $url ]] || die 'Could not confirm publication. Check the GitHub release.'
