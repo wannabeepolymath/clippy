@@ -63,10 +63,11 @@ function mark(row) {
 function filter() {
   const query = input.value.trim().toLowerCase();
   for (const row of rows) {
-    row.hidden = !`${nameOf(row)} ${row.dataset.tags}`.toLowerCase().includes(query);
+    row.hidden = !nameOf(row).toLowerCase().includes(query);
     row.classList.remove('picked');
   }
   const matches = shown();
+  matches.forEach((row, i) => { row.querySelector('i').textContent = `⌘${i + 1}`; });
   mark(matches[0]);
   $('.empty').hidden = matches.length > 0;
   $('.clear').hidden = !input.value;
