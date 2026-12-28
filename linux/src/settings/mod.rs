@@ -319,9 +319,11 @@ impl Editor {
     fn history(self: &Rc<Self>, page: &gtk::Box, initial: &Config) {
         let rows = group(page, HISTORY);
         let editor = self.clone();
-        let size = spin(initial.history.size as f64, 10_000., move |n| {
-            editor.change(|c| c.history.size = n as usize)
-        });
+        let size = spin(
+            initial.history.size as f64,
+            config::MAX_HISTORY as f64,
+            move |n| editor.change(|c| c.history.size = n as usize),
+        );
         row(&rows, SIZE, SIZE_HINT, &size);
         self.choice(&rows, SORT, &ORDER, initial.history.sort_by, |c, value| {
             c.history.sort_by = value
