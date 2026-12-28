@@ -506,6 +506,47 @@ extension SharedStateTests {
       #expect(!Storage.canPrefetch(databaseBytes: mib, logBytes: nil))
     }
 
+    @Test("Saved repeat copies, pins and evictions survive a new on-disk container")
+    @available(macOS 15.0, *)
+    func reopenHistory() throws {
+      let files = FileManager.default
+      let directory = files.temporaryDirectory.appending(path: "clippy-test-\(UUID())")
+      try files.createDirectory(at: directory, withIntermediateDirectories: false)
+      defer { try? files.removeItem(at: directory) }
+      let url = directory.appending(path: "history.sqlite")
+      let storage = Storage.shared
+      let original = storage.container
+      defer { storage.container = original }
+      Defaults[.size] = 1
+      let payload = Data(repeating: 0x41, count: 1_048_576)
+
+      try autoreleasepool {
+        storage.container = try ModelContainer(for: HistoryItem.self, configurations: ModelConfiguration(url: url))
+        let isolated = History()
+        let rich = historyItem("keep", persisted: false)
+        rich.pin = "f"
+        rich.title = "alias"
+        rich.contents.append(HistoryItemContent(type: "public.data", value: payload))
+        isolated.add(rich)
+        isolated.add(historyItem("evict", persisted: false))
+        isolated.add(historyItem("keep", persisted: false))
+        isolated.add(historyItem("latest", persisted: false))
+        #expect(!storage.context.hasChanges)
+        storage.container = original
+      }
+
+      let reopened = try ModelContainer(for: HistoryItem.self, configurations: ModelConfiguration(url: url))
+      let reader = reopened.mainContext
+      let items = try reader.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.map(\.title).sorted() == ["alias", "latest"])
+      let pinned = try #require(items.first { $0.pin == "f" })
+      #expect(pinned.numberOfCopies == 2)
+      #expect(pinned.text == "keep")
+      let bytes = try #require(pinned.contents.first { $0.type == "public.data" }?.value)
+      #expect(bytes == payload)
+      #expect(try reader.fetchCount(FetchDescriptor<HistoryItemContent>()) == 3)
+    }
+
     @Test("Loading history includes pending edits and unsaved items")
     func reloadPendingChanges() async throws {
       let first = history.add(historyItem("original"))

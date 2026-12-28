@@ -95,12 +95,20 @@ extension SharedStateTests {
 
     @Test("Image title becomes the recognized text")
     func imageTitleBecomesRecognizedText() async throws {
-      let item = historyItem(textImage("Hello Clippy"))
-      let deadline = ContinuousClock.now + .seconds(10)
+      // Vision can compile its recognition model on the first request in a new
+      // sandbox. Verify that cold result and keep the original warm deadline.
+      try await expectRecognition("Hello Clippy", within: .seconds(180))
+      try await expectRecognition("Clipboard history", within: .seconds(10))
+    }
+
+    private func expectRecognition(_ text: String, within timeout: Duration) async throws {
+      let item = historyItem(textImage(text))
+      try #require(item.imageData != nil)
+      let deadline = ContinuousClock.now + timeout
       while item.title.isEmpty && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(100))
       }
-      #expect(item.title == "Hello Clippy")
+      try #require(item.title == text)
     }
 
     @Test("Title for file", arguments: ["/tmp/foo.bar", "/tmp/产品培训/产品培训.txt"])
