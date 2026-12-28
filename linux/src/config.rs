@@ -3,8 +3,8 @@ use gtk::{gio, glib, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
-    io::{ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    io::{self, ErrorKind, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -36,7 +36,16 @@ impl Default for Linux {
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(dir)?;
+    let meta = handle.metadata()?;
+    if meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o7777 != 0o700 {
+        handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub fn database() -> Result<PathBuf> {
@@ -50,26 +59,67 @@ fn path() -> PathBuf {
 }
 
 pub fn read() -> Config {
-    let (config, reason) = read_with_reason();
+    let (config, reason) = load().unwrap_or_else(|error| {
+        // A syntax or I/O failure says nothing about the chosen capacity.
+        // Disable eviction for this session only, never persist this limit.
+        let mut config = Config::default();
+        config.history.size = usize::MAX;
+        (config, Some(error.to_string()))
+    });
     if let Some(error) = reason {
-        eprintln!(
-            "Clippy: cannot read {}: {error}. Using defaults.",
-            path().display()
-        );
+        eprintln!("Clippy: {}: {error}", path().display());
     }
     config
 }
 
-/// Keep a parse failure available for the preferences notice.
+/// Keep the editable defaults and a content-free reason for Preferences.
+#[allow(dead_code)]
 pub fn read_with_reason() -> (Config, Option<String>) {
-    match fs::read_to_string(path()) {
-        Ok(text) => match toml::from_str(&text) {
-            Ok(config) => (config, None),
-            Err(error) => (Config::default(), Some(error.message().into())),
-        },
-        Err(e) if e.kind() == ErrorKind::NotFound => (Config::default(), None),
-        Err(e) => (Config::default(), Some(e.to_string())),
+    load().unwrap_or_else(|e| (Config::default(), Some(e.to_string())))
+}
+
+fn read_regular(file: &Path) -> io::Result<Vec<u8>> {
+    // Check the opened descriptor. O_NONBLOCK also covers replacement by a FIFO.
+    let mut input = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(file)?;
+    if !input.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular settings file"));
     }
+    let mut bytes = Vec::new();
+    input.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn load() -> Result<(Config, Option<String>)> {
+    let file = path();
+    private_dir(file.parent().expect("config directory"))?;
+    let bytes = match read_regular(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Config::default(), None)),
+        Err(e) => return Err(e.into()),
+    };
+    let mut table = toml::from_slice::<toml::Table>(&bytes).map_err(|e| {
+        let offset = e.span().map_or(0, |s| s.start);
+        format!("Invalid TOML syntax at byte {offset}. Using defaults without trimming history.")
+    })?;
+    let mut invalid = Vec::new();
+    table.retain(|key, value| {
+        let field = toml::Table::from_iter([(key.to_owned(), value.clone())]);
+        if field.try_into::<Config>().is_err() {
+            invalid.push(key.to_owned());
+            return false;
+        }
+        true
+    });
+    let reason = (!invalid.is_empty()).then(|| {
+        format!(
+            "Invalid value for {}. Using defaults for these settings.",
+            invalid.join(", ")
+        )
+    });
+    Ok((table.try_into()?, reason))
 }
 
 // The binary still compiles config separately until Preferences is wired up.
@@ -81,7 +131,6 @@ pub fn save(config: &Config) -> Result<()> {
 fn save_to(file: &Path, config: &Config) -> Result<()> {
     let dir = file.parent().expect("config directory");
     private_dir(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     let defaults = toml::Table::try_from(Config::default())?;
     let mut values = toml::Table::try_from(config)?;
     values.retain(|key, value| defaults.get(key) != Some(value));
@@ -103,7 +152,7 @@ fn save_to(file: &Path, config: &Config) -> Result<()> {
         }
         result
     };
-    match fs::read(file) {
+    match read_regular(file) {
         Ok(bytes) => {
             if toml::from_slice::<Config>(&bytes).is_err() {
                 replace(&file.with_extension("toml.bak"), &bytes)?;
@@ -133,7 +182,10 @@ fn create_defaults(file: &Path) -> Result<()> {
         "# Uncomment settings to change them. Restart Clippy to apply changes."
     )?;
     for line in toml::to_string(&Config::default())?.lines() {
-        writeln!(output, "# {line}")?;
+        // Popup::set_rows always puts the pinned section first on Linux.
+        if !line.starts_with("pin_to =") {
+            writeln!(output, "# {line}")?;
+        }
     }
     Ok(())
 }
