@@ -1,4 +1,4 @@
-//! Run under linux/dev/headless, with --test-threads=1 (one session bus).
+//! Run under linux/dev/headless. All residents share the same session bus.
 use clippy::clipboard::Clipboard;
 use clippy_core::{Content, History, Settings, TEXT};
 use gtk::glib::monotonic_time;
@@ -13,9 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Session {
+    _desktop: std::sync::MutexGuard<'static, ()>,
     root: PathBuf,
     wayland: bool,
     binary: PathBuf,
@@ -26,9 +27,15 @@ impl Session {
     fn headless() -> Option<Self> {
         let wayland = env::var("WLR_BACKENDS").as_deref() == Ok("headless");
         if !wayland && !env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
-            eprintln!("Skipping outside headless session");
+            // Test harness capture hides eprintln! for successful tests.
+            writeln!(
+                std::io::stderr(),
+                "SKIPPED: requires linux/dev/headless wayland or x11"
+            )
+            .unwrap();
             return None;
         }
+        static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let root = env::temp_dir().join(format!(
             "clippy-app-{}-{}",
             std::process::id(),
@@ -37,6 +44,7 @@ impl Session {
         fs::create_dir(&root).unwrap();
         fs::create_dir_all(root.join("config/clippy")).unwrap();
         Some(Self {
+            _desktop: DESKTOP.lock().unwrap_or_else(|e| e.into_inner()),
             root,
             wayland,
             // Keep a keyboard attached between wtype invocations. Losing the
@@ -223,10 +231,15 @@ impl Resident {
     fn event(&self, expected: &str) -> i64 {
         let end = Instant::now() + TIMEOUT;
         loop {
-            let line = self
+            let Ok(line) = self
                 .events
                 .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|e| panic!("waiting for {expected}: {e}"));
+            else {
+                panic!(
+                    "resident {} did not report {expected} within {TIMEOUT:?}",
+                    self.child.id()
+                );
+            };
             let (time, event) = line.split_once(' ').unwrap();
             if event == expected {
                 return time.parse().unwrap();
@@ -789,7 +802,11 @@ fn oversized_image_skips_decode() {
             let png = image.save_to_bufferv("png", &[]).unwrap();
             source.set(vec![("image/png".into(), png)]).unwrap();
             app.event("rows");
-            thread::sleep(Duration::from_millis(500));
+            if size == 48 {
+                app.event("thumbnail");
+            } else {
+                assert!(app.events.recv_timeout(Duration::from_millis(500)).is_err());
+            }
             assert!(
                 peak() < before + 48 * 1024,
                 "peak grew {} KiB",

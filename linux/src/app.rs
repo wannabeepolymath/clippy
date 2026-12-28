@@ -4,7 +4,7 @@ use clippy::{
     ui::{Action, Popup, Row, SelectMode},
 };
 use clippy_core::{without_formatting, Content, History, Item, Result};
-use gtk::{gdk, gdk_pixbuf::Pixbuf, gio, glib, prelude::*};
+use gtk::{gdk, gdk_pixbuf::PixbufLoader, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -297,22 +297,34 @@ impl App {
                 else {
                     continue;
                 };
-                let Ok(Ok((w, h, format, bytes, stride))) = gio::spawn_blocking(move || {
-                    let stream =
-                        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(image.data));
-                    let pixels = Pixbuf::from_stream_at_scale(
-                        &stream,
-                        height,
-                        height,
-                        true,
-                        gio::Cancellable::NONE,
-                    )?;
+                let Ok(Some((w, h, format, bytes, stride))) = gio::spawn_blocking(move || {
+                    // A full RGBA source at this limit costs 32 MiB transiently.
+                    const MAX_SOURCE_PIXELS: i64 = 8 * 1024 * 1024;
+                    let loader = PixbufLoader::new();
+                    let allowed = Rc::new(Cell::new(false));
+                    let accept = allowed.clone();
+                    loader.connect_size_prepared(move |loader, w, h| {
+                        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_SOURCE_PIXELS {
+                            loader.set_size(0, 0);
+                            return;
+                        }
+                        accept.set(true);
+                        let ratio = f64::from(height) / f64::from(w.max(h));
+                        let scale = |n: i32| ((f64::from(n) * ratio).round() as i32).max(1);
+                        loader.set_size(scale(w), scale(h));
+                    });
+                    let written = loader.write(&image.data);
+                    written.and(loader.close()).ok()?;
+                    if !allowed.get() {
+                        return None;
+                    }
+                    let pixels = loader.pixbuf()?;
                     let format = if pixels.has_alpha() {
                         gdk::MemoryFormat::R8g8b8a8
                     } else {
                         gdk::MemoryFormat::R8g8b8
                     };
-                    Ok::<_, glib::Error>((
+                    Some((
                         pixels.width(),
                         pixels.height(),
                         format,
@@ -327,6 +339,7 @@ impl App {
                 let Some(app) = weak.upgrade() else { break };
                 let texture = gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast();
                 app.popup.set_thumbnail(id, &texture);
+                mark("thumbnail");
                 cache.push_front((id, texture));
                 cache.truncate(32);
             }
