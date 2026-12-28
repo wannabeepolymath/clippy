@@ -6,3 +6,5 @@ description = "Clippy clipboard manager for Linux"
 
 [dependencies]
 clippy-core = { path = "../core" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+gtk4-layer-shell = "0.9"

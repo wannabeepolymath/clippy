@@ -1,0 +1,290 @@
+use super::{Action, Inner, Row, SelectMode, IMAGE, PINNED};
+use gtk::{accessible::Property, gdk, glib, pango, prelude::*};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+const HEIGHT: i32 = 36;
+
+struct Thumbnail {
+    image: gtk::Image,
+    requested: bool,
+}
+
+pub(super) struct Section {
+    pub scroll: gtk::ScrolledWindow,
+    view: gtk::ListView,
+    store: super::model::Rows,
+    selection: gtk::SingleSelection,
+    factory: gtk::SignalListItemFactory,
+    thumbnails: RefCell<HashMap<i64, Thumbnail>>,
+}
+
+impl Section {
+    pub fn new(name: &str, pinned: bool) -> Self {
+        let store = glib::Object::new::<super::model::Rows>();
+        let selection = gtk::SingleSelection::new(Some(store.clone()));
+        selection.set_autoselect(false);
+        selection.set_can_unselect(true);
+        let factory = gtk::SignalListItemFactory::new();
+        let view = gtk::ListView::new(Some(selection.clone()), Some(factory.clone()));
+        view.set_single_click_activate(true);
+        view.set_focusable(false);
+        view.update_property(&[Property::Label(name)]);
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(HEIGHT * if pinned { 4 } else { 9 })
+            .child(&view)
+            .build();
+        Self {
+            scroll,
+            view,
+            store,
+            selection,
+            factory,
+            thumbnails: RefCell::default(),
+        }
+    }
+
+    pub fn connect(&self, ui: &Rc<Inner>, pinned: bool) {
+        let offset = move |ui: &Inner| if pinned { 0 } else { ui.pins.len() };
+        self.factory.connect_setup(glib::clone!(
+            #[weak]
+            ui,
+            move |_, object| {
+                let item = object
+                    .downcast_ref::<gtk::ListItem>()
+                    .expect("ListView item");
+                item.set_focusable(false);
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
+                line.set_height_request(HEIGHT);
+                let title = gtk::Label::builder()
+                    .hexpand(true)
+                    .xalign(0.)
+                    .single_line_mode(true)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .build();
+                line.append(&title);
+                let motion = gtk::EventControllerMotion::new();
+                // React to real pointer movement, not rows scrolling under the cursor.
+                motion.connect_motion(glib::clone!(
+                    #[weak]
+                    ui,
+                    #[weak]
+                    item,
+                    move |_, _, _| {
+                        if item.position() != gtk::INVALID_LIST_POSITION {
+                            ui.highlight(offset(&ui) + item.position(), false);
+                        }
+                    }
+                ));
+                line.add_controller(motion);
+                item.set_child(Some(&line));
+            }
+        ));
+        self.factory.connect_bind(glib::clone!(
+            #[weak]
+            ui,
+            move |_, object| {
+                let item = object
+                    .downcast_ref::<gtk::ListItem>()
+                    .expect("ListView item");
+                let section = if pinned { &ui.pins } else { &ui.history };
+                section.bind(item, pinned);
+            }
+        ));
+        self.factory.connect_unbind(glib::clone!(
+            #[weak]
+            ui,
+            move |_, object| {
+                let item = object
+                    .downcast_ref::<gtk::ListItem>()
+                    .expect("ListView item");
+                let section = if pinned { &ui.pins } else { &ui.history };
+                let data = data(item);
+                let row = data.borrow::<Row>();
+                let line = line(item);
+                if row.has_image {
+                    // A replacement model can bind the same ID to a new
+                    // widget before the old widget receives its unbind.
+                    let mut images = section.thumbnails.borrow_mut();
+                    if let Some(icon) = line.first_child().and_downcast::<gtk::Image>() {
+                        if images.get(&row.id).is_some_and(|thumb| thumb.image == icon) {
+                            images.remove(&row.id);
+                        }
+                    }
+                }
+                // Keep the label and motion controller across binds.
+                if pinned || row.has_image {
+                    line.remove(&line.first_child().expect("leading icon"));
+                }
+                if let Some(child) = line.first_child().and_then(|title| title.next_sibling()) {
+                    line.remove(&child);
+                }
+            }
+        ));
+        self.view.connect_activate(glib::clone!(
+            #[weak]
+            ui,
+            move |_, position| {
+                ui.search.grab_focus();
+                ui.activate(offset(&ui) + position, SelectMode::Default);
+            }
+        ));
+    }
+
+    fn bind(&self, item: &gtk::ListItem, pinned: bool) {
+        let data = data(item);
+        let row = data.borrow::<Row>();
+        let line = line(item);
+        let title = line
+            .first_child()
+            .and_downcast::<gtk::Label>()
+            .expect("row title");
+        let text = if row.title.is_empty() && row.has_image {
+            IMAGE
+        } else {
+            &row.title
+        };
+        // Replacing one-byte characters keeps all Pango byte indices stable.
+        title.set_text(&text.replace(['\r', '\n', '\t', '\0'], " "));
+        title.set_attributes(highlights(&row).as_ref());
+        let accessible = if pinned {
+            format!("{PINNED}, {}", title.text())
+        } else {
+            title.text().to_string()
+        };
+        item.set_accessible_label(&accessible);
+
+        if row.has_image {
+            let image = gtk::Image::from_icon_name("image-x-generic-symbolic");
+            image.set_pixel_size(28);
+            line.prepend(&image);
+            self.thumbnails.borrow_mut().insert(
+                row.id,
+                Thumbnail {
+                    image,
+                    requested: false,
+                },
+            );
+        } else if pinned {
+            let icon = gtk::Image::from_icon_name("view-pin-symbolic");
+            icon.add_css_class("pin");
+            line.prepend(&icon);
+        }
+        let key = if pinned {
+            row.pin
+                .as_deref()
+                .filter(|key| !key.is_empty())
+                .map(str::to_uppercase)
+        } else {
+            (item.position() < 9).then(|| (item.position() + 1).to_string())
+        };
+        if let Some(key) = key {
+            let hint = gtk::Label::new(Some(&format!("Alt+{key}")));
+            hint.add_css_class("hint");
+            line.append(&hint);
+        }
+    }
+
+    pub fn replace(&self, rows: Vec<Row>) {
+        // Otherwise SingleSelection scans the replacement model for the
+        // old object, materializing the whole history just to discard it.
+        self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+        self.store.replace(rows);
+    }
+
+    pub fn len(&self) -> u32 {
+        self.store.n_items()
+    }
+
+    pub fn selected(&self) -> u32 {
+        self.selection.selected()
+    }
+
+    pub fn select(&self, pos: u32, scroll: bool) {
+        if pos < self.len() {
+            self.selection.set_selected(pos);
+            if scroll {
+                self.view.scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+            }
+        } else {
+            self.selection.set_selected(gtk::INVALID_LIST_POSITION);
+        }
+    }
+
+    pub fn reset_scroll(&self) {
+        if self.len() > 0 {
+            // Replace any pending scroll request, including one queued
+            // immediately before Escape hid the window.
+            self.view.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+            self.scroll.vadjustment().set_value(0.);
+        }
+    }
+
+    pub fn page(&self) -> u32 {
+        (self.scroll.height() / HEIGHT).max(1) as u32
+    }
+
+    pub fn id(&self, pos: u32) -> Option<i64> {
+        self.store.id(pos)
+    }
+
+    pub fn find_pin(&self, key: &str) -> Option<u32> {
+        self.store.find_pin(key)
+    }
+
+    pub fn set_thumbnail(&self, id: i64, texture: &gdk::Texture) {
+        if let Some(thumbnail) = self.thumbnails.borrow_mut().get_mut(&id) {
+            thumbnail.requested = true;
+            thumbnail.image.set_paintable(Some(texture));
+        }
+    }
+
+    pub fn request_visible(&self, emit: &dyn Fn(Action)) {
+        let mut ids = Vec::new();
+        for (&id, thumb) in self.thumbnails.borrow_mut().iter_mut() {
+            if thumb.requested || !thumb.image.is_mapped() {
+                continue;
+            }
+            if let Some(rect) = thumb.image.compute_bounds(&self.scroll) {
+                if rect.y() < self.scroll.height() as f32 && rect.y() + rect.height() > 0. {
+                    thumb.requested = true;
+                    ids.push(id);
+                }
+            }
+        }
+        // Release the borrow before calling back into the owner.
+        for id in ids {
+            emit(Action::NeedThumbnail(id));
+        }
+    }
+}
+
+fn data(item: &gtk::ListItem) -> glib::BoxedAnyObject {
+    item.item().and_downcast().expect("bound row")
+}
+
+fn line(item: &gtk::ListItem) -> gtk::Box {
+    item.child().and_downcast().expect("row container")
+}
+
+fn highlights(row: &Row) -> Option<pango::AttrList> {
+    if row.ranges.is_empty() {
+        return None;
+    }
+    let attrs = pango::AttrList::new();
+    for range in &row.ranges {
+        if range.is_empty() || row.title.get(range.clone()).is_none() {
+            continue;
+        }
+        for mut attr in [
+            pango::AttrInt::new_weight(pango::Weight::Bold),
+            pango::AttrInt::new_underline(pango::Underline::Single),
+        ] {
+            attr.set_start_index(range.start as u32);
+            attr.set_end_index(range.end as u32);
+            attrs.insert(attr);
+        }
+    }
+    Some(attrs)
+}
