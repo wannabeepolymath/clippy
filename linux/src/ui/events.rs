@@ -488,13 +488,22 @@ fn preview_follows_selection_and_drops_stale_replies() {
         assert_eq!(popup.0.search.text(), "x");
         popup.set_rows(vec![], vec![row(12)]);
         keys("F4");
+        // GTK can dismiss the preview independently of its parent.
+        let dismissed = pane().unwrap();
+        popup.set_preview(12, preview("Current clip"));
+        assert!(dismissed.child().is_some());
+        dismissed.popdown();
+        settle();
+        popup.set_preview(12, preview("Late reply"));
+        assert!(dismissed.child().is_none());
+        keys("F4");
         assert!(pane().is_some());
         popup.hide();
         assert!(pane().is_none());
         popup.show();
         settle();
         assert!(pane().is_none());
-        assert_eq!(*requests.borrow(), [2, 3, 4, 12]);
+        assert_eq!(*requests.borrow(), [2, 3, 4, 12, 12]);
     });
 }
 

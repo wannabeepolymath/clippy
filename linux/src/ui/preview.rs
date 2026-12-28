@@ -9,6 +9,7 @@ use std::{
 };
 
 const WIDTH: i32 = 400;
+const GAP: i32 = 6;
 const MIN_HEIGHT: i32 = 320;
 /// Padding and border of the pane on both sides, see popup.css.
 const FRAME: i32 = 26;
@@ -168,7 +169,18 @@ impl Inner {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // A fixed size keeps the pane still while moving between clips.
         let height = self.window.height().max(MIN_HEIGHT);
-        content.set_size_request(WIDTH - FRAME, height - FRAME);
+        // GTK dismisses a popover if sway offers less than its minimum.
+        // Budget for the centered list on narrow Wayland outputs.
+        let display = self.body.display();
+        let width = self
+            .window
+            .surface()
+            .filter(|_| display.backend().is_wayland())
+            .and_then(|surface| display.monitor_at_surface(&surface))
+            .map_or(WIDTH, |monitor| {
+                ((monitor.geometry().width() - self.window.width()) / 2 - GAP).clamp(200, WIDTH)
+            });
+        content.set_size_request(width - FRAME, height - FRAME);
         let popover = gtk::Popover::builder()
             .accessible_role(gtk::AccessibleRole::Region)
             .autohide(false)
@@ -180,7 +192,8 @@ impl Inner {
             .build();
         popover.add_css_class("preview");
         popover.update_property(&[Property::Label("Preview")]);
-        popover.set_offset(6, 0);
+        popover.set_offset(GAP, 0);
+        popover.connect_closed(|popover| popover.set_child(gtk::Widget::NONE));
         popover.set_parent(&self.body);
         self.preview.popover.replace(Some(popover.clone()));
         popover.popup();
