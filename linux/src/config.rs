@@ -54,6 +54,16 @@ pub fn database() -> Result<PathBuf> {
     Ok(dir.join("history.sqlite"))
 }
 
+// A dotfiles directory can be shared with other applications. Only tighten
+// permissions on our own directory when no component is a symlink.
+fn settings_dir(dir: &Path) -> io::Result<()> {
+    if dir.ancestors().any(Path::is_symlink) {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    } else {
+        private_dir(dir)
+    }
+}
+
 fn path() -> PathBuf {
     glib::user_config_dir().join("clippy/config.toml")
 }
@@ -92,18 +102,46 @@ fn read_regular(file: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) const MAX_HISTORY: usize = 10_000;
+
+// A TOML table holds signed integers, but serde can read a larger unsigned
+// size directly. Recover only that case, preserving all other fields.
+fn parse_table(bytes: &[u8]) -> Result<(toml::Table, bool)> {
+    #[derive(Deserialize)]
+    struct WithSize {
+        size: u64,
+        #[serde(flatten)]
+        fields: toml::Table,
+    }
+    let error = match toml::from_slice(bytes) {
+        Ok(table) => return Ok((table, false)),
+        Err(e) => e,
+    };
+    if let Ok(WithSize { size, mut fields }) = toml::from_slice(bytes) {
+        if size > i64::MAX as u64 {
+            fields.insert("size".into(), (MAX_HISTORY as i64).into());
+            return Ok((fields, true));
+        }
+    }
+    let offset = error.span().map_or(0, |s| s.start);
+    Err(
+        format!("Invalid TOML syntax at byte {offset}. Using defaults without trimming history.")
+            .into(),
+    )
+}
+
 fn load() -> Result<(Config, Option<String>)> {
-    let file = path();
-    private_dir(file.parent().expect("config directory"))?;
-    let bytes = match read_regular(&file) {
+    load_from(&path())
+}
+
+fn load_from(file: &Path) -> Result<(Config, Option<String>)> {
+    settings_dir(file.parent().expect("config directory"))?;
+    let bytes = match read_regular(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Config::default(), None)),
         Err(e) => return Err(e.into()),
     };
-    let mut table = toml::from_slice::<toml::Table>(&bytes).map_err(|e| {
-        let offset = e.span().map_or(0, |s| s.start);
-        format!("Invalid TOML syntax at byte {offset}. Using defaults without trimming history.")
-    })?;
+    let (mut table, oversized) = parse_table(&bytes)?;
     let mut invalid = Vec::new();
     table.retain(|key, value| {
         let field = toml::Table::from_iter([(key.to_owned(), value.clone())]);
@@ -119,6 +157,15 @@ fn load() -> Result<(Config, Option<String>)> {
             invalid.join(", ")
         )
     });
+    let reason = if oversized {
+        let warning = format!("Invalid value for size. Using {MAX_HISTORY}.");
+        Some(match reason {
+            Some(other) => format!("{warning} {other}"),
+            None => warning,
+        })
+    } else {
+        reason
+    };
     Ok((table.try_into()?, reason))
 }
 
@@ -129,44 +176,86 @@ pub fn save(config: &Config) -> Result<()> {
 }
 
 fn save_to(file: &Path, config: &Config) -> Result<()> {
-    let dir = file.parent().expect("config directory");
-    private_dir(dir)?;
+    settings_dir(file.parent().expect("config directory"))?;
     let defaults = toml::Table::try_from(Config::default())?;
+    let mut bounded;
+    let config = if i64::try_from(config.history.size).is_err() {
+        bounded = config.clone();
+        bounded.history.size = MAX_HISTORY;
+        &bounded
+    } else {
+        config
+    };
     let mut values = toml::Table::try_from(config)?;
     values.retain(|key, value| defaults.get(key) != Some(value));
-    let text = toml::to_string_pretty(&values)?;
 
-    // GLib's atomic writer preserves the old mode, even for a world-readable file.
-    let replace = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
-        let temp = dir.join(glib::uuid_string_random().as_str());
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        let result = output
-            .write_all(bytes)
-            .and_then(|_| fs::rename(&temp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
-    };
     match read_regular(file) {
         Ok(bytes) => {
-            if toml::from_slice::<Config>(&bytes).is_err() {
-                replace(&file.with_extension("toml.bak"), &bytes)?;
+            let mut backup = true;
+            if let Ok((mut table, oversized)) = parse_table(&bytes) {
+                backup = oversized || table.clone().try_into::<Config>().is_err();
+                // Keep unknown keys and tables. Comments and formatting are lost.
+                table.retain(|key, _| !defaults.contains_key(key));
+                values.extend(table);
+            }
+            if backup {
+                atomic_write(file, &bytes, true)?;
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    replace(file, text.as_bytes())?;
-    Ok(())
+    // Resolve only the file links, including a relative link to a missing
+    // file. Do not tighten permissions on the destination's parent.
+    let mut target = file.to_owned();
+    for _ in 0..40 {
+        match fs::read_link(&target) {
+            Ok(link) => target.set_file_name(link),
+            Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+                return Ok(atomic_write(
+                    &target,
+                    toml::to_string_pretty(&values)?.as_bytes(),
+                    false,
+                )?);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("too many links in settings path".into())
+}
+
+fn atomic_write(file: &Path, bytes: &[u8], backup: bool) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    let temp = file.with_file_name(glib::uuid_string_random().as_str());
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = output.write_all(bytes).and_then(|_| {
+        if !backup {
+            return fs::rename(&temp, file);
+        }
+        let mut name = file.with_extension("toml.bak");
+        let mut number = 1;
+        loop {
+            match renameat_with(CWD, &temp, CWD, &name, RenameFlags::NOREPLACE) {
+                Err(rustix::io::Errno::EXIST) => {
+                    name = file.with_extension(format!("toml.bak.{number}"));
+                    number += 1;
+                }
+                result => return Ok(result?),
+            }
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 fn create_defaults(file: &Path) -> Result<()> {
-    private_dir(file.parent().expect("config directory"))?;
+    settings_dir(file.parent().expect("config directory"))?;
     let mut output = match OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -223,6 +312,149 @@ mod tests {
             toml::from_str::<Config>(&defaults).unwrap().history,
             Settings::default()
         );
+    }
+
+    fn with_file(test: impl FnOnce(&Path, &Path)) {
+        let root = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        fs::create_dir(&root).unwrap();
+        let file = root.join("clippy/config.toml");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&root, &file)));
+        fs::remove_dir_all(root).unwrap();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn unknown_keys_and_tables_survive_switch_changes() {
+        with_file(|_, file| {
+            let extra = "new_key = ['one', 'two']\n[future]\nvalue = 42\n[future.deep]\non = true";
+            let mut expected: toml::Table = toml::from_str(extra).unwrap();
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(file, format!("size = 450\n{extra}")).unwrap();
+            let (mut c, reason) = load_from(file).unwrap();
+            assert_eq!(reason, None);
+            c.linux.clear_system_clipboard = true;
+            save_to(file, &c).unwrap();
+            expected.insert("size".into(), 450.into());
+            expected.insert("clear_system_clipboard".into(), true.into());
+            let saved: toml::Table = toml::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved, expected);
+            assert!(!file.with_extension("toml.bak").exists());
+        });
+    }
+
+    #[test]
+    fn saves_through_a_relative_file_link() {
+        with_file(|root, file| {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            let target = root.join("dotfiles.toml");
+            fs::write(&target, "size = 300").unwrap();
+            let old = fs::metadata(&target).unwrap();
+            std::os::unix::fs::symlink("../dotfiles.toml", file).unwrap();
+            save_to(file, &Config::default()).unwrap();
+            assert!(file.is_symlink());
+            assert!(fs::read(&target).unwrap().is_empty());
+            let new = fs::metadata(&target).unwrap();
+            assert_ne!(new.ino(), old.ino());
+            assert_eq!(new.mode() & 0o777, 0o600);
+            assert_eq!(load_from(file).unwrap().0, Config::default());
+            fs::remove_file(&target).unwrap();
+            save_to(file, &Config::default()).unwrap();
+            assert!(file.is_symlink() && target.is_file());
+        });
+    }
+
+    #[test]
+    fn linked_directory_keeps_its_permissions() {
+        with_file(|root, file| {
+            let target = root.join("dotfiles");
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&target, file.parent().unwrap()).unwrap();
+            fs::write(file, "size = 300").unwrap();
+            let read = load_from(file);
+            let save = save_to(file, &Config::default());
+            assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+            assert_eq!(read.unwrap().0.history.size, 300);
+            save.unwrap();
+            assert!(fs::read(target.join("config.toml")).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn linked_parent_does_not_tighten_its_child() {
+        with_file(|root, file| {
+            let parent = root.join("alias");
+            std::os::unix::fs::symlink(root, &parent).unwrap();
+            let dir = file.parent().unwrap();
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let alias = parent.join("clippy/config.toml");
+            load_from(&alias).unwrap();
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o755);
+            save_to(&alias, &Config::default()).unwrap();
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o755);
+        });
+    }
+
+    #[test]
+    fn backup_uses_the_first_unused_name() {
+        with_file(|_, file| {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(file, b"broken = [").unwrap();
+            fs::write(file.with_extension("toml.bak"), b"old").unwrap();
+            fs::write(file.with_extension("toml.bak.1"), b"older").unwrap();
+            save_to(file, &Config::default()).unwrap();
+            assert_eq!(fs::read(file.with_extension("toml.bak")).unwrap(), b"old");
+            assert_eq!(
+                fs::read(file.with_extension("toml.bak.1")).unwrap(),
+                b"older"
+            );
+            assert_eq!(
+                fs::read(file.with_extension("toml.bak.2")).unwrap(),
+                b"broken = ["
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_size_is_named_clamped_and_saveable() {
+        with_file(|_, file| {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            let text = "size = 9223372036854775808\nignore_events = true\nfuture = 'kept'";
+            fs::write(file, text).unwrap();
+            let (mut c, reason) = load_from(file).unwrap();
+            let reason = reason.unwrap();
+            assert!(reason.contains("size") && !reason.contains("922337"));
+            assert!(c.history.ignore_events);
+            assert_eq!(c.history.size, 10_000);
+            c.linux.clear_system_clipboard = true;
+            save_to(file, &c).unwrap();
+            assert_eq!(load_from(file).unwrap(), (c, None));
+            assert_eq!(
+                fs::read_to_string(file.with_extension("toml.bak")).unwrap(),
+                text
+            );
+            assert!(fs::read_to_string(file).unwrap().contains("kept"));
+            fs::write(file, "size = 10001").unwrap();
+            let (valid, reason) = load_from(file).unwrap();
+            assert_eq!(reason, None);
+            assert_eq!(valid.history.size, 10_001);
+        });
+    }
+
+    #[test]
+    fn session_size_cannot_block_a_save() {
+        with_file(|_, file| {
+            let mut c = Config::default();
+            c.history.size = usize::MAX;
+            c.linux.clear_system_clipboard = true;
+            save_to(file, &c).unwrap();
+            let saved = load_from(file).unwrap().0;
+            assert!(saved.linux.clear_system_clipboard);
+            assert_eq!(saved.history.size, MAX_HISTORY);
+        });
     }
 
     fn round_trip(initial: &[u8], config: Config, backup: bool) {

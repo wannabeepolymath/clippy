@@ -3,14 +3,32 @@ use clippy_core::Result;
 use gtk::{glib, prelude::*};
 use std::{env, fs, io::ErrorKind, path::Path};
 
-fn set_login(file: &Path, executable: &Path, enabled: bool) -> Result<()> {
-    if !enabled {
-        return match fs::remove_file(file) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            result => Ok(result?),
-        };
+const GROUP: &str = "Desktop Entry";
+const MARKER: &str = "X-Clippy-Managed";
+
+fn sync(file: &Path, executable: &Path, desired: Option<bool>) -> Result<bool> {
+    let entry = glib::KeyFile::new();
+    let active = match fs::symlink_metadata(file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+        Ok(info) => {
+            if !info.is_file()
+                || entry
+                    .load_from_file(file, glib::KeyFileFlags::NONE)
+                    .is_err()
+                || !entry.boolean(GROUP, MARKER).unwrap_or(false)
+            {
+                return Err(LOGIN_CONFLICT.into());
+            }
+            !entry.boolean(GROUP, "Hidden").unwrap_or(false)
+        }
+    };
+    if !desired.unwrap_or(active) {
+        if active {
+            fs::remove_file(file)?;
+        }
+        return Ok(false);
     }
-    fs::create_dir_all(file.parent().expect("autostart directory"))?;
     // Quote one Exec argument, then escape backslashes for the desktop key file.
     let path = executable
         .to_str()
@@ -20,13 +38,23 @@ fn set_login(file: &Path, executable: &Path, enabled: bool) -> Result<()> {
         .replace('$', "\\$")
         .replace('`', "\\`")
         .replace('%', "%%");
+    let command = format!("\"{path}\"");
+    if active
+        && entry
+            .string(GROUP, "Exec")
+            .is_ok_and(|v| v.as_str() == command)
+    {
+        return Ok(true);
+    }
+    fs::create_dir_all(file.parent().expect("autostart directory"))?;
     let entry = glib::KeyFile::new();
+    entry.set_boolean(GROUP, MARKER, true);
     for (key, value) in [
         ("Type", "Application"),
         ("Name", "Clippy"),
-        ("Exec", &format!("\"{path}\"")),
+        ("Exec", &command),
     ] {
-        entry.set_string("Desktop Entry", key, value);
+        entry.set_string(GROUP, key, value);
     }
     glib::file_set_contents_full(
         file,
@@ -34,29 +62,34 @@ fn set_login(file: &Path, executable: &Path, enabled: bool) -> Result<()> {
         glib::FileSetContentsFlags::CONSISTENT,
         0o600,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn switch(error: gtk::Label) -> gtk::Switch {
     let button = gtk::Switch::new();
     let file = glib::user_config_dir().join("autostart/clippy.desktop");
-    let path = file.clone();
-    button.connect_map(move |button| button.set_active(path.is_file()));
-    button.connect_active_notify(move |button| {
-        if button.is_active() == file.is_file() {
-            return;
+    let banner = error.clone();
+    button.connect_unmap(move |_| banner.set_visible(false));
+    let apply = move |button: &gtk::Switch, desired: Option<bool>| match env::current_exe()
+        .map_err(Into::into)
+        .and_then(|exe| sync(&file, &exe, desired))
+    {
+        Ok(active) => {
+            error.set_visible(false);
+            button.set_active(active);
         }
-        match env::current_exe()
-            .map_err(Into::into)
-            .and_then(|exe| set_login(&file, &exe, button.is_active()))
-        {
-            Ok(()) => error.set_visible(false),
-            Err(e) => {
-                error.set_label(&format!("{LOGIN_ERROR} — {e}"));
-                error.set_visible(true);
-                button.set_active(file.is_file());
-            }
+        Err(e) => {
+            error.set_label(&format!("{LOGIN_ERROR} — {e}"));
+            error.set_visible(true);
+            button.set_active(false);
         }
+    };
+    let refresh = apply.clone();
+    let changed = button.connect_active_notify(move |b| apply(b, Some(b.is_active())));
+    button.connect_map(move |b| {
+        b.block_signal(&changed);
+        refresh(b, None);
+        b.unblock_signal(&changed);
     });
     button
 }
@@ -66,14 +99,14 @@ fn autostart_quotes_a_single_argument_and_can_be_removed() {
     let dir = env::temp_dir().join(glib::uuid_string_random().as_str());
     let file = dir.join("autostart/clippy.desktop");
     let exe = Path::new("/home/test/My Apps/clippy");
-    set_login(&file, exe, true).unwrap();
+    sync(&file, exe, Some(true)).unwrap();
     let entry = glib::KeyFile::new();
     entry
         .load_from_file(&file, glib::KeyFileFlags::NONE)
         .unwrap();
     let command = entry.string("Desktop Entry", "Exec").unwrap();
     assert_eq!(glib::shell_parse_argv(command).unwrap(), [exe.as_os_str()]);
-    set_login(&file, exe, false).unwrap();
+    sync(&file, exe, Some(false)).unwrap();
     assert!(!file.exists());
     fs::remove_dir_all(dir).unwrap();
 }

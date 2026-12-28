@@ -48,8 +48,8 @@ pub const TYPES: &str = "Ignored content types";
 pub const TYPE_HINT: &str = "These names extend Clippy’s built-in exclusions.";
 pub const ADD_TYPE: &str = "Add content type";
 pub const REMOVE_TYPE: &str = "Remove content type";
-pub const INVALID: &str = "Clippy couldn’t read config.toml";
-pub const BACKUP: &str = "Using defaults. The first edit saves a copy as config.toml.bak.";
+pub const INVALID: &str = "Check config.toml";
+pub const BACKUP: &str = "Your first edit saves a backup as config.toml.bak, numbered if needed.";
 pub const SAVE_ERROR: &str = "Couldn’t save preferences";
 pub const LOGIN_ERROR: &str = "Couldn’t update launch at login";
 pub const PATH_ERROR: &str = "The executable path must be valid UTF-8.";
@@ -64,3 +64,8 @@ pub fn pattern_error(reason: &str) -> String {
     };
     format!("{PATTERN_ERROR} — {explanation}")
 }
+
+pub const BUILTIN: &str = "Clippy already ignores this content type.";
+pub const NULL_ROW: &str = "Contains a null character (␀). Remove this row to replace it.";
+pub const LOGIN_CONFLICT: &str =
+    "Move the existing clippy.desktop file out of the autostart folder first.";

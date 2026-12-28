@@ -37,10 +37,18 @@ impl SettingsWindow {
     /// Changes are saved immediately and reported even if persistence fails.
     pub fn new(
         app: &gtk::Application,
-        initial: Config,
+        mut initial: Config,
         invalid_reason: Option<String>,
         on_change: impl Fn(&Config) + 'static,
     ) -> Self {
+        initial
+            .history
+            .ignore_regexp
+            .retain(|p| !p.trim().is_empty());
+        initial
+            .history
+            .ignored_kinds
+            .retain(|k| !k.trim().is_empty());
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title(TITLE)
@@ -65,6 +73,7 @@ impl SettingsWindow {
         window.set_child(Some(&body));
         let notice = banner(&body);
         if let Some(reason) = invalid_reason {
+            let reason = reason.replace('\0', "␀");
             notice.set_label(&format!("{INVALID} — {reason}\n{BACKUP}"));
             notice.set_visible(true);
         }
@@ -98,14 +107,35 @@ impl SettingsWindow {
         editor.privacy(&privacy, &initial);
 
         let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(move |keys, key, _, state| {
+        keys.connect_key_pressed(move |keys, key, _, _| {
             if key == gdk::Key::Escape {
                 if let Some(window) = keys.widget().and_downcast::<gtk::Window>() {
                     window.close();
                 }
-            } else if state.contains(gdk::ModifierType::CONTROL_MASK)
-                && matches!(key, gdk::Key::Page_Down | gdk::Key::Page_Up)
-            {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+
+        // Spin buttons otherwise interpret Ctrl+Page as jump to the limit.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |keys, key, _, state| {
+            let paging = state.contains(gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gdk::Key::Page_Down | gdk::Key::Page_Up);
+            if paging || key == gdk::Key::Escape {
+                if let Some(spin) = keys
+                    .widget()
+                    .and_downcast::<gtk::Window>()
+                    .and_then(|w| GtkWindowExt::focus(&w))
+                    .and_then(|w| w.ancestor(gtk::SpinButton::static_type()))
+                    .and_downcast::<gtk::SpinButton>()
+                {
+                    spin.set_text(&spin.value().to_string());
+                }
+            }
+            if paging {
                 let index = PAGES
                     .iter()
                     .position(|p| Some(*p) == stack.visible_child_name().as_deref())
@@ -260,10 +290,9 @@ impl Editor {
             ),
             |c, value| c.history.show_special_symbols = value,
         );
-        let height = spin(initial.linux.thumbnail_height.into(), 512.);
         let editor = self.clone();
-        height.connect_value_changed(move |s| {
-            editor.change(|c| c.linux.thumbnail_height = s.value_as_int() as u16)
+        let height = spin(initial.linux.thumbnail_height.into(), 512., move |n| {
+            editor.change(|c| c.linux.thumbnail_height = n as u16)
         });
         row(&rows, HEIGHT, "", &height);
 
@@ -289,11 +318,12 @@ impl Editor {
 
     fn history(self: &Rc<Self>, page: &gtk::Box, initial: &Config) {
         let rows = group(page, HISTORY);
-        let size = spin(initial.history.size as f64, 10_000.);
         let editor = self.clone();
-        size.connect_value_changed(move |s| {
-            editor.change(|c| c.history.size = s.value_as_int() as usize)
-        });
+        let size = spin(
+            initial.history.size as f64,
+            config::MAX_HISTORY as f64,
+            move |n| editor.change(|c| c.history.size = n as usize),
+        );
         row(&rows, SIZE, SIZE_HINT, &size);
         self.choice(&rows, SORT, &ORDER, initial.history.sort_by, |c, value| {
             c.history.sort_by = value
@@ -345,11 +375,31 @@ impl Editor {
     }
 }
 
-fn spin(value: f64, max: f64) -> gtk::SpinButton {
-    let spin = gtk::SpinButton::with_range(1., max, 1.);
+fn spin(value: f64, max: f64, update: impl Fn(i32) + 'static) -> gtk::SpinButton {
+    let spin = gtk::SpinButton::with_range(value.min(1.), value.max(max), 1.);
     spin.set_numeric(true);
     spin.set_update_policy(gtk::SpinButtonUpdatePolicy::IfValid);
     spin.set_value(value);
+    if !(1.0..=max).contains(&value) {
+        // Display an existing outlier without making the extended range selectable.
+        spin.connect_input(move |s| {
+            let input = s.text().parse::<f64>().ok()?;
+            (input != s.value() && !(1.0..=max).contains(&input)).then_some(Err(()))
+        });
+    }
+    // GTK also emits value-changed when reverting invalid input.
+    let last = std::cell::Cell::new(value);
+    spin.connect_value_changed(move |s| {
+        let current = s.value();
+        if last.replace(current) != current {
+            if s.range() != (1., max) {
+                s.set_range(1., max);
+            }
+            if current == s.value() {
+                update(s.value_as_int());
+            }
+        }
+    });
     spin
 }
 
@@ -360,12 +410,16 @@ fn icon_button(icon: &str, name: &str) -> gtk::Button {
     button
 }
 
+fn belongs(kind: &str, kinds: &[&str]) -> bool {
+    kinds.contains(&kind) || (kinds.contains(&clippy_core::IMAGE) && kind.starts_with("image/"))
+}
+
 fn includes(enabled: &[String], kinds: &[&str]) -> bool {
-    kinds.iter().all(|kind| enabled.iter().any(|k| k == kind))
+    enabled.iter().any(|k| belongs(k, kinds))
 }
 
 fn set_kinds(enabled: &mut Vec<String>, kinds: &[&str], active: bool) {
-    enabled.retain(|k| !kinds.contains(&k.as_str()));
+    enabled.retain(|k| !belongs(k, kinds));
     if active {
         enabled.extend(kinds.iter().map(|s| s.to_string()));
     }
@@ -377,27 +431,30 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn kind_switches_require_complete_groups_and_preserve_unrelated_formats() {
+    fn kind_switches_include_partial_groups_and_preserve_unrelated_formats() {
         let mut enabled = vec![
             clippy_core::TEXT.into(),
             "image/png".into(),
             "custom".into(),
         ];
-        assert!(KINDS.iter().all(|(_, kinds)| !includes(&enabled, kinds)));
+        assert_eq!(
+            KINDS.map(|(_, kinds)| includes(&enabled, kinds)),
+            [true, true, false]
+        );
         for (_, kinds) in KINDS {
             set_kinds(&mut enabled, kinds, true);
             assert!(includes(&enabled, kinds));
             assert!(enabled.iter().any(|s| s == "custom"));
         }
-        assert_eq!(enabled.len(), 7);
+        assert_eq!(enabled.len(), 6);
         for (_, kinds) in KINDS {
             set_kinds(&mut enabled, kinds, false);
             assert!(!includes(&enabled, kinds));
         }
-        assert_eq!(enabled, ["image/png", "custom"]);
+        assert_eq!(enabled, ["custom"]);
     }
 
-    fn widgets<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
+    pub(super) fn widgets<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
         let mut result = vec![];
         let mut child = root.first_child();
         while let Some(widget) = child {
@@ -478,6 +535,7 @@ mod tests {
         let entry = widgets::<gtk::Entry>(&page).remove(0);
         assert!(entry.has_css_class("error"));
         entry.set_text("^secret");
+        entry.emit_activate();
         assert!(!entry.has_css_class("error") && !banner.is_visible());
         let switches = widgets::<gtk::Switch>(&page);
         switches[0].set_active(true);
@@ -492,3 +550,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod events;

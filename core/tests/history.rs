@@ -870,3 +870,18 @@ fn existing_database_and_sidecars_are_private() -> Result<()> {
     assert_eq!(h.unpinned()[0].title, "private");
     Ok(())
 }
+
+#[test]
+fn blank_ignore_patterns_do_not_disable_recording() -> Result<()> {
+    for blank in ["", "   ", "\t"] {
+        let mut h = History::in_memory(Settings {
+            ignore_regexp: vec![blank.into(), "^secret".into()],
+            ..Settings::default()
+        })?;
+        assert!(h
+            .add(vec![plain(&format!("hello{blank}world"))], None, 1)?
+            .is_some());
+        assert!(h.add(vec![plain("secret code")], None, 2)?.is_none());
+    }
+    Ok(())
+}
