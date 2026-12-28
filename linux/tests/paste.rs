@@ -117,12 +117,16 @@ fn focused_entry() {
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let log = events.clone();
     controller.connect_key_pressed(move |_, key, _, state| {
-        log.borrow_mut().push((key, state));
+        log.borrow_mut().push((true, key, state));
         if matches!(key, Key::F1 | Key::F2) || (key == Key::V && state.contains(Mods::SHIFT_MASK)) {
             Propagation::Stop
         } else {
             Propagation::Proceed
         }
+    });
+    let log = events.clone();
+    controller.connect_key_released(move |_, key, _, state| {
+        log.borrow_mut().push((false, key, state));
     });
     window.add_controller(controller);
     window.present();
@@ -150,7 +154,7 @@ fn focused_entry() {
             .contains_type(String::static_type())
     });
 
-    let saw = |key, state| events.borrow().contains(&(key, state));
+    let saw = |key, state| events.borrow().contains(&(true, key, state));
     paster.paste(Keys::CtrlV).unwrap();
     wait("Ctrl+V", || entry.text() == "ok");
     assert!(saw(Key::v, Mods::CONTROL_MASK));
@@ -186,7 +190,32 @@ fn focused_entry() {
             .unwrap()
     };
     wait("held Alt", || saw(Key::F1, Mods::ALT_MASK));
-    events.borrow_mut().clear();
+    // F1 is a fence: a duplicate shortcut queued before it must also be in the log.
+    let log = events.take();
+    let end = log
+        .iter()
+        .position(|(_, key, _)| matches!(*key, Key::Alt_L | Key::F1))
+        .unwrap();
+    let ctrl = Mods::CONTROL_MASK;
+    let both = ctrl | Mods::SHIFT_MASK;
+    let none = Mods::empty();
+    let mut expected = Vec::new();
+    for (v, mask) in [(Key::v, ctrl), (Key::V, both)] {
+        if !wayland {
+            expected.push((true, Key::Control_L, none));
+            if mask == both {
+                expected.push((true, Key::Shift_L, ctrl));
+            }
+        }
+        expected.extend([(true, v, mask), (false, v, mask)]);
+        if !wayland {
+            if mask == both {
+                expected.push((false, Key::Shift_L, both));
+            }
+            expected.push((false, Key::Control_L, ctrl));
+        }
+    }
+    assert_eq!(&log[..end], expected);
     paster.paste(Keys::CtrlShiftV).unwrap();
     wait("Ctrl+Shift+V with Alt down", || {
         saw(Key::V, Mods::CONTROL_MASK | Mods::SHIFT_MASK)
