@@ -111,11 +111,14 @@ app="$work/image/Clippy.app"
 ditto export/Clippy.app "$app"
 
 verify_app() {
-  local info="$1/Contents/Info.plist" signature
+  local info="$1/Contents/Info.plist" signature arch
   [[ $(plutil -extract CFBundleIdentifier raw "$info") == "$bundle" &&
      $(plutil -extract CFBundleShortVersionString raw "$info") == "$version" &&
      $(plutil -extract CFBundleVersion raw "$info") == "$build" ]] || die 'Built app identity or version mismatch.'
-  lipo -verify_arch arm64 x86_64 "$1/Contents/MacOS/Clippy" || die 'The app must support Apple silicon and Intel.'
+  # Some Xcode versions parse a second -verify_arch argument as another input file.
+  for arch in arm64 x86_64; do
+    lipo "$1/Contents/MacOS/Clippy" -verify_arch "$arch" || die "Clippy failed the $arch architecture check."
+  done
   codesign --verify --deep --strict --verbose=2 "$1"
   signature=$(codesign -d --verbose=4 "$1" 2>&1)
   grep -Fxq "TeamIdentifier=$team" <<< "$signature" && grep -q '^Authority=Developer ID Application:' <<< "$signature" &&
