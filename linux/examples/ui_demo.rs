@@ -220,6 +220,31 @@ fn filter(rows: &[Row], query: &str) -> (Vec<Row>, Vec<Row>) {
         .partition(|row| row.pin.is_some())
 }
 
+const CODE: &str = r#"fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Empty clip")
+}"#;
+
+const NOTES: &str = "Clippy for Linux release notes
+
+History: Everything you copy stays in one list, with the newest clip at the top. Images show a small thumbnail beside their title.
+
+Search: Start typing as soon as the popup opens. Matches are highlighted in each title, and Ctrl+U clears the search.
+
+Keyboard: Move with the arrow keys or Ctrl+N and Ctrl+P. Page Up and Page Down cover longer distances, and Return picks the selected clip.
+
+Preview: Press F4 to read a whole clip or see an image at a larger size. The preview follows the selection as you move through the list.
+
+Details: Below each preview you can see where the clip came from, when you first and last copied it, and how many times.
+
+Pins: Press Ctrl+Shift+P to keep a clip within reach. Pinned clips have their own section, which can sit above or below the history.
+
+Cleaning up: Alt+Delete removes the selected clip. Ctrl+F12 clears the history when you want a fresh start.
+
+Closing: Escape clears the search first, then closes the popup. Open Preferences at any time with Ctrl+comma.";
+
 fn samples(count: usize) -> Vec<Row> {
     const TEXT: &[&str] = &[
         "https://github.com/wannabeepolymath/Clippy",
@@ -227,9 +252,9 @@ fn samples(count: usize) -> Vec<Row> {
         "git commit -m \"Ship it\"",
         "Oat milk, lemons, good coffee",
         "Sunset over the hills.png",
-        "Release notes\n• Keep shortcuts available while searching\n• Show pinned clips first",
+        NOTES,
         "/home/alex/Projects/clippy/linux/src/ui/mod.rs",
-        "fn main() { println!(\"Hello, world!\"); }",
+        CODE,
         "Café São Bento · 10:30",
         "Blue hour.png",
         "On my way, save me a seat!",
@@ -254,38 +279,22 @@ fn samples(count: usize) -> Vec<Row> {
 }
 
 fn preview(row: &Row) -> Preview {
-    const CODE: &str = r#"use std::collections::HashMap;
-
-fn frequencies(text: &str) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
-    for word in text.split_whitespace() {
-        *counts.entry(word.to_lowercase()).or_default() += 1;
-    }
-    counts
-}
-
-fn main() {
-    for (word, count) in frequencies("the quick brown fox jumps over the lazy dog") {
-        println!("{count:>4}  {word}");
-    }
-}"#;
     let content = if row.has_image {
         PreviewContent::Image(texture(row.id, 1280, 720))
     } else {
-        PreviewContent::Text(match row.id {
-            3 | 8 => CODE.to_string(),
-            6 | 13 => (1..=60)
-                .map(|n| format!("{n}. {}\n\n", row.title))
-                .collect(),
-            // One paragraph over the limit, so its end is cut off.
-            14 => format!("{} ", row.title).repeat(400),
-            _ => row.title.clone(),
-        })
+        PreviewContent::Text(row.title.clone())
+    };
+    let application = match row.id {
+        _ if row.has_image => Some("Image Viewer"),
+        3 | 12 | 15 => Some("Terminal"),
+        1 | 14 => Some("Firefox"),
+        4 => None,
+        _ => Some("Text Editor"),
     };
     let now = glib::real_time() / 1000;
     Preview {
         content,
-        application: (row.id % 4 != 0).then(|| "Text Editor".to_string()),
+        application: application.map(str::to_string),
         first_copied_at: now - row.id * 86_400_000,
         last_copied_at: now - row.id * 60_000,
         number_of_copies: row.id as u32 % 5 + 1,
