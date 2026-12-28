@@ -16,7 +16,7 @@ match_max 1048576
 expect eof
 set result [string trim $expect_out(buffer)]
 set status [wait]
-if {[lindex $status 2] != 0 || [lindex $status 3] != 0} {
+if {[lindex $status 2] != 0 || [lindex $status 3] != 0 || [lindex $status 4] eq "CHILDKILLED"} {
     puts stderr "Apple's notarytool failed. Check the Apple ID, team, app-specific password and connection."
     exit 1
 }
