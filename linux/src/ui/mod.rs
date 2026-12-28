@@ -93,6 +93,8 @@ const FOOTER: [(&str, &str, &str, Action); 5] = [
     ),
 ];
 
+/// Keep one handle for the application lifetime. Dropping the last handle
+/// leaves the window registered with GTK.
 #[derive(Clone)]
 pub struct Popup(Rc<Inner>);
 
@@ -105,6 +107,7 @@ struct Inner {
     empty: gtk::Label,
     buttons: Vec<gtk::Button>,
     footer_selection: Cell<Option<usize>>,
+    query_changed: Cell<bool>,
     emit: Box<dyn Fn(Action)>,
 }
 
@@ -181,18 +184,33 @@ impl Popup {
             empty,
             buttons,
             footer_selection: Cell::new(None),
+            query_changed: Cell::new(false),
             emit: Box::new(on_action),
         });
         inner.connect();
-        inner.reset();
+        inner.reset(None);
         Self(inner)
     }
 
-    /// Replaces the current results, resets selection and scrolls to the top.
+    /// New queries start at the top. Other updates follow the selected clip
+    /// across sections or keep its position when it was removed.
     pub fn set_rows(&self, pinned: Vec<Row>, unpinned: Vec<Row>) {
-        self.0.pins.replace(pinned);
-        self.0.history.replace(unpinned);
-        self.0.reset();
+        let ui = &self.0;
+        let pos = ui.position();
+        let keep = if ui.query_changed.replace(false) {
+            None
+        } else {
+            ui.row_id(pos).map(|id| {
+                pinned
+                    .iter()
+                    .chain(&unpinned)
+                    .position(|row| row.id == id)
+                    .map_or(pos, |index| index as u32)
+            })
+        };
+        ui.pins.replace(pinned);
+        ui.history.replace(unpinned);
+        ui.reset(keep);
     }
 
     /// Late replies for recycled list items are ignored.
@@ -204,7 +222,7 @@ impl Popup {
 
     pub fn show(&self) {
         self.0.search.set_text("");
-        self.0.reset();
+        self.0.reset(None);
         self.0.window.present();
         self.0.search.grab_focus();
     }
@@ -244,6 +262,7 @@ impl Inner {
             #[weak(rename_to = ui)]
             self,
             move |entry| {
+                ui.query_changed.set(true);
                 (ui.emit)(Action::Query(entry.text().to_string()));
             }
         ));
@@ -302,7 +321,7 @@ impl Inner {
         });
     }
 
-    fn reset(&self) {
+    fn reset(&self, keep: Option<u32>) {
         let pins = self.pins.len();
         let history = self.history.len();
         self.pins.scroll.set_visible(pins != 0);
@@ -314,6 +333,10 @@ impl Inner {
         } else {
             NO_MATCHES
         });
+        if let (Some(pos), Some(last)) = (keep, self.count().checked_sub(1)) {
+            self.highlight(pos.min(last), true);
+            return;
+        }
         let first = if history > 0 {
             pins
         } else if pins > 0 {
