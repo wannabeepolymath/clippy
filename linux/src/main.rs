@@ -42,12 +42,16 @@ fn run() -> glib::ExitCode {
         let action = args.get(1).and_then(|s| s.to_str());
         if action == Some("quit") {
             application.quit();
+            if !command.is_remote() {
+                eprintln!("Clippy: no resident reached over D-Bus");
+                return glib::ExitCode::FAILURE;
+            }
             return glib::ExitCode::SUCCESS;
         }
         match resident.get_or_init(|| App::start(application)) {
             Ok(app) => {
                 if action == Some("toggle") || command.is_remote() {
-                    app.show(application, action == Some("toggle"));
+                    app.show(action == Some("toggle"));
                 }
             }
             Err(e) => {
