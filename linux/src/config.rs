@@ -123,3 +123,15 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn template_only_offers_supported_pin_placement() {
+    let dir = std::env::temp_dir().join(format!("clippy-defaults-{}", std::process::id()));
+    let file = dir.join("config.toml");
+    create_defaults(&file).unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(text.contains("# size = 200"));
+    assert!(!text.contains("pin_to"));
+}

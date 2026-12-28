@@ -80,10 +80,13 @@ impl Session {
     }
 
     fn start(&self, args: &[&str]) -> Resident {
+        self.launch(self.command().args(args))
+    }
+
+    fn launch(&self, command: &mut Command) -> Resident {
         let start = monotonic_time();
-        let mut child = self
-            .command()
-            .args(args)
+        let mut child = command
+            .stderr(fs::File::create(self.root.join("stderr")).unwrap())
             .env("CLIPPY_TIMING", "1")
             .stdout(Stdio::piped())
             .spawn()
@@ -216,6 +219,7 @@ struct Resident {
 }
 
 impl Resident {
+    #[track_caller]
     fn event(&self, expected: &str) -> i64 {
         let end = Instant::now() + TIMEOUT;
         loop {
@@ -496,4 +500,302 @@ fn benchmark() {
         session.invoke(&["quit"]);
         finish(&mut app.child);
     }
+}
+
+fn desktop(test: impl FnOnce(&Session)) {
+    if let Some(session) = Session::headless() {
+        test(&session);
+    }
+}
+
+#[test]
+fn no_bus_cannot_start_another_recorder_or_fake_quit() {
+    desktop(|s| {
+        let offline = |cmd: &mut Command| {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/no/session/bus")
+                .env("XDG_DATA_HOME", s.root.join("data"))
+                .env("XDG_CONFIG_HOME", s.root.join("config"));
+        };
+        let mut start = s.command();
+        offline(&mut start);
+        let mut app = s.launch(&mut start);
+        for action in ["toggle", "quit"] {
+            let mut cmd = Command::new("timeout");
+            offline(&mut cmd);
+            let result = cmd.arg("3").arg(&s.binary).arg(action).output().unwrap();
+            assert_eq!(result.status.code(), Some(1), "{action}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("resident"));
+        }
+        s.copy("still recording");
+        app.event("committed");
+        run("kill", &["-TERM", &app.child.id().to_string()]);
+        finish(&mut app.child);
+        assert_eq!(s.history().unpinned()[0].number_of_copies, 1);
+        let mut restarted = s.start(&["toggle"]);
+        restarted.event("paint");
+        s.invoke(&["quit"]);
+        finish(&mut restarted.child);
+        assert!(!s.command().arg("quit").status().unwrap().success());
+    });
+}
+
+#[test]
+fn invalid_key_preserves_valid_settings() {
+    desktop(|s| {
+        settings_recovery(
+            s,
+            "size = 300\nignore_regexp = ['skip']\nthumbnail_height = 'oops'",
+            206,
+        )
+    });
+}
+
+#[test]
+fn invalid_syntax_does_not_trim_history() {
+    desktop(|s| settings_recovery(s, "size = [", 207));
+}
+
+fn settings_recovery(s: &Session, text: &str, count: usize) {
+    fs::create_dir_all(s.database().parent().unwrap()).unwrap();
+    let open = || {
+        History::open(
+            &s.database(),
+            Settings {
+                size: 300,
+                ..Settings::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut db = open();
+    for i in 0..205 {
+        db.add(
+            vec![Content {
+                kind: TEXT.into(),
+                data: i.to_string().into_bytes(),
+            }],
+            None,
+            i,
+        )
+        .unwrap();
+    }
+    drop(db);
+    fs::write(s.config(), text).unwrap();
+    let mut app = s.start(&[]);
+    s.copy("skip");
+    if count == 207 {
+        app.event("committed");
+    } else {
+        assert!(app.events.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+    s.copy("keep");
+    app.event("committed");
+    s.invoke(&["quit"]);
+    finish(&mut app.child);
+    assert_eq!(fs::read_to_string(s.config()).unwrap(), text);
+    let db = open();
+    assert_eq!(db.unpinned().len(), count);
+    assert_eq!(db.unpinned()[0].title, "keep");
+    if count == 206 {
+        assert!(fs::read_to_string(s.root.join("stderr"))
+            .unwrap()
+            .contains("thumbnail_height"));
+    }
+}
+
+#[test]
+fn parse_error_keeps_settings_private() {
+    desktop(|s| {
+        fs::write(s.config(), "ignore_regexp = ['private-pattern'").unwrap();
+        let mut app = s.start(&[]);
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+        assert!(!log.contains("private-pattern"));
+        assert!(log.contains("TOML") && log.contains("byte"));
+    });
+}
+
+#[test]
+fn non_regular_settings_do_not_block_startup() {
+    desktop(|s| {
+        run("mkfifo", &[s.config().to_str().unwrap()]);
+        let mut app = s.start(&[]);
+        s.copy("recording");
+        app.event("committed");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        assert_eq!(s.titles(), ["recording"]);
+    });
+}
+
+#[test]
+fn existing_directories_become_private() {
+    desktop(|s| {
+        let dirs = [s.root.join("data/clippy"), s.root.join("config/clippy")];
+        for dir in &dirs {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut app = s.start(&[]);
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        for dir in dirs {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    });
+}
+
+#[test]
+fn zero_capacity_refreshes_after_eviction() {
+    desktop(|s| {
+        fs::create_dir_all(s.database().parent().unwrap()).unwrap();
+        let mut history = s.history();
+        let id = history
+            .add(
+                vec![Content {
+                    kind: TEXT.into(),
+                    data: b"old pin".to_vec(),
+                }],
+                None,
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        history.toggle_pin(id).unwrap();
+        drop(history);
+        fs::write(s.config(), "size = 0").unwrap();
+        let app = s.start(&["toggle"]);
+        app.event("paint");
+        s.focus();
+        if s.wayland {
+            run(
+                "wtype",
+                &[
+                    "-M", "ctrl", "-M", "shift", "-k", "p", "-m", "shift", "-m", "ctrl",
+                ],
+            );
+        } else {
+            run("xdotool", &["key", "ctrl+shift+p"]);
+        }
+        app.event("rows");
+        s.copy("external");
+        app.event("rows");
+        assert!(s.titles().is_empty());
+        s.enter();
+        assert_eq!(s.paste(), "external");
+    });
+}
+
+#[test]
+fn missing_contents_do_not_replace_clipboard() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        s.copy("external");
+        app.event("committed");
+        s.invoke(&["toggle"]);
+        app.event("paint");
+        s.focus();
+        s.history().clear_all().unwrap();
+        s.enter();
+        let event = app.events.recv_timeout(TIMEOUT).unwrap();
+        assert!(event.ends_with(" rows"), "{event}");
+        assert_eq!(s.paste(), "external");
+    });
+}
+
+#[test]
+fn toggle_returns_to_confirmation() {
+    desktop(|s| {
+        let app = s.start(&["toggle"]);
+        app.event("paint");
+        s.focus();
+        if s.wayland {
+            run("wtype", &["-M", "ctrl", "-k", "F12", "-m", "ctrl"]);
+        } else {
+            run("xdotool", &["key", "ctrl+F12"]);
+        }
+        app.event("closed");
+        s.invoke(&["toggle"]);
+        let event = app.events.recv_timeout(TIMEOUT).unwrap();
+        assert!(event.ends_with(" confirmation"), "{event}");
+        let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+        assert!(!log.contains("without a transient parent"));
+    });
+}
+
+#[test]
+fn busy_main_loop_bounds_pending_copies() {
+    desktop(|s| {
+        // Fill the timing pipe after paint so the first commit stalls GTK
+        // while the independent clipboard thread keeps delivering copies.
+        let (read, mut write) = std::io::pipe().unwrap();
+        let mut app = s
+            .command()
+            .arg("toggle")
+            .env("CLIPPY_TIMING", "1")
+            .stderr(fs::File::create(s.root.join("stderr")).unwrap())
+            .stdout(write.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(read).lines().map_while(Result::ok);
+        assert!(lines.by_ref().any(|line| line.ends_with(" paint")));
+        let mut filler = vec![b' '; rustix::pipe::fcntl_getpipe_size(&write).unwrap()];
+        *filler.last_mut().unwrap() = b'\n';
+        write.write_all(&filler).unwrap();
+        drop(write);
+        for i in 0..12 {
+            s.copy(&format!("pending {i}"));
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(lines.next().unwrap().len(), filler.len() - 1);
+        s.invoke(&["quit"]);
+        finish(&mut app);
+        let refreshes = lines.filter(|line| line.ends_with(" rows")).count();
+        let titles = s.titles();
+        assert!((2..12).contains(&titles.len()), "{titles:?}");
+        assert!(refreshes < titles.len());
+        let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+        assert!(log.contains("dropped") && !log.contains("pending"));
+    });
+}
+
+#[test]
+fn oversized_image_skips_decode() {
+    desktop(|s| {
+        let app = s.start(&["toggle"]);
+        app.event("paint");
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let peak = || {
+            fs::read_to_string(format!("/proc/{}/status", app.child.id()))
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let before = peak();
+        for size in [4608, 48] {
+            use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+            let image = Pixbuf::new(Colorspace::Rgb, false, 8, size, size).unwrap();
+            image.fill(0x112233ff);
+            let png = image.save_to_bufferv("png", &[]).unwrap();
+            source.set(vec![("image/png".into(), png)]).unwrap();
+            app.event("rows");
+            thread::sleep(Duration::from_millis(500));
+            assert!(
+                peak() < before + 48 * 1024,
+                "peak grew {} KiB",
+                peak() - before
+            );
+        }
+        assert_eq!(s.titles().len(), 2);
+    });
 }
