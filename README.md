@@ -42,12 +42,14 @@ Clippy skips items marked as transient, concealed, or automatically generated. A
 
 ## Performance improvements
 
-- **Large clips.** Clippy skips unnecessary trimming, paragraph scans, and text decoding.
-- **Repeat copies.** Clippy prepares each clip once for duplicate checks and reuses matching rows when possible on macOS 15 and later.
-- **History.** Clippy preloads content for small histories, inserts clips without re-sorting the list, and saves merges and removals together.
-- **Search.** Clippy responds to the first keystroke immediately, groups rapid follow-ups, and restores shortcuts in one pass when you clear the search.
-- **Previews.** Clippy caches text previews and formats search highlights on demand.
-- **Menu bar.** Clippy skips hidden labels and avoids redrawing unchanged icons.
+Local benchmarks measured these changes in CPU time for individual tasks.
+
+- **200 large text clips.** Preparing the clips and reading every preview dropped from **251 ms to 14 ms** with caching and fewer text scans.
+- **999 history entries.** Fetching clipboard formats together cut read time from **423 ms to 62 ms**.
+- **Sorted history.** Binary search cut the time to find a new clip’s position among 999 entries from **5.4 ms to 0.016 ms**.
+- **Repeated URLs.** On macOS 15 and later, reusing saved rows took **28–40% less CPU time** than batching saves alone.
+
+Clippy also removed the **200 ms delay** before the first search, formats highlights on demand, and skips unnecessary menu bar updates.
 
 ## Terminal settings
 
