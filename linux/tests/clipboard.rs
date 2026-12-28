@@ -55,6 +55,13 @@ fn paste(backend: Backend, kind: &str, expected: &[u8]) {
             .output(),
     }
     .unwrap();
+    if expected.is_empty() {
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "clipboard still offers {kind}"
+        );
+        return;
+    }
     assert!(
         out.status.success(),
         "paste {kind}: {}",
@@ -171,6 +178,7 @@ fn clipboard() {
         assert_eq!(change.concealed, concealed);
     }
     source.clear().unwrap();
+    paste(backend, PLAIN, b"");
     drop(source);
     external(backend, &events, PLAIN, b"after clear and disconnect");
 
@@ -202,6 +210,7 @@ fn clipboard() {
     assert!(next(&events).1.from_clippy);
     paste(backend, "image/png", &large);
     clip.clear().unwrap();
+    paste(backend, "image/png", b"");
 
     let _oversize = copy(backend, "image/png", &vec![42; MAX_BYTES + 1]);
     assert!(matches!(
