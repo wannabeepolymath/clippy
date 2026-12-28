@@ -55,6 +55,28 @@ extension SharedStateTests {
       #expect(copies.count == 1)
     }
 
+    @Test("Copy feedback fires once per accepted change, including repeat and in-app copies")
+    func copyFeedback() {
+      var count = 0
+      clipboard.onNewCopy { _ in count += 1 }
+      defer { clipboard.clearHooks() }
+
+      for expected in 1...2 {
+        pasteboard.declareTypes([.string], owner: nil)
+        pasteboard.setString("Repeat me", forType: .string)
+        clipboard.checkForChangesInPasteboard()
+        clipboard.checkForChangesInPasteboard()
+        #expect(count == expected)
+      }
+
+      Defaults[.ignoreEvents] = true
+      clipboard.copyInClippy("Ignored")
+      #expect(count == 2)
+      Defaults[.ignoreEvents] = false
+      clipboard.copyInClippy("Accepted")
+      #expect(count == 3)
+    }
+
     @Test("Ignore string with only spaces")
     func ignoreStringWithOnlySpaces() async throws {
       let copies = try await waitForCopies(expectingCopy: false, after: {

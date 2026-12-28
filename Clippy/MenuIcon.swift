@@ -23,7 +23,7 @@ enum MenuIcon: String, CaseIterable, Identifiable, Defaults.Serializable {
   }
 }
 
-// Page riffle played once per click on the Folio status item.
+// Shared by accepted clipboard changes and clicks on the Folio status item.
 // Nonisolated because AppKit may call an image's drawing handler off the main thread.
 nonisolated extension MenuIcon {
   nonisolated private struct Leaf {
@@ -59,11 +59,13 @@ nonisolated extension MenuIcon {
     }
   ) -> Task<Void, Never>? {
     guard self == .clippy, !reduceMotion else {
-      button.image = image // A cancelled riffle may have left one of its frames behind.
+      // Restore a cancelled frame without redrawing a static icon on every copy.
+      if button.image !== image { button.image = image }
       return nil
     }
 
     return Task {
+      guard !Task.isCancelled else { return }
       var deadline = ContinuousClock.now
       for frame in Self.riffleFrames + [image] {
         guard !Task.isCancelled else { return }

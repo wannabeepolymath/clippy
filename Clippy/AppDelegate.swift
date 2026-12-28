@@ -59,7 +59,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // Bridge FloatingPanel via AppDelegate.
     AppState.shared.appDelegate = self
 
-    Clipboard.shared.onNewCopy { History.shared.add($0) }
+    Clipboard.shared.onNewCopy { [weak self] item in
+      History.shared.add(item)
+      self?.animateMenuIcon()
+    }
     Clipboard.shared.start()
 
     Task {
@@ -190,12 +193,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // - maxMenuItems
   }
 
+  private func animateMenuIcon() {
+    guard statusItem.isVisible, let button = statusItem.button else { return }
+    menuIconRiffle?.cancel()
+    menuIconRiffle = Defaults[.menuIcon].riffle(on: button)
+  }
+
   @objc
   private func performStatusItemClick() {
-    menuIconRiffle?.cancel()
-    if let button = statusItem.button {
-      menuIconRiffle = Defaults[.menuIcon].riffle(on: button)
-    }
+    animateMenuIcon()
 
     let modifierFlags = (NSApp.currentEvent?.modifierFlags ?? [])
       .union(NSEvent.modifierFlags)
