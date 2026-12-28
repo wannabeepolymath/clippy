@@ -37,10 +37,18 @@ impl SettingsWindow {
     /// Changes are saved immediately and reported even if persistence fails.
     pub fn new(
         app: &gtk::Application,
-        initial: Config,
+        mut initial: Config,
         invalid_reason: Option<String>,
         on_change: impl Fn(&Config) + 'static,
     ) -> Self {
+        initial
+            .history
+            .ignore_regexp
+            .retain(|p| !p.trim().is_empty());
+        initial
+            .history
+            .ignored_kinds
+            .retain(|k| !k.trim().is_empty());
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title(TITLE)
@@ -65,6 +73,7 @@ impl SettingsWindow {
         window.set_child(Some(&body));
         let notice = banner(&body);
         if let Some(reason) = invalid_reason {
+            let reason = reason.replace('\0', "␀");
             notice.set_label(&format!("{INVALID} — {reason}\n{BACKUP}"));
             notice.set_visible(true);
         }
@@ -524,6 +533,7 @@ mod tests {
         let entry = widgets::<gtk::Entry>(&page).remove(0);
         assert!(entry.has_css_class("error"));
         entry.set_text("^secret");
+        entry.emit_activate();
         assert!(!entry.has_css_class("error") && !banner.is_visible());
         let switches = widgets::<gtk::Switch>(&page);
         switches[0].set_active(true);

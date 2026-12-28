@@ -56,7 +56,7 @@ impl List {
     fn save(&self) {
         // A blank draft must never become a regex matching every copy.
         let items = self.items.borrow();
-        let values = items.iter().filter(|s| !s.is_empty()).cloned();
+        let values = items.iter().filter(|s| !s.trim().is_empty()).cloned();
         self.editor.change(|c| {
             if self.patterns {
                 c.history.ignore_regexp = values.collect();
@@ -84,7 +84,8 @@ impl List {
             (TYPES, REMOVE_TYPE)
         };
         let entry = gtk::Entry::builder()
-            .text(value)
+            .text(value.replace('\0', "␀"))
+            .editable(!value.contains('\0'))
             .hexpand(true)
             .css_classes(["monospace"])
             .build();
@@ -99,8 +100,18 @@ impl List {
         body.append(&error);
         rows.append(&row);
         let list = self.clone();
+        let button_label = button.clone();
+        let builtin = |text: &str| Settings::default().ignored_kinds.iter().any(|s| s == text);
         let validate = move |entry: &gtk::Entry| {
-            let reason = list.patterns.then(|| diagnostic(&entry.text())).flatten();
+            let text = entry.text();
+            button_label.update_property(&[Property::Label(&format!("{remove} {text}"))]);
+            let reason = if !entry.is_editable() {
+                Some(NULL_ROW.into())
+            } else if list.patterns {
+                diagnostic(&text)
+            } else {
+                builtin(&text).then(|| BUILTIN.into())
+            };
             error.set_visible(reason.is_some());
             if let Some(reason) = reason {
                 entry.add_css_class("error");
@@ -112,15 +123,47 @@ impl List {
             }
         };
         validate(&entry);
+        entry.connect_changed(validate);
         let list = self.clone();
         let weak = row.downgrade();
-        entry.connect_changed(move |entry| {
-            if let Some(index) = weak.upgrade().and_then(|r| usize::try_from(r.index()).ok()) {
-                list.items.borrow_mut()[index] = entry.text().into();
-                validate(entry);
+        let finish = move |entry: &gtk::Entry, cancel: bool| {
+            let Some(index) = weak.upgrade().and_then(|r| usize::try_from(r.index()).ok()) else {
+                return false;
+            };
+            let text = entry.text();
+            if !entry.is_editable() || list.items.borrow()[index] == text.as_str() {
+                return false;
+            }
+            if cancel {
+                entry.set_text(&list.items.borrow()[index]);
+            } else if list.patterns || !builtin(&text) {
+                list.items.borrow_mut()[index] = text.into();
                 list.save();
             }
+            true
+        };
+        let commit = finish.clone();
+        entry.connect_activate(move |entry| {
+            commit(entry, false);
         });
+        let focus = gtk::EventControllerFocus::new();
+        let commit = finish.clone();
+        focus.connect_leave(move |focus| {
+            if let Some(entry) = focus.widget().and_downcast::<gtk::Entry>() {
+                commit(&entry, false);
+            }
+        });
+        entry.add_controller(focus);
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |keys, key, _, _| {
+            (key == gdk::Key::Escape
+                && keys
+                    .widget()
+                    .and_downcast::<gtk::Entry>()
+                    .is_some_and(|entry| finish(&entry, true)))
+            .into()
+        });
+        entry.add_controller(keys);
         let list = self.clone();
         let weak = row.downgrade();
         let rows = rows.downgrade();

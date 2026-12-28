@@ -9,8 +9,14 @@ fn keys(sequence: &str) {
     } else {
         cmd.arg("key").args(sequence.split_whitespace());
     }
-    assert!(cmd.status().unwrap().success());
-    glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(310)));
+    let mut child = cmd.spawn().unwrap();
+    glib::MainContext::default().block_on(async {
+        while child.try_wait().unwrap().is_none() {
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        assert!(child.wait().unwrap().success());
+        glib::timeout_future(Duration::from_millis(350)).await;
+    });
 }
 
 fn check(initial: Config, page: usize, test: impl FnOnce(&gtk::Stack, &Cell<usize>)) {
@@ -182,6 +188,7 @@ fn builtin_types_are_not_added() {
         let entry = rows.last().unwrap();
         entry.grab_focus();
         keys("ctrl+a n e t period a n t e l l e period k e e w e b Return");
+        assert_eq!(entry.text(), "net.antelle.keeweb");
         assert!(entry.has_css_class("error"));
         assert_eq!(calls.get(), 0);
         keys("ctrl+a x Return");
@@ -193,12 +200,11 @@ fn builtin_types_are_not_added() {
 #[gtk::test]
 #[ignore = "isolated Xvfb"]
 fn nul_rows_survive_other_edits() {
-    let mut c: Config = toml::from_str(
+    let c: Config = toml::from_str(
         r#"ignore_regexp = ["abc\u0000def","safe"]
 ignored_kinds = ["bad\u0000type"]"#,
     )
     .unwrap();
-    c.history.size = 250;
     check(c, 2, |stack, calls| {
         let rows = entries(stack);
         rows[1].grab_focus();

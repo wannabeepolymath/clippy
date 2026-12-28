@@ -64,3 +64,6 @@ pub fn pattern_error(reason: &str) -> String {
     };
     format!("{PATTERN_ERROR} — {explanation}")
 }
+
+pub const BUILTIN: &str = "Clippy already ignores this content type.";
+pub const NULL_ROW: &str = "Contains a null character (␀). Remove this row to replace it.";
