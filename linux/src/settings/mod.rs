@@ -377,27 +377,30 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn kind_switches_require_complete_groups_and_preserve_unrelated_formats() {
+    fn kind_switches_include_partial_groups_and_preserve_unrelated_formats() {
         let mut enabled = vec![
             clippy_core::TEXT.into(),
             "image/png".into(),
             "custom".into(),
         ];
-        assert!(KINDS.iter().all(|(_, kinds)| !includes(&enabled, kinds)));
+        assert_eq!(
+            KINDS.map(|(_, kinds)| includes(&enabled, kinds)),
+            [true, true, false]
+        );
         for (_, kinds) in KINDS {
             set_kinds(&mut enabled, kinds, true);
             assert!(includes(&enabled, kinds));
             assert!(enabled.iter().any(|s| s == "custom"));
         }
-        assert_eq!(enabled.len(), 7);
+        assert_eq!(enabled.len(), 6);
         for (_, kinds) in KINDS {
             set_kinds(&mut enabled, kinds, false);
             assert!(!includes(&enabled, kinds));
         }
-        assert_eq!(enabled, ["image/png", "custom"]);
+        assert_eq!(enabled, ["custom"]);
     }
 
-    fn widgets<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
+    pub(super) fn widgets<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
         let mut result = vec![];
         let mut child = root.first_child();
         while let Some(widget) = child {
@@ -492,3 +495,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod events;
