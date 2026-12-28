@@ -1,6 +1,15 @@
 use super::{Keys, Result};
-use rustix::fs::{memfd_create, MemfdFlags};
-use std::{cell::RefCell, fs::File, io::Write, os::fd::AsFd, time::Instant};
+use rustix::{
+    event::{poll, PollFd, PollFlags},
+    fs::{memfd_create, MemfdFlags},
+};
+use std::{
+    cell::RefCell,
+    fs::File,
+    io::Write,
+    os::fd::AsFd,
+    time::{Duration, Instant},
+};
 use wayland_client::{
     backend::WaylandError,
     delegate_noop,
@@ -29,8 +38,12 @@ const KEYMAP: &str = r#"xkb_keymap {
     xkb_symbols { key <AB04> { [ v, V ] }; };
 };"#;
 
-pub(super) struct Wayland {
-    queue: RefCell<EventQueue<State>>,
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(4);
+
+pub(super) struct Wayland(RefCell<Option<Session>>);
+
+struct Session {
+    queue: EventQueue<State>,
     keyboard: Keyboard,
     start: Instant,
 }
@@ -54,6 +67,24 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 
 impl Wayland {
     pub(super) fn connect() -> Result<Self> {
+        Ok(Self(RefCell::new(Some(Session::connect()?))))
+    }
+
+    pub(super) fn paste(&self, keys: Keys) -> Result<()> {
+        // Only reuse a fully flushed connection. An error must drop the
+        // keyboard and its buffered requests before focus can move elsewhere.
+        let mut session = match self.0.take() {
+            Some(session) => session,
+            None => Session::connect()?,
+        };
+        session.paste(keys)?;
+        self.0.replace(Some(session));
+        Ok(())
+    }
+}
+
+impl Session {
+    fn connect() -> Result<Self> {
         let conn = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -70,15 +101,15 @@ impl Wayland {
         );
         queue.roundtrip(&mut State)?;
         Ok(Self {
-            queue: queue.into(),
+            queue,
             keyboard,
             start: Instant::now(),
         })
     }
 
-    pub(super) fn paste(&self, keys: Keys) -> Result<()> {
+    fn paste(&mut self, keys: Keys) -> Result<()> {
         // Drain seat/registry changes without waiting for the compositor.
-        let mut queue = self.queue.borrow_mut();
+        let queue = &mut self.queue;
         if let Some(reader) = queue.prepare_read() {
             match reader.read() {
                 Ok(_) => {}
@@ -97,7 +128,67 @@ impl Wayland {
         self.keyboard.key(time, V, KeyState::Pressed as u32);
         self.keyboard.key(time, V, KeyState::Released as u32);
         self.keyboard.modifiers(0, 0, 0, 0);
-        queue.flush()?;
-        Ok(())
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        loop {
+            match queue.flush() {
+                Ok(()) => return Ok(()),
+                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let timeout = left.try_into().expect("bounded flush timeout");
+            if left.is_zero()
+                || poll(&mut [PollFd::new(&*queue, PollFlags::OUT)], Some(&timeout))? == 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Wayland paste timed out",
+                )
+                .into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+
+    #[test]
+    fn blocked_flush_does_not_replay() {
+        // A stand-in compositor that stops reading before the first paste.
+        let (mut socket, mut peer) = UnixStream::pair().unwrap();
+        let w = {
+            let conn = Connection::from_socket(socket.try_clone().unwrap()).unwrap();
+            let queue = conn.new_event_queue::<State>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let keyboard: Keyboard = registry.bind(1, 1, &qh, ());
+            queue.flush().unwrap();
+            Wayland(RefCell::new(Some(Session {
+                queue,
+                keyboard,
+                start: Instant::now(),
+            })))
+        };
+        socket.set_nonblocking(true).unwrap();
+        while socket.write(&[0; 4096]).is_ok() {}
+        drop(socket);
+        let error = w.paste(Keys::CtrlShiftV).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = [0; 8192];
+        while matches!(peer.read(&mut buf), Ok(n) if n > 0) {}
+        if std::env::var("WLR_BACKENDS").as_deref() == Ok("headless") {
+            w.paste(Keys::CtrlV).unwrap();
+        }
+        assert_eq!(
+            peer.read(&mut buf).unwrap(),
+            0,
+            "failed paste replayed on the old socket"
+        );
     }
 }
