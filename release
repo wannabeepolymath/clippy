@@ -36,12 +36,28 @@ tag=v$version
 name=Clippy-$version.dmg
 echo "Clippy $version (build $build) → $repo $tag / $name"
 
+# GitHub reads can lag a write. Discard partial output and never retry a write.
+retry_read() {
+  local delay output
+  for delay in 0 2 5 10; do
+    if (( delay )); then
+      echo "Retrying GitHub read in ${delay}s..." >&2
+      sleep "$delay"
+    fi
+    if output=$("$@"); then
+      printf '%s\n' "$output"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Build only the published main snapshot. Unrelated local files cannot enter the archive.
-gh api "repos/$repo" --jq '.permissions.push' | grep -qx true ||
+retry_read gh api "repos/$repo" --jq '.permissions.push' | grep -qx true ||
   die "Run gh auth login with write access to $repo."
 github_main() {
   local sha
-  sha=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || die 'Could not read GitHub main.'
+  sha=$(retry_read gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || die 'Could not read GitHub main.'
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || die 'Invalid GitHub main commit.'
   if ! git -C "$root" cat-file -e "$sha^{commit}" 2>/dev/null; then
     git -C "$root" fetch --quiet --no-tags --no-write-fetch-head "https://github.com/$repo.git" "$sha" ||
@@ -65,11 +81,15 @@ check_source() {
     die 'Release inputs changed on GitHub main. Build the updated app before publishing.'
   echo "Release inputs unchanged. Keeping the built commit $commit."
 }
-check_version() {
-  local tags releases
-  tags=$(gh api "repos/$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
+check_tag() {
+  local tags
+  tags=$(retry_read gh api "repos/$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
   if grep -Fxq "refs/tags/$tag" <<< "$tags"; then die "$tag already exists. Bump the app version."; fi
-  releases=$(gh api "repos/$repo/releases?per_page=100" --paginate --jq '.[].tag_name')
+}
+check_version() {
+  local releases
+  check_tag
+  releases=$(retry_read gh api "repos/$repo/releases?per_page=100" --paginate --jq '.[].tag_name')
   if grep -Fxq "$tag" <<< "$releases"; then die "A release or draft already exists for $tag. Inspect it in GitHub."; fi
   printf '%s\n' "$releases" | jq -Rse --arg version "$version" '
     def parts: split(".") | map(tonumber);
@@ -199,12 +219,28 @@ check_source
 echo "Creating a draft for $tag..."
 gh release create "$tag" "$name" "$name.sha256" --repo "$repo" --target "$commit" \
   --title "Clippy $version" --draft --notes "Clippy $version (build $build) for macOS 14 or later. Open $name and drag Clippy into Applications. Supports Apple silicon and Intel."
-gh release download "$tag" --repo "$repo" --dir downloaded
+draft_id() {
+  gh release view "$tag" --repo "$repo" --json databaseId,isDraft,targetCommitish,assets |
+    jq -er --arg sha "$commit" --arg dmg "$name" '
+      select(.isDraft and .targetCommitish == $sha and
+        ([.assets[].name] | sort) == [$dmg, ($dmg + ".sha256")]) |
+      .databaseId | numbers'
+}
+id=$(retry_read draft_id) || die "Could not verify the $tag draft and its two assets. Inspect GitHub before retrying."
+retry_read gh release download "$tag" --repo "$repo" --dir downloaded --clobber
 cmp "$name" "downloaded/$name"
 cmp "$name.sha256" "downloaded/$name.sha256"
 (cd downloaded && shasum -a 256 -c "$name.sha256")
+check_tag
 check_source
-gh release edit "$tag" --repo "$repo" --draft=false --latest --target "$commit"
-url=$(gh release view "$tag" --repo "$repo" --json url,isDraft --jq 'select(.isDraft == false) | .url')
-[[ -n $url ]] || die 'Could not confirm publication. Check the GitHub release.'
+# A lost response can mean GitHub already published this draft. Read it back by ID.
+endpoint="repos/$repo/releases/$id"
+gh api "$endpoint" --method PATCH -F draft=false -f make_latest=true -f target_commitish="$commit" --silent ||
+  echo 'Checking whether GitHub received the publication request...' >&2
+published_url() {
+  gh api "$endpoint" | jq -er --arg tag "$tag" --arg sha "$commit" '
+    select(.draft == false and .tag_name == $tag and .target_commitish == $sha) |
+    .html_url | strings | select(length > 0)'
+}
+url=$(retry_read published_url) || die "Could not confirm publication. Inspect $tag on GitHub before retrying."
 echo "$url"
