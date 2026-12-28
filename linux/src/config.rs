@@ -531,5 +531,5 @@ fn template_only_offers_supported_pin_placement() {
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
     assert!(text.contains("# size = 200"));
-    assert!(!text.contains("pin_to"));
+    assert!(text.contains("# pin_to = \"top\""));
 }
