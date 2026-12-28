@@ -310,6 +310,8 @@ extension SharedStateTests.HistoryTests {
     _ = historyItem("pending")
     try await history.load()
     #expect(history.unpinnedItems.map(\.text).sorted() == ["edited", "pending"])
+    // Commit only after checking the pending state so the next test's bulk delete sees both rows.
+    try assertStorageCounts(items: 2, contents: 2)
   }
 
   @Test("Reloading after a size reduction keeps pins and removes only the excess contents")
