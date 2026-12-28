@@ -1,0 +1,423 @@
+use super::{
+    wait, Commands, Offers, Result, Snapshot, HINT, IMAGES, MARKER, MAX_BYTES, RTF, TEXT, TIMEOUT,
+};
+use rustix::event::{PollFd, PollFlags};
+use std::{collections::HashMap, sync::Arc, time::Instant};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        xfixes::{ConnectionExt as _, SelectionEventMask},
+        xproto::*,
+        Event,
+    },
+    rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
+    CURRENT_TIME, NONE,
+};
+
+const TARGETS: &str = "TARGETS";
+const CHUNK: usize = 128 * 1024;
+
+pub(super) struct X11 {
+    conn: RustConnection,
+    root: Window,
+    owner: Window,
+    set_sequence: u64,
+    atoms: HashMap<&'static str, Atom>,
+    data: HashMap<Atom, Arc<Vec<u8>>>,
+    sends: HashMap<(Window, Atom), Outgoing>,
+    read: Option<Incoming>,
+    pending: Vec<&'static str>,
+    snapshot: Snapshot,
+    timestamp: Timestamp,
+}
+
+struct Incoming {
+    window: Window,
+    name: &'static str,
+    incr: bool,
+    bytes: Vec<u8>,
+    deadline: Instant,
+}
+
+struct Outgoing {
+    target: Atom,
+    bytes: Arc<Vec<u8>>,
+    offset: usize,
+    deadline: Instant,
+}
+
+fn window(conn: &RustConnection, root: Window) -> Result<Window> {
+    let id = conn.generate_id()?;
+    conn.create_window(
+        0,
+        id,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?;
+    Ok(id)
+}
+
+impl X11 {
+    pub(super) fn connect() -> Result<Self> {
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        let owner = window(&conn, root)?;
+        conn.xfixes_query_version(5, 0)?.reply()?;
+        let mut atoms = HashMap::new();
+        for &name in [
+            TEXT,
+            RTF,
+            IMAGES,
+            &[
+                MARKER,
+                HINT,
+                "text/html",
+                "text/uri-list",
+                TARGETS,
+                "INCR",
+                "CLIPBOARD",
+            ],
+        ]
+        .into_iter()
+        .flatten()
+        {
+            atoms.insert(
+                name,
+                conn.intern_atom(false, name.as_bytes())?.reply()?.atom,
+            );
+        }
+        conn.xfixes_select_selection_input(
+            owner,
+            atoms["CLIPBOARD"],
+            SelectionEventMask::SET_SELECTION_OWNER
+                | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+        )?
+        .check()?;
+        Ok(Self {
+            conn,
+            root,
+            owner,
+            set_sequence: 0,
+            atoms,
+            data: HashMap::new(),
+            sends: HashMap::new(),
+            read: None,
+            pending: Vec::new(),
+            snapshot: Snapshot::default(),
+            timestamp: CURRENT_TIME,
+        })
+    }
+
+    fn set(&mut self, data: Offers) -> Result<()> {
+        let mut by_atom = HashMap::new();
+        for (name, bytes) in data {
+            let atom = match self.atoms.get(name.as_str()) {
+                Some(&atom) => atom,
+                None => self.conn.intern_atom(false, name.as_bytes())?.reply()?.atom,
+            };
+            by_atom.insert(atom, bytes);
+        }
+        let owner = if by_atom.is_empty() { NONE } else { self.owner };
+        let cookie = self
+            .conn
+            .set_selection_owner(owner, self.atoms["CLIPBOARD"], CURRENT_TIME)?;
+        self.set_sequence = cookie.sequence_number();
+        cookie.check()?;
+        self.data = by_atom;
+        Ok(())
+    }
+
+    fn request(&mut self, name: &'static str) -> Result<()> {
+        // A fresh requestor isolates late replies and INCR chunks from a
+        // previous copy, including two consecutive copies from the same app.
+        let window = window(&self.conn, self.root)?;
+        let target = self.atoms[name];
+        self.conn.convert_selection(
+            window,
+            self.atoms["CLIPBOARD"],
+            target,
+            target,
+            self.timestamp,
+        )?;
+        self.read = Some(Incoming {
+            window,
+            name,
+            incr: false,
+            bytes: Vec::new(),
+            deadline: Instant::now() + TIMEOUT,
+        });
+        Ok(())
+    }
+
+    fn cancel_read(&mut self) -> Result<()> {
+        if let Some(old) = self.read.take() {
+            self.conn.destroy_window(old.window)?;
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<()> {
+        self.cancel_read()?;
+        if let Some(name) = self.pending.pop() {
+            self.request(name)?;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<()> {
+        let Some(r) = self.read.as_mut() else {
+            return Ok(());
+        };
+        let target = self.atoms[r.name];
+        // Delete on read to signal readiness for the next INCR chunk.
+        let remaining = MAX_BYTES - r.bytes.len();
+        let reply = self
+            .conn
+            .get_property(
+                true,
+                r.window,
+                target,
+                AtomEnum::ANY,
+                0,
+                (remaining / 4 + 1) as u32,
+            )?
+            .reply()?;
+        if reply.type_ == self.atoms["INCR"] && !r.incr {
+            r.incr = true;
+            return Ok(());
+        }
+        if reply.bytes_after != 0
+            || reply.value.len() > remaining
+            || reply.format != if r.name == TARGETS { 32 } else { 8 }
+        {
+            return self.next();
+        }
+        if !reply.value.is_empty() {
+            r.bytes.extend_from_slice(&reply.value);
+            if r.incr {
+                return Ok(());
+            }
+        }
+        if r.name == TARGETS {
+            self.pending = self.snapshot.select(|name| {
+                let atom = self.atoms[name].to_ne_bytes();
+                r.bytes.as_chunks::<4>().0.contains(&atom)
+            });
+            self.pending.reverse();
+        } else {
+            self.snapshot.add(r.name, std::mem::take(&mut r.bytes));
+        }
+        self.next()
+    }
+
+    fn serve(&mut self, req: SelectionRequestEvent) -> Result<()> {
+        let mut property = if req.property == NONE {
+            req.target
+        } else {
+            req.property
+        };
+        let window = req.requestor;
+        if req.target == self.atoms[TARGETS] {
+            let targets: Vec<_> = self.data.keys().copied().chain([req.target]).collect();
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::ATOM,
+                &targets,
+            )?;
+        } else if let Some(bytes) = self.data.get(&req.target) {
+            if bytes.len() <= CHUNK {
+                self.conn.change_property8(
+                    PropMode::REPLACE,
+                    window,
+                    property,
+                    req.target,
+                    bytes,
+                )?;
+            } else {
+                self.conn.change_window_attributes(
+                    window,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                )?;
+                self.conn.change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    property,
+                    self.atoms["INCR"],
+                    &[bytes.len() as u32],
+                )?;
+                self.sends.insert(
+                    (window, property),
+                    Outgoing {
+                        target: req.target,
+                        bytes: bytes.clone(),
+                        offset: 0,
+                        deadline: Instant::now() + TIMEOUT,
+                    },
+                );
+            }
+        } else {
+            property = NONE;
+        }
+        let event = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: req.time,
+            requestor: window,
+            selection: req.selection,
+            target: req.target,
+            property,
+        };
+        self.conn
+            .send_event(false, window, EventMask::NO_EVENT, event)?;
+        Ok(())
+    }
+
+    fn stop_send(&mut self, key: (Window, Atom)) -> Result<()> {
+        self.sends.remove(&key);
+        if !self.sends.keys().any(|k| k.0 == key.0) {
+            self.conn.change_window_attributes(
+                key.0,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn send_chunk(&mut self, key: (Window, Atom)) -> Result<()> {
+        if let Some(send) = self.sends.get_mut(&key) {
+            let end = (send.offset + CHUNK).min(send.bytes.len());
+            self.conn.change_property8(
+                PropMode::REPLACE,
+                key.0,
+                key.1,
+                send.target,
+                &send.bytes[send.offset..end],
+            )?;
+            if end == send.offset {
+                // A final zero-length property terminates INCR.
+                self.stop_send(key)?;
+            } else {
+                send.offset = end;
+                send.deadline = Instant::now() + TIMEOUT;
+            }
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, (event, sequence): (Event, u64)) -> Result<()> {
+        match event {
+            // Ignore owner notifications queued before our most recent set.
+            // They must not clear the bytes we just promised to requestors.
+            Event::XfixesSelectionNotify(e) if sequence >= self.set_sequence => {
+                self.cancel_read()?;
+                self.snapshot = Snapshot::default();
+                self.pending.clear();
+                self.timestamp = e.selection_timestamp;
+                if e.owner != self.owner {
+                    self.data.clear();
+                }
+                if e.owner != NONE {
+                    self.request(TARGETS)?;
+                }
+            }
+            Event::SelectionNotify(e)
+                if self.read.as_ref().is_some_and(|r| r.window == e.requestor) =>
+            {
+                if e.property == NONE {
+                    self.next()?;
+                } else {
+                    self.receive()?;
+                }
+            }
+            Event::SelectionRequest(req) => self.serve(req)?,
+            Event::PropertyNotify(e) if e.state == Property::DELETE => {
+                self.send_chunk((e.window, e.atom))?
+            }
+            Event::PropertyNotify(e)
+                if self.read.as_ref().is_some_and(|r| {
+                    r.incr && r.window == e.window && self.atoms[r.name] == e.atom
+                }) =>
+            {
+                self.receive()?
+            }
+            // A requestor may disappear between any two unchecked requests.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(
+        mut self,
+        mut commands: Commands,
+        callback: &mut dyn FnMut(Snapshot),
+    ) -> Result<()> {
+        loop {
+            while let Some(event) = self.conn.poll_for_event_with_sequence()? {
+                self.event(event)?;
+            }
+            let now = Instant::now();
+            if self.read.as_ref().is_some_and(|r| r.deadline <= now) {
+                self.next()?;
+            }
+            if self.read.is_none() && !self.snapshot.contents.is_empty() {
+                callback(std::mem::take(&mut self.snapshot));
+            }
+            while let Some((&key, _)) = self.sends.iter().find(|(_, s)| s.deadline <= now) {
+                self.stop_send(key)?;
+            }
+            self.conn.flush()?;
+            let deadline = self
+                .read
+                .iter()
+                .map(|r| r.deadline)
+                .chain(self.sends.values().map(|s| s.deadline))
+                .min();
+            let mut fds = [
+                PollFd::new(self.conn.stream(), PollFlags::IN),
+                PollFd::new(&commands.wake, PollFlags::IN),
+            ];
+            wait(&mut fds, deadline)?;
+            if !fds[1].revents().is_empty() {
+                let Some(command) = commands.next() else {
+                    return Ok(());
+                };
+                let result = self.set(command.data).map_err(std::io::Error::other);
+                let _ = command.reply.send(result);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::offers;
+
+    #[test]
+    fn queued_owner_change_before_set() -> Result<()> {
+        if !std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+            return Ok(());
+        }
+        let mut watcher = X11::connect()?;
+        let mut previous = X11::connect()?;
+        previous.set(offers(vec![("text/plain".into(), b"old".to_vec())])?)?;
+        // A set command and the previous owner's event can wake poll together.
+        watcher.set(offers(vec![("text/plain".into(), b"new".to_vec())])?)?;
+        while let Some(event) = watcher.conn.poll_for_event_with_sequence()? {
+            watcher.event(event)?;
+        }
+        assert!(watcher.data.contains_key(&watcher.atoms["text/plain"]));
+        Ok(())
+    }
+}
