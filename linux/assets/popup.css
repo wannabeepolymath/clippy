@@ -1,0 +1,71 @@
+window.clippy-popup {
+  background: transparent;
+}
+
+.clippy-popup .panel {
+  color: @theme_fg_color;
+  background-color: @theme_bg_color;
+  border: 1px solid alpha(@theme_fg_color, 0.2);
+  border-radius: 16px;
+  padding: 9px;
+}
+
+.clippy-popup entry,
+.clippy-popup searchentry {
+  padding: 3px 11px;
+  min-height: 32px;
+  font-size: 1.1em;
+  margin: 2px 2px 9px;
+  border-radius: 9px;
+}
+
+.clippy-popup listview,
+.clippy-popup row {
+  background: transparent;
+  color: inherit;
+}
+
+.clippy-popup row {
+  padding: 0 11px;
+  border-radius: 8px;
+  transition: none;
+}
+
+.clippy-popup row:selected,
+.clippy-popup button.current {
+  background: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
+}
+
+.clippy-popup .hint {
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+.clippy-popup row:selected .hint {
+  opacity: 1;
+}
+
+.clippy-popup .pin {
+  opacity: 0.8;
+}
+
+.clippy-popup separator.horizontal {
+  background: alpha(@theme_fg_color, 0.16);
+  margin: 6px 5px;
+}
+
+.clippy-popup overshoot,
+.clippy-popup undershoot {
+  background: none;
+}
+
+.clippy-popup button.flat {
+  border-radius: 8px;
+}
+
+.clippy-popup .empty {
+  min-height: 128px;
+  opacity: 0.75;
+}
