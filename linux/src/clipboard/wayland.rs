@@ -7,6 +7,7 @@ use rustix::{
 };
 use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    rc::Rc,
     sync::Arc,
     time::Instant,
 };
@@ -43,6 +44,8 @@ struct State {
 }
 
 struct Incoming {
+    offer: Rc<Offer>,
+    choices: super::Choices<String>,
     name: &'static str,
     fd: OwnedFd,
     bytes: Vec<u8>,
@@ -62,29 +65,61 @@ fn nonblocking(fd: &OwnedFd) -> rustix::io::Result<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)
 }
 
+struct Offer {
+    receive: Box<dyn Fn(String, BorrowedFd<'_>)>,
+    destroy: Box<dyn Fn()>,
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        (self.destroy)();
+    }
+}
+
+impl Incoming {
+    fn start(offer: Rc<Offer>, mut choices: super::Choices<String>) -> Option<Self> {
+        let (name, native) = choices.pop()?;
+        let (fd, sender) = pipe_with(PipeFlags::CLOEXEC).ok()?;
+        // Leave the source's end blocking.
+        nonblocking(&fd).ok()?;
+        (offer.receive)(native, sender.as_fd());
+        Some(Self {
+            offer,
+            choices,
+            name,
+            fd,
+            bytes: Vec::new(),
+            deadline: Instant::now() + TIMEOUT,
+        })
+    }
+}
+
 impl State {
-    fn selection(&mut self, receive: impl Fn(String, BorrowedFd<'_>)) {
+    fn selection(
+        &mut self,
+        receive: impl Fn(String, BorrowedFd<'_>) + 'static,
+        destroy: impl Fn() + 'static,
+    ) {
+        let offer = Rc::new(Offer {
+            receive: Box::new(receive),
+            destroy: Box::new(destroy),
+        });
         self.reads.clear();
         self.snapshot = Snapshot::default();
         if !self.watching {
             return;
         }
-        for name in self.snapshot.select(|s| self.names.iter().any(|n| n == s)) {
-            let Ok((fd, sender)) = pipe_with(PipeFlags::CLOEXEC) else {
-                continue;
-            };
-            // Only our end may be nonblocking. The source can use a normal
-            // blocking write even when its payload is larger than the pipe.
-            if nonblocking(&fd).is_ok() {
-                receive(name.into(), sender.as_fd());
-                self.reads.push(Incoming {
-                    name,
-                    fd,
-                    bytes: Vec::new(),
-                    deadline: Instant::now() + TIMEOUT,
-                });
-            }
-        }
+        let groups = self.snapshot.select(|s| {
+            self.names
+                .iter()
+                .find(|n| *n == s || (s == super::TEXT[0] && super::utf8_mime(n)))
+                .cloned()
+        });
+        self.reads.extend(
+            groups
+                .into_iter()
+                .filter_map(|choices| Incoming::start(offer.clone(), choices)),
+        );
     }
 
     fn send(&mut self, fd: OwnedFd, bytes: Arc<Vec<u8>>) {
@@ -106,7 +141,9 @@ impl State {
             while Instant::now() < r.deadline {
                 match read(&r.fd, &mut buf) {
                     Ok(0) => {
-                        self.snapshot.add(r.name, std::mem::take(&mut r.bytes));
+                        if self.snapshot.add(r.name, std::mem::take(&mut r.bytes)) {
+                            return false;
+                        }
                         break;
                     }
                     Ok(n) if r.bytes.len() + n <= MAX_BYTES => r.bytes.extend_from_slice(&buf[..n]),
@@ -114,6 +151,10 @@ impl State {
                     Err(Errno::INTR) => continue,
                     _ => break,
                 }
+            }
+            if let Some(next) = Incoming::start(r.offer.clone(), std::mem::take(&mut r.choices)) {
+                *r = next;
+                return true;
             }
             false
         });
@@ -266,8 +307,8 @@ macro_rules! dispatch {
                 match event {
                     $dev::Event::DataOffer { .. } => s.names.clear(),
                     $dev::Event::Selection { id: Some(offer) } => {
-                        s.selection(|name, fd| offer.receive(name, fd));
-                        offer.destroy();
+                        let proxy=offer.clone();
+                        s.selection(move |name, fd| proxy.receive(name, fd),move || offer.destroy());
                     }
                     $dev::Event::Selection { id: None } => {
                         s.reads.clear();
@@ -369,7 +410,10 @@ mod tests {
             names: vec!["image/png".into()],
             ..State::default()
         };
-        s.selection(|_, fd| assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC)));
+        s.selection(
+            |_, fd| assert!(fcntl_getfd(fd).unwrap().contains(FdFlags::CLOEXEC)),
+            || {},
+        );
         assert!(fcntl_getfd(&s.reads[0].fd)
             .unwrap()
             .contains(FdFlags::CLOEXEC));
@@ -380,6 +424,7 @@ mod tests {
         let (reader, writer) = rustix::pipe::pipe()?;
         let mut s = State::default();
         s.send(writer, Arc::new(vec![42; 5_000_000]));
+        let initial = s.writes[0].deadline;
         let mut buf = [0; 65536];
         let mut count = 0;
         for i in 0.. {
@@ -389,8 +434,8 @@ mod tests {
                 break;
             }
             count += n;
-            if i < 2 {
-                thread::sleep(Duration::from_millis(1150));
+            if i == 1 {
+                assert!(s.writes[0].deadline > initial);
             }
         }
         assert_eq!(count, 5_000_000);

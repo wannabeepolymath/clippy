@@ -159,6 +159,14 @@ fn clipboard() {
     change.contents.sort();
     assert_eq!(change.contents, [rich[1].clone(), rich[0].clone()]);
     assert!(!change.concealed);
+    for mime in ["text/plain;charset=UTF-8", "Text/Plain ; CHARSET = utf-8"] {
+        let jpeg = entry("image/jpeg", b"jpeg");
+        let offer = vec![entry(mime, b"words"), entry("image/png", b""), jpeg.clone()];
+        source.set(offer).unwrap();
+        let mut got = next(&events).1.contents;
+        got.sort();
+        assert_eq!(got, [jpeg, entry(PLAIN, b"words")]);
+    }
     for (best, other) in [("image/png", "image/jpeg"), ("image/webp", "image/tiff")] {
         source
             .set(vec![entry(other, b"other"), entry(best, b"best")])
@@ -218,7 +226,6 @@ fn clipboard() {
         Err(RecvTimeoutError::Timeout)
     ));
     external(backend, &events, PLAIN, b"after oversize");
-    drop(clip);
     stalled_source(backend);
 }
 
@@ -244,7 +251,8 @@ fn stalled_source(backend: Backend) {
         let _ = wait.recv_timeout(Duration::from_secs(8));
     })
     .unwrap();
-    owner.set(vec![entry(PLAIN, b"late")]).unwrap();
+    // Use a single target so another alias cannot succeed after the deadline.
+    owner.set(vec![entry(HTML, b"late")]).unwrap();
     blocked.recv_timeout(Duration::from_secs(6)).unwrap();
     resume.send(()).unwrap();
     std::thread::sleep(Duration::from_millis(2400));

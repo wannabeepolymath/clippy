@@ -27,7 +27,7 @@ pub(super) struct X11 {
     data: HashMap<Atom, Arc<Vec<u8>>>,
     sends: HashMap<(Window, Atom), Outgoing>,
     read: Option<Incoming>,
-    pending: Vec<&'static str>,
+    pending: Vec<super::Choices<Atom>>,
     snapshot: Snapshot,
     timestamp: Timestamp,
 }
@@ -35,6 +35,7 @@ pub(super) struct X11 {
 struct Incoming {
     window: Window,
     name: &'static str,
+    target: Atom,
     minimum: Option<usize>,
     latin1: bool,
     bytes: Vec<u8>,
@@ -126,7 +127,7 @@ impl X11 {
                 Some(&atom) => atom,
                 None => self.conn.intern_atom(false, name.as_bytes())?.reply()?.atom,
             };
-            let bytes = if name == "STRING" {
+            let bytes = if name == "STRING" && !bytes.is_ascii() {
                 Arc::new(
                     String::from_utf8_lossy(&bytes)
                         .chars()
@@ -148,11 +149,10 @@ impl X11 {
         Ok(())
     }
 
-    fn request(&mut self, name: &'static str) -> Result<()> {
+    fn request(&mut self, name: &'static str, target: Atom) -> Result<()> {
         // A fresh requestor isolates late replies and INCR chunks from a
         // previous copy, including two consecutive copies from the same app.
         let window = window(&self.conn, self.root)?;
-        let target = self.atoms[name];
         self.conn.convert_selection(
             window,
             self.atoms["CLIPBOARD"],
@@ -163,6 +163,7 @@ impl X11 {
         self.read = Some(Incoming {
             window,
             name,
+            target,
             minimum: None,
             latin1: false,
             bytes: Vec::new(),
@@ -180,8 +181,11 @@ impl X11 {
 
     fn next(&mut self) -> Result<()> {
         self.cancel_read()?;
-        if let Some(name) = self.pending.pop() {
-            self.request(name)?;
+        while let Some(group) = self.pending.last_mut() {
+            if let Some((name, target)) = group.pop() {
+                return self.request(name, target);
+            }
+            self.pending.pop();
         }
         Ok(())
     }
@@ -190,7 +194,7 @@ impl X11 {
         let Some(r) = self.read.as_mut() else {
             return Ok(());
         };
-        let target = self.atoms[r.name];
+        let target = r.target;
         // Delete on read to signal readiness for the next INCR chunk.
         let remaining = MAX_BYTES - r.bytes.len();
         let reply = self
@@ -238,13 +242,32 @@ impl X11 {
                 .into_bytes();
         }
         if r.name == TARGETS {
-            self.pending = self.snapshot.select(|name| {
-                let atom = self.atoms[name].to_ne_bytes();
-                r.bytes.as_chunks::<4>().0.contains(&atom)
-            });
+            let targets = r.bytes.as_chunks::<4>().0;
+            let lookup = |name: &str| {
+                let atom = self.atoms[name];
+                targets.contains(&atom.to_ne_bytes()).then_some(atom)
+            };
+            // MIME spelling is case sensitive to the X server. Preserve the
+            // offered atom, bounding name lookups for oversized TARGETS lists.
+            let mut variant = lookup(TEXT[0]);
+            if variant.is_none() {
+                for atom in targets.iter().take(256).copied().map(Atom::from_ne_bytes) {
+                    if self.atoms.values().any(|&known| known == atom) {
+                        continue;
+                    }
+                    if let Ok(reply) = self.conn.get_atom_name(atom)?.reply() {
+                        if super::utf8_mime(&String::from_utf8_lossy(&reply.name)) {
+                            variant = Some(atom);
+                            break;
+                        }
+                    }
+                }
+            }
+            let native = |s: &str| if s == TEXT[0] { variant } else { lookup(s) };
+            self.pending = self.snapshot.select(native);
             self.pending.reverse();
-        } else {
-            self.snapshot.add(r.name, std::mem::take(&mut r.bytes));
+        } else if self.snapshot.add(r.name, std::mem::take(&mut r.bytes)) {
+            self.pending.pop();
         }
         self.next()
     }
@@ -375,7 +398,7 @@ impl X11 {
                     self.data.clear();
                 }
                 if e.owner != NONE {
-                    self.request(TARGETS)?;
+                    self.request(TARGETS, self.atoms[TARGETS])?;
                 }
             }
             Event::SelectionNotify(e)
@@ -393,7 +416,7 @@ impl X11 {
             }
             Event::PropertyNotify(e)
                 if self.read.as_ref().is_some_and(|r| {
-                    r.minimum.is_some() && r.window == e.window && self.atoms[r.name] == e.atom
+                    r.minimum.is_some() && r.window == e.window && r.target == e.atom
                 }) =>
             {
                 self.receive()?
@@ -491,7 +514,7 @@ mod tests {
             (b"secret", true),
         ] {
             x.snapshot.concealed = true;
-            x.request(HINT)?;
+            x.request(HINT, a)?;
             let w = x.read.as_ref().unwrap().window;
             x.conn
                 .change_property32(PropMode::REPLACE, w, a, x.atoms["INCR"], &[6])?;
@@ -509,15 +532,9 @@ mod tests {
     fn paste(name: &str, replace: bool) -> Result<(GetPropertyReply, Timestamp)> {
         let mut x = X11::connect()?;
         let reader = X11::connect()?;
-        x.set(offers(vec![(
-            "text/plain".into(),
-            "café λ".as_bytes().to_vec(),
-        )])?)?;
-        let a = reader
-            .conn
-            .intern_atom(false, name.as_bytes())?
-            .reply()?
-            .atom;
+        let sample = ("text/plain".into(), "café λ".as_bytes().to_vec());
+        x.set(offers(vec![sample])?)?;
+        let a = reader.atoms[name];
         reader
             .conn
             .convert_selection(reader.owner, x.atoms["CLIPBOARD"], a, a, CURRENT_TIME)?
@@ -569,12 +586,9 @@ mod tests {
             return Ok(());
         }
         let x = X11::connect()?;
-        let a = x.conn.intern_atom(false, b"TIMESTAMP")?.reply()?.atom;
-        assert!(paste(TARGETS, false)?
-            .0
-            .value32()
-            .unwrap()
-            .any(|id| id == a));
+        let a = x.atoms["TIMESTAMP"];
+        let targets = paste(TARGETS, false)?.0;
+        assert!(targets.value32().unwrap().any(|id| id == a));
         let (reply, time) = paste("TIMESTAMP", false)?;
         assert_ne!(time, CURRENT_TIME);
         assert_eq!(reply.type_, u32::from(AtomEnum::INTEGER));
@@ -589,7 +603,7 @@ mod tests {
         }
         let mut x = X11::connect()?;
         let a = x.atoms["STRING"];
-        x.request("STRING")?;
+        x.request("STRING", a)?;
         let w = x.read.as_ref().unwrap().window;
         x.conn
             .change_property8(PropMode::REPLACE, w, a, a, b"caf\xe9")?;
