@@ -1,0 +1,105 @@
+#!/bin/bash
+# Offline macOS rehearsal. Exercise ./release with a disposable HOME and fake services.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if [[ $# == 0 ]]; then
+  temp=$(mktemp -d "${TMPDIR:-/tmp}/clippy-tests.XXXXXXXX")
+  temp=$(cd "$temp" && pwd -P)
+  trap 'rm -rf -- "$temp"' EXIT
+  mkdir -p "$temp/Library/Developer"
+  # Expect starts its own process, so it needs an executable instead of a function.
+  cat > "$temp/xcrun" <<'MOCK'
+#!/bin/bash
+[[ $1 == notarytool ]] || exit 0
+printf 'App-specific password: '
+read -r secret
+[[ $secret == fixture ]] || exit 1
+echo '{"history":[],"id":"test","status":"Accepted"}'
+if [[ $SCENARIO == interrupted ]]; then kill -TERM $$; fi
+MOCK
+  chmod +x "$temp/xcrun"
+  for scenario in normal delayed lost interrupted intel corrupt conflict; do
+    rc=0
+    reason=
+    mkdir "$temp/$scenario"
+    env -i HOME="$temp" TMPDIR="$temp/$scenario" PATH="$temp:$PATH" SCENARIO="$scenario" \
+      GH_TOKEN=offline APPLE_ID=test@example.invalid APPLE_TEAM_ID=ABCDE12345 APPLE_APP_PASSWORD=fixture \
+      /bin/bash -c 'source scripts/test-release' "$PWD/release" run > "$temp/$scenario.log" 2>&1 || rc=$?
+    case "$scenario" in
+      normal|delayed|lost)
+        [[ $rc == 0 && $(cat "$temp/$scenario/published") == once ]] ||
+          { cat "$temp/$scenario.log"; exit 1; } ;;
+      interrupted) reason='Apple authentication failed' ;;
+      intel) reason='Unexpected distribution entitlements for x86_64' ;;
+      corrupt) reason='Downloaded files differ' ;;
+      conflict) reason='already exists' ;;
+    esac
+    if [[ -n $reason ]]; then
+      [[ $rc != 0 && ! -e "$temp/$scenario/published" ]] && grep -q "$reason" "$temp/$scenario.log" ||
+        { cat "$temp/$scenario.log"; exit 1; }
+    fi
+    echo "PASS $scenario"
+  done
+  exit 0
+fi
+
+[[ $1 == run && ${GH_TOKEN:-} == offline && -x "$HOME/xcrun" ]] || exit 2
+fixture_sha=$(git rev-parse HEAD)
+sleep() { :; }
+security() { echo '1) aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "Developer ID Application: Test (ABCDE12345)"'; }
+xcodebuild() { :; }
+spctl() { :; }
+hdiutil() { :; }
+lipo() { [[ $# == 3 && $2 == -verify_arch ]]; }
+ditto() {
+  if [[ $1 == export/Clippy.app ]]; then
+    mkdir -p "$2/Contents"
+    printf '{"CFBundleIdentifier":"%s","CFBundleShortVersionString":"%s","CFBundleVersion":"%s"}' \
+      "$bundle" "$version" "$build" > "$2/Contents/Info.plist"
+  fi
+}
+codesign() {
+  [[ $1 == -d ]] || return 0
+  if [[ $4 == --entitlements ]]; then
+    if [[ $SCENARIO == intel && $3 == x86_64 ]]; then echo '{}'; return; fi
+    echo '{"com.apple.security.app-sandbox":true}'
+  else
+    printf 'TeamIdentifier=%s\nAuthority=Developer ID Application: Test\nflags=runtime\nTimestamp=Today\n' "$team"
+  fi
+}
+diskutil() {
+  case "$*" in
+    *--help|eject*) ;;
+    'image create '*) echo 'fixture image' > "$name" ;;
+    'image attach '*) cp -R "$app" "$mount/" ;;
+    *) return 1 ;;
+  esac
+}
+gh() {
+  case "$1 $2" in
+    "api repos/$repo") echo true ;;
+    "api repos/$repo/git/ref/heads/main") echo "$fixture_sha" ;;
+    "api repos/$repo/git/matching-refs/tags/$tag")
+      if [[ $SCENARIO == conflict && -f draft ]]; then echo "refs/tags/$tag"; fi ;;
+    "api repos/$repo/releases?per_page=100") ;;
+    'release create') touch draft ;;
+    'release view')
+      if [[ $SCENARIO == delayed && ! -e retry ]]; then touch retry; return 1; fi
+      printf '{"databaseId":1,"isDraft":true,"targetCommitish":"%s","assets":[{"name":"%s"},{"name":"%s.sha256"}]}' "$fixture_sha" "$name" "$name" ;;
+    'release download')
+      mkdir downloaded
+      cp "$name" "$name.sha256" downloaded/
+      if [[ $SCENARIO == corrupt ]]; then echo extra >> "downloaded/$name"; fi ;;
+    "api repos/$repo/releases/1")
+      if [[ ${3:-} == --method && $4 == PATCH ]]; then
+        echo once >> "$TMPDIR/published"
+        [[ $SCENARIO != lost ]]
+      else
+        [[ -f "$TMPDIR/published" ]] || return 1
+        printf '{"draft":false,"tag_name":"%s","target_commitish":"%s","html_url":"https://example.invalid/test"}' "$tag" "$fixture_sha"
+      fi ;;
+    *) return 1 ;;
+  esac
+}
+source ./release yes

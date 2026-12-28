@@ -227,9 +227,10 @@ draft_id() {
       .databaseId | numbers'
 }
 id=$(retry_read draft_id) || die "Could not verify the $tag draft and its two assets. Inspect GitHub before retrying."
-retry_read gh release download "$tag" --repo "$repo" --dir downloaded --clobber
-cmp "$name" "downloaded/$name"
-cmp "$name.sha256" "downloaded/$name.sha256"
+retry_read gh release download "$tag" --repo "$repo" --dir downloaded --clobber ||
+  die "Could not download the $tag draft. Inspect it on GitHub before retrying."
+cmp "$name" "downloaded/$name" && cmp "$name.sha256" "downloaded/$name.sha256" ||
+  die "Downloaded files differ from the verified originals. Left $tag as a draft."
 (cd downloaded && shasum -a 256 -c "$name.sha256")
 check_tag
 check_source
