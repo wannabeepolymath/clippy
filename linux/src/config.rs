@@ -93,9 +93,12 @@ fn read_regular(file: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn load() -> Result<(Config, Option<String>)> {
-    let file = path();
+    load_from(&path())
+}
+
+fn load_from(file: &Path) -> Result<(Config, Option<String>)> {
     private_dir(file.parent().expect("config directory"))?;
-    let bytes = match read_regular(&file) {
+    let bytes = match read_regular(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Config::default(), None)),
         Err(e) => return Err(e.into()),
@@ -223,6 +226,146 @@ mod tests {
             toml::from_str::<Config>(&defaults).unwrap().history,
             Settings::default()
         );
+    }
+
+    fn with_file(test: impl FnOnce(&Path, &Path)) {
+        let root = std::env::temp_dir().join(glib::uuid_string_random().as_str());
+        fs::create_dir(&root).unwrap();
+        let file = root.join("clippy/config.toml");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&root, &file)));
+        fs::remove_dir_all(root).unwrap();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn unknown_keys_and_tables_survive_switch_changes() {
+        with_file(|_, file| {
+            let extra = "new_key = ['one', 'two']\n[future]\nvalue = 42\n[future.deep]\non = true";
+            let mut expected: toml::Table = toml::from_str(extra).unwrap();
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(file, format!("size = 450\n{extra}")).unwrap();
+            let (mut c, reason) = load_from(file).unwrap();
+            assert_eq!(reason, None);
+            c.linux.clear_system_clipboard = true;
+            save_to(file, &c).unwrap();
+            expected.insert("size".into(), 450.into());
+            expected.insert("clear_system_clipboard".into(), true.into());
+            let saved: toml::Table = toml::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved, expected);
+            assert!(!file.with_extension("toml.bak").exists());
+        });
+    }
+
+    #[test]
+    fn saves_through_a_relative_file_link() {
+        with_file(|root, file| {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            let target = root.join("dotfiles.toml");
+            fs::write(&target, "size = 300").unwrap();
+            let old = fs::metadata(&target).unwrap();
+            std::os::unix::fs::symlink("../dotfiles.toml", file).unwrap();
+            save_to(file, &Config::default()).unwrap();
+            assert!(file.is_symlink());
+            assert!(fs::read(&target).unwrap().is_empty());
+            let new = fs::metadata(&target).unwrap();
+            assert_ne!(new.ino(), old.ino());
+            assert_eq!(new.mode() & 0o777, 0o600);
+            assert_eq!(load_from(file).unwrap().0, Config::default());
+        });
+    }
+
+    #[test]
+    fn linked_directory_keeps_its_permissions() {
+        with_file(|root, file| {
+            let target = root.join("dotfiles");
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&target, file.parent().unwrap()).unwrap();
+            fs::write(file, "size = 300").unwrap();
+            let read = load_from(file);
+            let save = save_to(file, &Config::default());
+            assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+            assert_eq!(read.unwrap().0.history.size, 300);
+            save.unwrap();
+            assert!(fs::read(target.join("config.toml")).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn linked_parent_does_not_tighten_its_child() {
+        with_file(|root, file| {
+            let parent = root.join("alias");
+            std::os::unix::fs::symlink(root, &parent).unwrap();
+            let dir = file.parent().unwrap();
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let alias = parent.join("clippy/config.toml");
+            load_from(&alias).unwrap();
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o755);
+            save_to(&alias, &Config::default()).unwrap();
+            assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o755);
+        });
+    }
+
+    #[test]
+    fn backup_uses_the_first_unused_name() {
+        with_file(|_, file| {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(file, b"broken = [").unwrap();
+            fs::write(file.with_extension("toml.bak"), b"old").unwrap();
+            fs::write(file.with_extension("toml.bak.1"), b"older").unwrap();
+            save_to(file, &Config::default()).unwrap();
+            assert_eq!(fs::read(file.with_extension("toml.bak")).unwrap(), b"old");
+            assert_eq!(
+                fs::read(file.with_extension("toml.bak.1")).unwrap(),
+                b"older"
+            );
+            assert_eq!(
+                fs::read(file.with_extension("toml.bak.2")).unwrap(),
+                b"broken = ["
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_size_is_named_clamped_and_saveable() {
+        with_file(|_, file| {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            let text = "size = 9223372036854775808\nignore_events = true\nfuture = 'kept'";
+            fs::write(file, text).unwrap();
+            let (mut c, reason) = load_from(file).unwrap();
+            let reason = reason.unwrap();
+            assert!(reason.contains("size") && !reason.contains("922337"));
+            assert!(c.history.ignore_events);
+            assert_eq!(c.history.size, 10_000);
+            c.linux.clear_system_clipboard = true;
+            save_to(file, &c).unwrap();
+            assert_eq!(load_from(file).unwrap(), (c, None));
+            assert_eq!(
+                fs::read_to_string(file.with_extension("toml.bak")).unwrap(),
+                text
+            );
+            assert!(fs::read_to_string(file).unwrap().contains("kept"));
+            fs::write(file, "size = 10001").unwrap();
+            let (valid, reason) = load_from(file).unwrap();
+            assert_eq!(reason, None);
+            assert_eq!(valid.history.size, 10_001);
+        });
+    }
+
+    #[test]
+    fn session_size_cannot_block_a_save() {
+        with_file(|_, file| {
+            let mut c = Config::default();
+            c.history.size = usize::MAX;
+            c.linux.clear_system_clipboard = true;
+            save_to(file, &c).unwrap();
+            let saved = load_from(file).unwrap().0;
+            assert!(saved.linux.clear_system_clipboard);
+            assert_ne!(saved.history.size, usize::MAX);
+        });
     }
 
     fn round_trip(initial: &[u8], config: Config, backup: bool) {
