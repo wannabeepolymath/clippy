@@ -200,31 +200,54 @@ impl History {
         let tx = self.db.transaction()?;
         let hashes: Vec<_> = contents.iter().map(|c| blake3::hash(&c.data)).collect();
         let candidates = storage::candidates(&tx, &contents, &hashes)?;
-        if !candidates.is_empty() {
-            for list in [&mut self.pinned, &mut self.unpinned] {
-                if let Some(index) = list.iter().position(|i| candidates.contains(&i.id)) {
-                    let item = &list[index];
-                    let id = item.id;
-                    let copies = item.number_of_copies.saturating_add(1);
-                    tx.execute(
-                        "UPDATE items SET last_ms=?1, copies=?2, seq=CASE WHEN pin IS NULL
-                         THEN (SELECT max(seq)+1 FROM items) ELSE seq END WHERE id=?3",
-                        params![now_ms, copies, id],
-                    )?;
-                    tx.commit()?;
-                    let item = &mut list[index];
-                    item.last_copied_at = now_ms;
-                    item.number_of_copies = copies;
-                    if item.pin.is_none() {
-                        let item = list.remove(index);
-                        insert(list, item, self.settings.sort_by);
-                    }
-                    return Ok(Some(id));
+        let size = self.settings.size;
+        let duplicate = if candidates.is_empty() {
+            None
+        } else {
+            self.pinned
+                .iter()
+                .enumerate()
+                .chain(self.unpinned.iter().enumerate())
+                .find(|(_, i)| candidates.contains(&i.id))
+        };
+        if let Some((index, item)) = duplicate.filter(|(_, i)| i.pin.is_some() || size > 0) {
+            let id = item.id;
+            let copies = item.number_of_copies.saturating_add(1);
+            tx.execute(
+                "UPDATE items SET last_ms=?1, copies=?2, seq=CASE WHEN pin IS NULL
+                 THEN (SELECT max(seq)+1 FROM items) ELSE seq END WHERE id=?3",
+                params![now_ms, copies, id],
+            )?;
+            // Unpinning can temporarily exceed capacity. Protect the repeated row.
+            let pinned = item.pin.is_some();
+            let keep = size - usize::from(!pinned);
+            if self.unpinned.len() > size {
+                for old in self.unpinned.iter().filter(|i| i.id != id).skip(keep) {
+                    tx.execute("DELETE FROM items WHERE id=?1", [old.id])?;
                 }
             }
+            tx.commit()?;
+            let updated = if pinned {
+                &mut self.pinned[index]
+            } else {
+                &mut self.unpinned[index]
+            };
+            updated.last_copied_at = now_ms;
+            updated.number_of_copies = copies;
+            if pinned {
+                self.unpinned.truncate(keep);
+            } else {
+                let item = self.unpinned.remove(index);
+                self.unpinned.truncate(keep);
+                insert(&mut self.unpinned, item, self.settings.sort_by);
+            }
+            return Ok(Some(id));
         }
 
-        if self.settings.size == 0 {
+        if size == 0 {
+            storage::delete_tail(&tx, &self.unpinned)?;
+            tx.commit()?;
+            self.unpinned.clear();
             return Ok(None);
         }
         let raw = content::title_source(&contents);
@@ -286,23 +309,13 @@ impl History {
 
     pub fn toggle_pin(&mut self, id: i64) -> Result<()> {
         if let Some(index) = self.pinned.iter().position(|i| i.id == id) {
-            let tx = self.db.transaction()?;
-            tx.execute(
+            self.db.execute(
                 "UPDATE items SET pin=NULL, seq=(SELECT max(seq)+1 FROM items) WHERE id=?1",
                 [id],
             )?;
-            let item = &self.pinned[index];
-            let position = insertion_index(&self.unpinned, item, self.settings.sort_by);
-            if self.unpinned.len() == self.settings.size {
-                // If this item sorts last, it is itself the row to evict.
-                let tail = self.unpinned[position..].last().unwrap_or(item);
-                tx.execute("DELETE FROM items WHERE id=?1", [tail.id])?;
-            }
-            tx.commit()?;
             let mut item = self.pinned.remove(index);
             item.pin = None;
-            self.unpinned.insert(position, item);
-            self.unpinned.truncate(self.settings.size);
+            insert(&mut self.unpinned, item, self.settings.sort_by);
             Ok(())
         } else {
             let key = self.available_pins().first().copied().unwrap_or("");
