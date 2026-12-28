@@ -1,0 +1,665 @@
+use clippy_core::*;
+use rusqlite::Connection;
+use std::path::PathBuf;
+
+fn part(kind: &str, data: impl AsRef<[u8]>) -> Content {
+    Content {
+        kind: kind.into(),
+        data: data.as_ref().to_vec(),
+    }
+}
+
+fn plain(s: &str) -> Content {
+    part(TEXT, s)
+}
+
+fn add(h: &mut History, s: &str, ms: i64) -> i64 {
+    h.add(vec![plain(s)], Some("Editor"), ms).unwrap().unwrap()
+}
+
+fn ids(items: &[Item]) -> Vec<i64> {
+    items.iter().map(|i| i.id).collect()
+}
+
+fn hits(h: &History, s: &str) -> Vec<i64> {
+    h.search(s).iter().map(|i| i.id).collect()
+}
+
+fn memory() -> History {
+    History::in_memory(Settings::default()).unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("clippy-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> PathBuf {
+        self.0.join("history.sqlite")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn defaults_and_empty_history() -> Result<()> {
+    let defaults = Settings::default();
+    assert_eq!(defaults.size, 200);
+    assert_eq!(defaults.sort_by, SortBy::LastCopiedAt);
+    assert_eq!(defaults.pin_to, PinTo::Top);
+    assert_eq!(defaults.search_mode, SearchMode::Exact);
+    assert!(defaults.show_special_symbols);
+    assert!(defaults.reserved_keys.is_empty());
+    let mut h = memory();
+    assert!(h.search("").is_empty());
+    assert!(h.add(vec![], None, 0)?.is_none());
+    assert!(h.settings() == &defaults);
+    let id = add(&mut h, "hello", 1);
+    assert_eq!(hits(&h, ""), [id]);
+    Ok(())
+}
+
+#[test]
+fn ignore_once_is_consumed_even_by_an_empty_offer() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        ignore_events: true,
+        ignore_only_next_event: true,
+        ..Settings::default()
+    })?;
+    assert!(h.add(vec![], None, 1)?.is_none());
+    assert!(!h.settings().ignore_events && !h.settings().ignore_only_next_event);
+    add(&mut h, "invoice", 2);
+    h.set_settings(Settings {
+        ignore_events: true,
+        ..Settings::default()
+    })?;
+    for s in ["copy 1", "copy 2"] {
+        assert!(h.add(vec![plain(s)], None, 3)?.is_none());
+    }
+    h.set_settings(Settings::default())?;
+    add(&mut h, "copy 2", 4);
+    assert_eq!(h.unpinned().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn enabled_ignored_and_opaque_offers() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        enabled_kinds: vec![TEXT.into()],
+        ignored_kinds: vec!["app/private".into()],
+        ..Settings::default()
+    })?;
+    let html = part(HTML, "<b>hello</b>");
+    let custom = part("app/selection", [0, 128, 255]);
+    let image = part("image/png", [1, 2, 3]);
+    for disabled in [&html, &custom, &image] {
+        assert!(h.add(vec![disabled.clone()], None, 0)?.is_none());
+    }
+    assert!(h
+        .add(vec![plain("hello"), part("app/private", [])], None, 1)?
+        .is_none());
+    let id = h
+        .add(
+            vec![html, plain("hello"), custom.clone(), image.clone()],
+            None,
+            2,
+        )?
+        .unwrap();
+    assert_eq!(h.contents(id)?, [plain("hello"), custom]);
+    assert_eq!(h.unpinned()[0].kinds, [TEXT, "app/selection"]);
+    h.set_settings(Settings::default())?;
+    assert!(h
+        .add(
+            vec![plain("hello"), part("org.nspasteboard.ConcealedType", [])],
+            None,
+            3
+        )?
+        .is_none());
+    assert!(h.add(vec![image.clone()], None, 4)?.is_some());
+    assert!(h.unpinned()[0].has_image());
+    h.set_settings(Settings {
+        ignored_kinds: vec![IMAGE.into()],
+        ..Settings::default()
+    })?;
+    assert!(h.add(vec![plain("alt"), image], None, 5)?.is_none());
+    add(&mut h, "alt", 6);
+    Ok(())
+}
+
+#[test]
+fn application_rules_follow_known_sources_in_both_directions() -> Result<()> {
+    for inverted in [false, true] {
+        let mut h = History::in_memory(Settings {
+            ignored_apps: vec!["Editor".into()],
+            ignore_all_apps_except_listed: inverted,
+            ..Settings::default()
+        })?;
+        for (app, allowed) in [
+            (Some("Editor"), inverted),
+            (Some("Browser"), !inverted),
+            (None, true),
+        ] {
+            assert_eq!(h.add(vec![plain("sample")], app, 1)?.is_some(), allowed);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ignored_text_suppresses_rich_data_even_if_plain_text_disabled() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        enabled_kinds: vec![HTML.into()],
+        ignore_regexp: vec!["[".into(), r"^OTP: \d{6}$".into()],
+        ..Settings::default()
+    })?;
+    let html = part(HTML, "<b>codes</b>");
+    assert!(h
+        .add(vec![plain("OTP: 123456"), html.clone()], None, 1)?
+        .is_none());
+    let id = h
+        .add(vec![plain("OTP: pending"), html.clone()], None, 2)?
+        .unwrap();
+    assert_eq!(h.contents(id)?, [html]);
+    assert!(h
+        .add(vec![part(HTML, "<b>OTP: 123456</b>")], None, 3)?
+        .is_some());
+    Ok(())
+}
+
+#[test]
+fn whitespace_needs_another_usable_representation() -> Result<()> {
+    let mut h = memory();
+    for s in ["", "   ", "\r\n\t\u{a0}\u{2003}"] {
+        assert!(h.add(vec![plain(s)], None, 1)?.is_none());
+    }
+    let blank = plain(" \t ");
+    assert!(h
+        .add(vec![blank.clone(), part(HTML, "<div> </div>")], None, 2)?
+        .is_none());
+    assert!(h
+        .add(vec![blank.clone(), part("image/png", [])], None, 2)?
+        .is_none());
+    assert!(h
+        .add(vec![blank.clone(), part(HTML, "<em>kept</em>")], None, 3)?
+        .is_some());
+    assert_eq!(h.unpinned()[0].title, "kept");
+    assert!(h
+        .add(vec![blank.clone(), part("image/webp", [42])], None, 4)?
+        .is_some());
+    h.set_settings(Settings {
+        enabled_kinds: vec![TEXT.into()],
+        ..Settings::default()
+    })?;
+    assert!(h
+        .add(vec![blank, part(HTML, "<b>disabled</b>")], None, 5)?
+        .is_none());
+    add(&mut h, "  notes ", 6);
+    Ok(())
+}
+
+#[test]
+fn subset_repeat_preserves_pin_source_and_all_bytes() -> Result<()> {
+    let mut h = memory();
+    let rich = vec![
+        plain("report"),
+        part(RTF, r"{\rtf1 report}"),
+        part("app/note", [0xff]),
+    ];
+    let id = h.add(rich.clone(), Some("Writer"), 10)?.unwrap();
+    h.set_pin(id, "f")?;
+    let another = add(&mut h, "other", 20);
+    assert_eq!(add(&mut h, "report", 30), id);
+    assert_eq!(h.contents(id)?, rich);
+    assert_eq!(ids(h.unpinned()), [another]);
+    let row = &h.pinned()[0];
+    assert_eq!(row.application.as_deref(), Some("Writer"));
+    assert_eq!(row.title, "report");
+    assert_eq!(row.first_copied_at, 10);
+    assert_eq!(row.last_copied_at, 30);
+    assert_eq!(row.number_of_copies, 2);
+    assert_eq!(row.pin.as_deref(), Some("f"));
+    let mut reordered = rich.clone();
+    reordered.reverse();
+    assert_eq!(h.add(reordered, None, 40)?, Some(id));
+    for different in [
+        part(RTF, "different"),
+        part(HTML, r"{\rtf1 report}"),
+        part("app/note", [0x00]),
+    ] {
+        assert_ne!(h.add(vec![plain("report"), different], None, 50)?, Some(id));
+    }
+    assert_eq!(h.unpinned().len(), 4);
+    assert_eq!(add(&mut h, "report", 60), id);
+    Ok(())
+}
+
+#[test]
+fn repeated_kind_and_incoming_superset_must_match_every_part() -> Result<()> {
+    let mut h = memory();
+    let a = part(URI_LIST, "file:///a");
+    let b = part(URI_LIST, "file:///b");
+    let c = part(URI_LIST, "file:///c");
+    let id = h.add(vec![a.clone(), b.clone()], None, 1)?.unwrap();
+    assert_eq!(h.add(vec![b.clone()], None, 2)?, Some(id));
+    assert_ne!(h.add(vec![a.clone(), c.clone()], None, 3)?, Some(id));
+    h.add(vec![a, b, c], None, 4)?;
+    assert_eq!(h.unpinned().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn binary_insertion_is_stable_and_sort_changes_keep_ties() -> Result<()> {
+    let mut h = memory();
+    let a = add(&mut h, "first", 1);
+    let b = add(&mut h, "second", 2);
+    let c = add(&mut h, "third", 2);
+    assert_eq!(ids(h.unpinned()), [b, c, a]);
+    assert_eq!(add(&mut h, "first", 3), a);
+    assert_eq!(ids(h.unpinned()), [a, b, c]);
+    h.set_settings(Settings {
+        sort_by: SortBy::FirstCopiedAt,
+        ..Settings::default()
+    })?;
+    assert_eq!(ids(h.unpinned()), [b, c, a]);
+    let d = add(&mut h, "fourth", 2);
+    assert_eq!(ids(h.unpinned()), [b, c, d, a]);
+    h.set_settings(Settings {
+        sort_by: SortBy::NumberOfCopies,
+        ..Settings::default()
+    })?;
+    assert_eq!(ids(h.unpinned()), [a, b, c, d]);
+    assert_eq!(add(&mut h, "third", 4), c);
+    assert_eq!(ids(h.unpinned()), [a, c, b, d]);
+    assert_eq!(add(&mut h, "third", 5), c);
+    assert_eq!(ids(h.unpinned()), [c, a, b, d]);
+    h.set_settings(Settings {
+        size: 2,
+        ..h.settings().clone()
+    })?;
+    assert_eq!(ids(h.unpinned()), [c, a]);
+    assert!(h.contents(b)?.is_empty() && h.contents(d)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn capacity_counts_only_unpinned_and_repeats_need_no_slot() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        size: 2,
+        pin_to: PinTo::Bottom,
+        ..Settings::default()
+    })?;
+    let pin = add(&mut h, "sticky", 1);
+    h.toggle_pin(pin)?;
+    let a = add(&mut h, "one", 2);
+    let b = add(&mut h, "two", 3);
+    assert_eq!(add(&mut h, "sticky", 4), pin);
+    assert_eq!(hits(&h, ""), [b, a, pin]);
+    assert_eq!(add(&mut h, "one", 5), a);
+    assert_eq!(hits(&h, ""), [a, b, pin]);
+    let c = add(&mut h, "three", 6);
+    assert_eq!(hits(&h, ""), [c, a, pin]);
+    assert!(h.contents(b)?.is_empty());
+    h.toggle_pin(c)?;
+    h.set_settings(Settings {
+        size: 0,
+        ..Settings::default()
+    })?;
+    assert_eq!(hits(&h, ""), [pin, c]);
+    assert!(h.add(vec![plain("disabled")], None, 7)?.is_none());
+    assert_eq!(add(&mut h, "sticky", 8), pin);
+    h.toggle_pin(c)?;
+    assert!(h.contents(c)?.is_empty());
+    assert_eq!(hits(&h, ""), [pin]);
+    Ok(())
+}
+
+#[test]
+fn pin_reservations_order_reassignment_and_exhaustion() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        reserved_keys: vec!["b".into(), "-".into()],
+        ..Settings::default()
+    })?;
+    assert_eq!(h.available_pins().join(""), "cdefghijklmnoprstuxy'./;=[\\]");
+    let a = add(&mut h, "one", 1);
+    let b = add(&mut h, "two", 2);
+    h.toggle_pin(a)?;
+    assert_eq!(h.pinned()[0].pin.as_deref(), Some("c"));
+    for key in ["b", "q", "c", "", "bb"] {
+        h.set_pin(b, key)?;
+        assert_eq!(ids(h.unpinned()), [b]);
+    }
+    h.set_pin(b, "d")?;
+    h.set_pin(a, "x")?;
+    assert_eq!(ids(h.pinned()), [a, b]);
+    assert_eq!(h.available_pins()[0], "c");
+    h.move_pin(0, 2)?;
+    assert_eq!(ids(h.pinned()), [b, a]);
+    h.toggle_pin(a)?;
+    assert_eq!(ids(h.pinned()), [b]);
+    assert_eq!(ids(h.unpinned()), [a]);
+    for key in h.available_pins() {
+        let id = add(&mut h, &format!("key {key}"), 3);
+        h.toggle_pin(id)?;
+        assert_eq!(h.pinned().last().unwrap().pin.as_deref(), Some(key));
+    }
+    assert!(h.available_pins().is_empty());
+    for i in 0..2 {
+        let id = add(&mut h, &format!("no shortcut {i}"), 4);
+        h.toggle_pin(id)?;
+        assert_eq!(h.pinned().last().unwrap().pin.as_deref(), Some(""));
+    }
+    Ok(())
+}
+
+#[test]
+fn database_retains_order_metadata_and_large_contents() -> Result<()> {
+    let dir = TempDir::new("reopen");
+    let path = dir.path();
+    let mut h = History::open(&path, Settings::default())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+    }
+    let reader = Connection::open(&path)?;
+    assert_eq!(
+        reader.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        reader.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?,
+        "wal"
+    );
+    drop(reader);
+    let payload = vec![plain("keep"), part("image/png", vec![42; 1_048_576])];
+    let a = h.add(payload.clone(), Some("Writer"), 1)?.unwrap();
+    let b = add(&mut h, "second", 2);
+    let c = add(&mut h, "third", 3);
+    for id in [a, b, c] {
+        h.toggle_pin(id)?;
+    }
+    h.move_pin(2, 0)?;
+    h.set_pin(b, "y")?;
+    assert_eq!(add(&mut h, "keep", 5), a);
+    let d = add(&mut h, "oldest", 6);
+    let e = add(&mut h, "newer", 7);
+    let f = add(&mut h, "latest", 8);
+    h.set_settings(Settings {
+        sort_by: SortBy::NumberOfCopies,
+        ..Settings::default()
+    })?;
+    let settings = h.settings().clone();
+    let pins = h.pinned().to_vec();
+    assert_eq!(ids(&pins), [c, a, b]);
+    assert_eq!(ids(h.unpinned()), [f, e, d]);
+    drop(h);
+    let mut h = History::open(
+        &path,
+        Settings {
+            size: 2,
+            ..settings
+        },
+    )?;
+    assert_eq!(h.pinned(), pins);
+    assert_eq!(h.pinned()[1].number_of_copies, 2);
+    assert!(h.pinned()[1].has_image());
+    assert_eq!(h.contents(a)?, payload);
+    assert_eq!(ids(h.unpinned()), [f, e]);
+    assert!(h.contents(d)?.is_empty());
+    assert_eq!(add(&mut h, "keep", 9), a);
+    h.delete(c)?;
+    assert!(h.contents(c)?.is_empty());
+    h.clear()?;
+    assert_eq!(hits(&h, ""), [a, b]);
+    assert!(h.contents(f)?.is_empty());
+    assert_eq!(h.contents(a)?, payload);
+    h.clear_all()?;
+    assert!(h.search("").is_empty());
+    drop(h);
+    let reader = Connection::open(&path)?;
+    for table in ["contents", "items"] {
+        assert_eq!(
+            reader.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_add_and_trim_roll_back_database_and_list_together() -> Result<()> {
+    let dir = TempDir::new("rollback");
+    let mut h = History::open(
+        &dir.path(),
+        Settings {
+            size: 2,
+            ..Settings::default()
+        },
+    )?;
+    let first = add(&mut h, "one", 1);
+    let second = add(&mut h, "two", 2);
+    let reader = Connection::open(dir.path())?;
+    reader.execute_batch(
+        "CREATE TRIGGER fail BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+    )?;
+    assert!(h.add(vec![plain("three")], None, 3).is_err());
+    assert!(h
+        .set_settings(Settings {
+            size: 0,
+            ..Settings::default()
+        })
+        .is_err());
+    assert_eq!(h.settings().size, 2);
+    assert_eq!(ids(h.unpinned()), [second, first]);
+    assert_eq!(
+        reader.query_row("SELECT count(*) FROM contents", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    reader.execute_batch("DROP TRIGGER fail")?;
+    let third = add(&mut h, "three", 3);
+    assert_eq!(ids(h.unpinned()), [third, second]);
+    Ok(())
+}
+
+#[test]
+fn unknown_schema_is_preserved() -> Result<()> {
+    let dir = TempDir::new("future");
+    let db = Connection::open(dir.path())?;
+    db.pragma_update(None, "user_version", 2)?;
+    drop(db);
+    assert!(History::open(&dir.path(), Settings::default()).is_err());
+    let db = Connection::open(dir.path())?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_and_regexp_highlights_use_first_utf8_byte_range() -> Result<()> {
+    let mut h = memory();
+    let a = add(&mut h, "foo bar baz", 1);
+    let b = add(&mut h, "foo bar zaz", 1);
+    let c = add(&mut h, "xxx yyy zzz", 1);
+    let d = add(&mut h, "📝 École + [draft]", 1);
+    assert_eq!(hits(&h, ""), [a, b, c, d]);
+    assert!(h.search("").iter().all(|hit| hit.ranges.is_empty()));
+    assert_eq!(hits(&h, "FOO"), [a, b]);
+    assert_eq!(hits(&h, "za"), [b]);
+    assert_eq!(hits(&h, "[draft]"), [d]);
+    assert_eq!(h.search("éCOLE")[0].ranges[0], 5..11);
+    assert_eq!(h.search("z")[1].ranges[0], 8..9);
+    assert!(h.search("fbb").is_empty());
+    h.set_settings(Settings {
+        search_mode: SearchMode::Regexp,
+        ..Settings::default()
+    })?;
+    assert!(h.search("[").is_empty());
+    assert!(h.search("^Foo").is_empty());
+    assert_eq!(hits(&h, "^foo"), [a, b]);
+    assert_eq!(hits(&h, "[y]+"), [c]);
+    assert_eq!(h.search("z+")[2].ranges[0], 8..11);
+    assert_eq!(h.search("z*")[0].ranges[0], 0..0);
+    assert_eq!(h.search(r"\p{L}+")[3].ranges[0], 5..11);
+    Ok(())
+}
+
+#[test]
+fn fuzzy_scores_and_ranges_and_mixed_fallbacks() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        search_mode: SearchMode::Fuzzy,
+        ..Settings::default()
+    })?;
+    let a = add(&mut h, "foo bar baz", 1);
+    let b = add(&mut h, "📝 file browser bookmark", 2);
+    let c = add(&mut h, "fbb", 3);
+    let d = add(&mut h, "foo bar zaz", 4);
+    assert_eq!(hits(&h, "fbb")[0], c);
+    let hits_fuzzy = h.search("fbb");
+    assert_eq!(
+        hits_fuzzy.iter().find(|i| i.id == a).unwrap().ranges,
+        [0..1, 4..5, 8..9]
+    );
+    assert_eq!(
+        hits_fuzzy.iter().find(|i| i.id == b).unwrap().ranges,
+        [5..6, 10..11, 18..19]
+    );
+    assert!(h.search("nope").is_empty());
+    let e = add(&mut h, "🦋世界 link", 5);
+    let hit = &h.search("世界l")[0];
+    assert_eq!(hit.id, e);
+    assert_eq!(hit.ranges, [4..10, 11..12]);
+
+    h.set_settings(Settings {
+        search_mode: SearchMode::Mixed,
+        ..Settings::default()
+    })?;
+    assert_eq!(hits(&h, "fbb"), [c]);
+    assert_eq!(hits(&h, "^foo"), [d, a]);
+    let f = add(&mut h, "^foo", 6);
+    assert_eq!(hits(&h, "^foo"), [f]);
+    h.delete(c)?;
+    let fallback = hits(&h, "fbb");
+    assert!(fallback.contains(&a) && fallback.contains(&b));
+    assert!(hits(&h, "missing").is_empty());
+    Ok(())
+}
+
+#[test]
+fn title_display_is_reversible_and_does_not_mutate_raw_bytes() -> Result<()> {
+    let mut h = memory();
+    for (input, expected) in [
+        ("foo", "foo"),
+        ("   foo bar   ", "···foo bar···"),
+        ("\nfoo\nbar\n", "⏎foo⏎bar⏎"),
+        ("\tfoo\tbar\t", "⇥foo⇥bar⇥"),
+        ("\u{fffc}foo\u{fffc}bar\u{fffc}", "foobar"),
+        ("\u{fffc}\u{fffc}", ""),
+        ("한\u{fffc}\u{301}字", "한\u{301}字"),
+    ] {
+        let id = add(&mut h, input, 1);
+        let row = h.unpinned().iter().find(|i| i.id == id).unwrap();
+        assert_eq!(row.title, expected);
+        assert_eq!(h.contents(id)?, [plain(input)]);
+    }
+    let s = "  ·hello\tthere\nworld  ";
+    let id = add(&mut h, s, 2);
+    h.toggle_pin(id)?;
+    h.set_settings(Settings {
+        show_special_symbols: false,
+        ..Settings::default()
+    })?;
+    assert_eq!(h.pinned()[0].title, "·hello\tthere\nworld");
+    h.set_settings(Settings::default())?;
+    assert_eq!(h.pinned()[0].title, "···hello⇥there⏎world··");
+    Ok(())
+}
+
+#[test]
+fn title_cap_preserves_whole_graphemes_and_full_bytes() -> Result<()> {
+    let mut h = memory();
+    for (i, unit) in ["a", "界", "e\u{301}", "👩‍🚀"].iter().enumerate() {
+        let prefix = unit.repeat(1000);
+        let s = format!("{prefix}tail");
+        let id = add(&mut h, &s, i as i64);
+        assert_eq!(h.unpinned()[0].title, prefix);
+        assert_eq!(h.contents(id)?, [plain(&s)]);
+        assert!(h.search("tail").is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn file_titles_take_precedence_html_decodes_once_and_images_are_blank() -> Result<()> {
+    let mut h = memory();
+    let files = vec![
+        plain("optional"),
+        part(
+            URI_LIST,
+            "# Copied files\r\nfile:///tmp/One%20a\r\nfile:///tmp/%E5%AD%97\r\n",
+        ),
+        part(URI_LIST, "file:///tmp/C++"),
+    ];
+    h.add(files, None, 1)?;
+    assert_eq!(
+        h.unpinned()[0].title,
+        "file:///tmp/One a⏎file:///tmp/字⏎file:///tmp/C++"
+    );
+    let html = part(
+        HTML,
+        "<a title='1 > 0'>Tom &amp; Ana</a> &lt;3 &#x1F600; &quot;&#39;&apos; &amp;lt;",
+    );
+    h.add(vec![html.clone()], None, 2)?;
+    assert_eq!(h.unpinned()[0].title, "Tom & Ana <3 😀 \"'' &lt;");
+    h.add(vec![html, plain("alternate")], None, 3)?;
+    assert_eq!(h.unpinned()[0].title, "alternate");
+    h.add(vec![part("image/jpeg", [0xff, 0xd8])], None, 4)?;
+    assert!(h.unpinned()[0].title.is_empty());
+    assert!(h.unpinned()[0].has_image());
+    Ok(())
+}
+
+#[test]
+fn remove_formatting_keeps_files_and_leaves_nontext_alone() {
+    let file = part(URI_LIST, "file:///tmp/a");
+    let mut rich = vec![
+        file.clone(),
+        part(HTML, "<b>a</b>"),
+        part("image/png", [42]),
+    ];
+    assert_eq!(without_formatting(rich.clone()), rich);
+    rich.push(plain("a"));
+    rich.push(part(RTF, r"{\rtf1 a}"));
+    assert_eq!(without_formatting(rich), [plain("a"), file]);
+}
+
+#[test]
+fn unpinning_at_capacity_evicts_the_sorted_tail() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        size: 1,
+        ..Settings::default()
+    })?;
+    let early = add(&mut h, "early", 1);
+    h.toggle_pin(early)?;
+    let later = add(&mut h, "later", 2);
+    h.toggle_pin(early)?;
+    assert_eq!(hits(&h, ""), [later]);
+    assert!(h.contents(early)?.is_empty());
+    h.toggle_pin(later)?;
+    let newest = add(&mut h, "newest", 3);
+    assert_eq!(add(&mut h, "later", 4), later);
+    h.toggle_pin(later)?;
+    assert_eq!(hits(&h, ""), [later]);
+    assert!(h.contents(newest)?.is_empty());
+    assert_eq!(h.contents(later)?, [plain("later")]);
+    Ok(())
+}
