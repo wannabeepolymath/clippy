@@ -6,3 +6,8 @@ description = "Clippy clipboard manager for Linux"
 
 [dependencies]
 clippy-core = { path = "../core" }
+rustix = { version = "1", features = ["event", "fs", "pipe"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.14", features = ["xfixes"] }
