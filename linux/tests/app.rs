@@ -77,7 +77,8 @@ impl Session {
         History::open(
             &self.database(),
             Settings {
-                size: 300,
+                // Inspect the resident's history without trimming it ourselves.
+                size: usize::MAX,
                 ..Settings::default()
             },
         )
@@ -613,10 +614,10 @@ fn invalid_syntax_does_not_trim_history() {
     desktop(|s| settings_recovery(s, "size = [", 207));
 }
 
-fn seed_205(s: &Session) {
+fn seed(s: &Session, count: i64) {
     fs::create_dir_all(s.database().parent().unwrap()).unwrap();
     let mut db = s.history();
-    for i in 0..205 {
+    for i in 0..count {
         db.add(
             vec![Content {
                 kind: TEXT.into(),
@@ -630,7 +631,7 @@ fn seed_205(s: &Session) {
 }
 
 fn settings_recovery(s: &Session, text: &str, count: usize) {
-    seed_205(s);
+    seed(s, 205);
     fs::write(s.config(), text).unwrap();
     let mut app = s.start(&["--background"]);
     s.copy("skip");
@@ -1342,7 +1343,7 @@ fn immediate_selection_uses_new_query() {
 #[test]
 fn unrelated_edit_keeps_unbounded_history() {
     desktop(|s| {
-        seed_205(s);
+        seed(s, 205);
         fs::write(s.config(), "size = [").unwrap();
         let mut app = s.start(&["--background"]);
         s.copy("additional");
@@ -1718,6 +1719,35 @@ fn unknown_application() {
 }
 
 #[test]
+fn selecting_history_preserves_one_copy_pause() {
+    desktop(|s| {
+        seed(s, 2);
+        fs::write(
+            s.config(),
+            "ignore_events = true\nignore_only_next_event = true",
+        )
+        .unwrap();
+        let app = s.start(&[]);
+        s.popup(&app);
+        s.key("Down");
+        s.enter();
+        app.event("closed");
+        assert!(s.paste() == "0", "selection did not reach the clipboard");
+        s.copy("First draft");
+        app.event("applied");
+        let settings = fs::read_to_string(s.config()).unwrap();
+        let Ok(config) = toml::from_str::<clippy::settings::Config>(&settings) else {
+            panic!("invalid settings after resuming");
+        };
+        assert!(!config.history.ignore_events && !config.history.ignore_only_next_event);
+        s.copy("Second draft");
+        app.event("committed");
+        let expected = ["Second draft", "1", "0"];
+        assert!(s.titles() == expected);
+    });
+}
+
+#[test]
 fn selection_after_resume_moves_entry_to_top() {
     with_panel(async |s, bus, items| {
         let app = s.start(&["--background"]);
@@ -1751,7 +1781,7 @@ fn only_an_explicit_limit_trims_existing_history() {
         "size = 100",
     ] {
         desktop(|s| {
-            seed_205(s);
+            seed(s, 205);
             match setting {
                 "missing link" => std::os::unix::fs::symlink("gone", s.config()).unwrap(),
                 "" => (),
@@ -1768,6 +1798,26 @@ fn only_an_explicit_limit_trims_existing_history() {
     if !counts.is_empty() {
         assert_eq!(counts, [205, 205, 205, 205, 205, 205, 205, 205, 100, 100]);
     }
+}
+
+#[test]
+fn startup_protects_oversized_limits_and_applies_valid_limits() {
+    desktop(|s| {
+        seed(s, 60);
+        fs::write(s.config(), "size = 50").unwrap();
+        let _app = s.start(&[]);
+        assert_eq!(s.history().unpinned().len(), 50);
+    });
+    desktop(|s| {
+        seed(s, 10_001);
+        for setting in ["", "size = 9223372036854775808"] {
+            fs::write(s.config(), setting).unwrap();
+            let mut app = s.start(&[]);
+            assert_eq!(s.history().unpinned().len(), 10_001);
+            s.invoke(&["quit"]);
+            finish(&mut app.child);
+        }
+    });
 }
 
 #[test]

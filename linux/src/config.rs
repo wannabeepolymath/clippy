@@ -182,15 +182,15 @@ fn load_config(file: &Path, startup: bool) -> Result<(Config, Option<String>)> {
         )
     });
     let reason = if oversized {
-        let warning = format!("Invalid value for size. Using {MAX_HISTORY}.");
+        let warning = "Invalid value for size. Existing history is preserved at startup.";
         Some(match reason {
             Some(other) => format!("{warning} {other}"),
-            None => warning,
+            None => warning.into(),
         })
     } else {
         reason
     };
-    let protect = startup && !table.contains_key("size");
+    let protect = startup && (oversized || !table.contains_key("size"));
     let mut config: Config = table.try_into()?;
     if protect {
         config.history.size = usize::MAX;
