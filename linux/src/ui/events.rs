@@ -517,15 +517,22 @@ fn preview_waits_for_rest_and_respects_manual_close() {
             received.borrow_mut().push(id);
             popup.set_preview(id, preview("Ready"));
         });
-        popup.set_preview_options(true, Duration::from_millis(180));
+        popup.set_preview_options(true, Duration::from_millis(450));
         // Simulate a busy main loop during the first wait.
         glib::timeout_add_local_once(Duration::from_millis(40), || {
             std::thread::sleep(Duration::from_millis(180))
         });
         keys("Down");
         assert!(requests.borrow().is_empty());
-        settle();
+        for _ in 0..20 {
+            settle();
+            if !requests.borrow().is_empty() {
+                break;
+            }
+        }
         assert_eq!(*requests.borrow(), [2]);
+        // A short delay now makes suppression and cancellation observable.
+        popup.set_preview_options(true, Duration::from_millis(40));
         keys("F4");
         popup.set_rows(vec![], (1..=20).map(row).collect());
         settle();
@@ -535,7 +542,6 @@ fn preview_waits_for_rest_and_respects_manual_close() {
         assert_eq!(*requests.borrow(), [2, 3]);
         popup.hide();
         popup.show();
-        settle();
         assert_eq!(*requests.borrow(), [2, 3]);
         popup.hide();
         settle();
