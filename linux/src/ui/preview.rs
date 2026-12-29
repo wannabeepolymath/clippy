@@ -9,11 +9,15 @@ use std::{
 };
 
 const WIDTH: i32 = 400;
+const MIN_WIDTH: i32 = 200;
 const GAP: i32 = 6;
 const MIN_HEIGHT: i32 = 320;
 /// Padding and border of the pane on both sides, see popup.css.
 const FRAME: i32 = 26;
-const MAX_PARAGRAPH_BYTES: usize = 10_000;
+/// Limits of the text shown, in characters except for the lines.
+const MAX_TEXT: usize = 2048;
+const MAX_LINES: usize = 96;
+const MAX_WORD: usize = 256;
 const LINE_BREAKS: [char; 7] = [
     '\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
 ];
@@ -32,6 +36,8 @@ pub struct Preview {
 pub enum PreviewContent {
     Text(String),
     Image(gdk::Texture),
+    /// The clip can not be shown. Its details are hidden too.
+    Unavailable,
 }
 
 type Request = Rc<dyn Fn(&Popup, i64)>;
@@ -77,7 +83,8 @@ impl Pane {
 
 impl Popup {
     /// Called with the clip to preview whenever the pane needs content. Answer
-    /// with `set_preview`, right away or later. There is no preview without it.
+    /// with `set_preview`, right away or later. Until then the pane says that the
+    /// preview is unavailable.
     pub fn on_preview_request(&self, callback: impl Fn(&Popup, i64) + 'static) {
         self.0.preview.request.replace(Some(Rc::new(callback)));
         self.0.schedule_preview();
@@ -90,7 +97,8 @@ impl Popup {
         self.0.schedule_preview();
     }
 
-    /// Late replies for a clip that is no longer highlighted are ignored.
+    /// Late replies for a clip that is no longer highlighted are ignored. The
+    /// owner must deliver replies for the same id in order, as the last one wins.
     pub fn set_preview(&self, id: i64, preview: Preview) {
         if self.0.preview.selected.get() == Some(id) {
             if let Some(popover) = self.0.preview.shown() {
@@ -160,17 +168,28 @@ impl Inner {
         true
     }
 
+    /// While the pane covers the list, Escape only uncovers it. Connect this
+    /// after the other keys, since GTK runs the newest controller first.
+    pub(super) fn connect_preview_keys(self: &Rc<Self>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| {
+                let pane = ui.preview.shown();
+                let covering = pane.is_some_and(|p| p.position() == gtk::PositionType::Bottom);
+                (key == gdk::Key::Escape && covering && ui.toggle_preview()).into()
+            }
+        ));
+        self.window.add_controller(keys);
+    }
+
     fn open_preview(self: &Rc<Self>) {
-        self.preview.cancel();
-        self.close_preview();
-        let Some(id) = self.preview.selected.get() else {
-            return;
-        };
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        // A fixed size keeps the pane still while moving between clips.
-        let height = self.window.height().max(MIN_HEIGHT);
-        // GTK dismisses a popover if sway offers less than its minimum.
-        // Budget for the centered list on narrow Wayland outputs.
+        // Wayland hides the position, but the list is centered there. On X11
+        // GTK reports the free width once it has placed the pane.
         let display = self.body.display();
         let width = self
             .window
@@ -178,9 +197,19 @@ impl Inner {
             .filter(|_| display.backend().is_wayland())
             .and_then(|surface| display.monitor_at_surface(&surface))
             .map_or(WIDTH, |monitor| {
-                ((monitor.geometry().width() - self.window.width()) / 2 - GAP).clamp(200, WIDTH)
+                ((monitor.geometry().width() - self.window.width()) / 2 - GAP).min(WIDTH)
             });
-        content.set_size_request(width - FRAME, height - FRAME);
+        self.open_preview_at(width);
+    }
+
+    /// Below the minimum width the pane covers the list instead.
+    fn open_preview_at(self: &Rc<Self>, width: i32) {
+        self.preview.cancel();
+        self.close_preview();
+        let Some(id) = self.preview.selected.get() else {
+            return;
+        };
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let popover = gtk::Popover::builder()
             .accessible_role(gtk::AccessibleRole::Region)
             .autohide(false)
@@ -192,7 +221,20 @@ impl Inner {
             .build();
         popover.add_css_class("preview");
         popover.update_property(&[Property::Label("Preview")]);
-        popover.set_offset(GAP, 0);
+        // A fixed size keeps the pane still while moving between clips.
+        if width < MIN_WIDTH {
+            let (edge, height) = self.list_area();
+            content.set_size_request(edge.width() - FRAME, height - FRAME);
+            popover.set_position(gtk::PositionType::Bottom);
+            popover.set_pointing_to(Some(&edge));
+        } else {
+            let height = self.window.height().max(MIN_HEIGHT);
+            content.set_size_request(width - FRAME, height - FRAME);
+            popover.set_offset(GAP, 0);
+            if self.body.display().backend().is_x11() {
+                self.fit_offered_width(&popover, &content, width);
+            }
+        }
         popover.connect_closed(|popover| popover.set_child(gtk::Widget::NONE));
         popover.set_parent(&self.body);
         self.preview.popover.replace(Some(popover.clone()));
@@ -200,10 +242,68 @@ impl Inner {
         self.request_preview(id);
     }
 
+    /// The bottom pixel row of the search, as wide as the panel, and the height
+    /// from there to the end of the list.
+    fn list_area(&self) -> (gdk::Rectangle, i32) {
+        let bounds = |widget: &gtk::Widget| {
+            let bounds = widget.compute_bounds(&self.body);
+            bounds.expect("widget in the panel")
+        };
+        let panel = bounds(self.body.upcast_ref());
+        let search = bounds(self.search.upcast_ref());
+        let footer = bounds(&self.empty.next_sibling().expect("footer separator"));
+        let top = (search.y() + search.height()) as i32;
+        let edge = gdk::Rectangle::new(panel.x() as i32, top - 1, panel.width() as i32, 1);
+        (edge, (footer.y() as i32 - GAP - top).max(MIN_HEIGHT))
+    }
+
+    /// GTK dismisses a pane that is offered less than its minimum, right after
+    /// this notification. Shrink it in time, or reopen it when that is too
+    /// narrow: the minimum width may fit on the other side, else cover the list.
+    fn fit_offered_width(self: &Rc<Self>, popover: &gtk::Popover, content: &gtk::Box, width: i32) {
+        popover.connect_realize(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            #[weak]
+            content,
+            move |popover| {
+                let surface = popover.surface().expect("realized popover");
+                surface.connect_width_notify(glib::clone!(
+                    #[weak]
+                    ui,
+                    #[weak]
+                    popover,
+                    #[weak]
+                    content,
+                    move |surface| {
+                        let offered = surface.width();
+                        if offered >= MIN_WIDTH {
+                            content.set_width_request(offered.min(width) - FRAME);
+                            return;
+                        }
+                        glib::idle_add_local_once(move || {
+                            let current = ui.preview.popover.borrow().clone();
+                            if current == Some(popover) {
+                                ui.open_preview_at(if width > MIN_WIDTH { MIN_WIDTH } else { 0 });
+                            }
+                        });
+                    }
+                ));
+            }
+        ));
+    }
+
     fn request_preview(self: &Rc<Self>, id: i64) {
         let request = self.preview.request.borrow().clone();
         if let Some(request) = request {
             request(&Popup(self.clone()), id);
+        }
+        // The callback may have replied, moved on or closed the pane.
+        let pane = self.preview.shown().and_then(|popover| popover.child());
+        if let Some(content) = pane.and_downcast::<gtk::Box>() {
+            if content.first_child().is_none() {
+                show_unavailable(&content);
+            }
         }
     }
 
@@ -231,6 +331,16 @@ fn clear(popover: &gtk::Popover) -> gtk::Box {
     content
 }
 
+fn show_unavailable(content: &gtk::Box) {
+    let label = gtk::Label::builder()
+        .label("Preview unavailable")
+        .wrap(true)
+        .vexpand(true)
+        .css_classes(["unavailable"])
+        .build();
+    content.append(&label);
+}
+
 fn fill(content: &gtk::Box, preview: Preview) {
     let scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
     match preview.content {
@@ -254,6 +364,7 @@ fn fill(content: &gtk::Box, preview: Preview) {
             // The scroller hides the natural size of the image from the pane.
             scroll.set_child(Some(&picture));
         }
+        PreviewContent::Unavailable => return show_unavailable(content),
     }
     content.append(&scroll);
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -275,12 +386,18 @@ fn fill(content: &gtk::Box, preview: Preview) {
     for (row, (name, value)) in known.enumerate() {
         let name = gtk::Label::new(Some(name));
         name.set_xalign(0.);
+        name.set_yalign(0.);
         name.add_css_class("name");
         let value = gtk::Label::builder()
             .label(value)
             .xalign(1.)
             .hexpand(true)
-            .single_line_mode(true)
+            // Wrap in a narrow pane instead of asking for more width.
+            .max_width_chars(1)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .justify(gtk::Justification::Right)
+            .lines(3)
             .ellipsize(pango::EllipsizeMode::End)
             .build();
         details.attach(&name, 0, row as i32, 1, 1);
@@ -295,20 +412,27 @@ fn date(ms: i64) -> String {
         .map_or_else(|_| "Unknown".to_string(), String::from)
 }
 
-/// Laying out one huge paragraph would block the popup. Like the Mac app, stop
-/// inside the first one over the limit and otherwise keep every paragraph.
+/// Laying out a long text, many lines or one huge word would block the popup.
 fn display_text(text: &str) -> String {
-    let mut start = 0;
-    let mut end = text.len();
-    for paragraph in text.split_inclusive(LINE_BREAKS) {
-        if paragraph.trim_end_matches(LINE_BREAKS).len() > MAX_PARAGRAPH_BYTES {
-            end = text.floor_char_boundary(start + MAX_PARAGRAPH_BYTES);
+    let (mut lines, mut word, mut last) = (0, 0, ' ');
+    let mut end = None;
+    for (count, (at, ch)) in text.char_indices().enumerate() {
+        let crlf = last == '\r' && ch == '\n';
+        word = if ch.is_whitespace() { 0 } else { word + 1 };
+        if count == MAX_TEXT || word > MAX_WORD || (lines == MAX_LINES && !crlf) {
+            end = Some(at);
             break;
         }
-        start += paragraph.len();
+        if LINE_BREAKS.contains(&ch) && !crlf {
+            lines += 1;
+        }
+        last = ch;
     }
     // GtkTextBuffer rejects NUL.
-    text[..end].replace('\0', " ")
+    match end {
+        Some(end) => text[..end].trim_end_matches(LINE_BREAKS).replace('\0', " ") + "…",
+        None => text.replace('\0', " "),
+    }
 }
 
 #[cfg(test)]
