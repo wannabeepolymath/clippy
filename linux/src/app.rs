@@ -493,7 +493,7 @@ impl App {
                     match &content {
                         Some(PreviewContent::Text(_)) => mark("preview-text"),
                         Some(PreviewContent::Image(_)) => mark("preview-image"),
-                        None => {}
+                        _ => {}
                     }
                     let preview = Preview {
                         content: content.unwrap_or_else(unavailable_preview),
@@ -518,10 +518,10 @@ impl App {
     }
 }
 
-// Replace this fallback with the dedicated unavailable case when the pane supports it.
+// A deleted entry or an image that cannot be decoded.
 fn unavailable_preview() -> PreviewContent {
     mark("preview-unavailable");
-    PreviewContent::Text("Preview unavailable".into())
+    PreviewContent::Unavailable
 }
 
 async fn decode(image: Content, height: i32) -> Option<gdk::Texture> {
