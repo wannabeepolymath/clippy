@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+"""In clippy-linux-desktops-portal, run linux/dev/marker-test kde|gnome."""
+import os, select, sqlite3, subprocess as sp, sys, tempfile, time
+from contextlib import contextmanager
+from pathlib import Path
+
+desk = sys.argv[1]
+assert Path("/.dockerenv").exists() and desk in ("kde", "gnome")
+hint = "x-kde-passwordManagerHint"
+private = "private-x11-427"
+if len(sys.argv) == 2:
+    sp.run(["cargo", "test", "--locked", "-p", "clippy", "--test", "app", "--no-run"], check=True)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        os.environ.update(HOME=home, XDG_DATA_HOME=f"{home}/data", XDG_CONFIG_HOME=f"{home}/config",
+                          GDK_BACKEND="wayland", CLIPPY_TIMING="1")
+        sys.exit(sp.call(["linux/dev/headless", desk, "timeout", "60", __file__, desk, "check"]))
+
+assert os.environ["XDG_CURRENT_DESKTOP"] == desk.upper() and os.environ["DISPLAY"] == ":0"
+if sys.argv[2] == "offer":
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+    win = Gtk.Window()
+    win.present()
+    text = sys.argv[3]
+    clipboard = Gdk.SELECTION_CLIPBOARD
+
+    # Use raw X atoms to preserve the mixed-case, non-MIME password hint.
+    def send(_, data, info, timestamp):
+        target = data.get_target()
+        data.set(target, 8, b"secret" if target.name() == hint else text.encode())
+
+    def copy():
+        if not win.is_active():
+            return True
+        if os.environ["GDK_BACKEND"] == "x11":
+            win.connect("selection-get", send)
+            for name in ["text/plain", "UTF8_STRING"] + ([hint] if text == private else []):
+                Gtk.selection_add_target(win, clipboard, Gdk.Atom.intern(name, False), 0)
+            assert Gtk.selection_owner_set(win, clipboard, Gdk.CURRENT_TIME)
+        else:
+            Gtk.Clipboard.get(clipboard).set_text(text, -1)
+        Gdk.Display.get_default().sync()
+        print("owned", flush=True)
+        return False
+
+    GLib.timeout_add(100, copy)
+    GLib.MainLoop().run()
+
+if desk == "gnome":
+    import dbus
+    name = "org.gnome.Mutter.RemoteDesktop"
+    bus = dbus.SessionBus()
+    h = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name).CreateSession()
+    remote = dbus.Interface(bus.get_object(name, h), name + ".Session")
+    remote.Start()
+    time.sleep(.8)
+    for down in (True, False):  # Leave the overview so the owner can take focus.
+        remote.NotifyKeyboardKeycode(1, down)
+    time.sleep(.4)
+
+def ready(proc, label):
+    assert select.select([proc.stdout], [], [], 8)[0] and proc.stdout.readline().strip().endswith(label)
+
+def xread(target):
+    return sp.check_output(["xclip", "-selection", "clipboard", "-o", "-t", target], timeout=3)
+
+@contextmanager
+def offer(backend, text):
+    proc = sp.Popen([__file__, desk, "offer", text], stdout=sp.PIPE,
+                    env=dict(os.environ, GDK_BACKEND=backend))
+    try:
+        ready(proc, b"owned")
+        if backend == "x11":
+            assert xread("text/plain") == text.encode()
+            if text == private:
+                assert xread(hint) == b"secret"
+        yield
+        assert proc.poll() is None
+    finally:
+        proc.kill()  # Disconnect without clearing or handing off the selection.
+        proc.wait()
+
+def recorded(text, seconds):
+    end = time.monotonic() + seconds
+    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+        while time.monotonic() < end:
+            if conn.execute("SELECT 1 FROM contents WHERE kind='text/plain' AND data=?", (text.encode(),)).fetchone():
+                return True
+            time.sleep(.04)
+    return False
+
+def check(label, ok):
+    print(desk, label, "PASS" if ok else "FAIL", flush=True)
+    if not ok:
+        failures.append(label)
+
+def ordinary(backend, suffix=""):
+    text = f"ordinary-{backend}-672{suffix}"
+    with offer(backend, text):
+        check(backend + " ordinary" + suffix, recorded(text, 5))
+
+failures = []
+db = Path(os.environ["XDG_DATA_HOME"]) / "clippy/history.sqlite"
+binary = "/target/debug/clippy"
+app = sp.Popen([binary, "--background"], stdout=sp.PIPE)
+try:
+    ready(app, b"ready")
+    with offer("x11", private):
+        check("X11 private while alive", not recorded(private, 2.5))
+        if desk == "kde":
+            # With native focus, XWayland can still point at the private owner.
+            ordinary("wayland", " with previous X11 owner alive")
+    if desk == "gnome":
+        # Confirm Mutter actually re-offered the same bytes without the hint.
+        saved = recorded(private, 2.5)
+        assert xread("UTF8_STRING") == private.encode() and hint.encode() not in xread("TARGETS").splitlines()
+        check("X11 private after exit", not saved)
+    ordinary("x11")
+    ordinary("wayland")
+    if not failures:
+        check("private absent after ordinary copies", not recorded(private, .5))
+finally:
+    sp.run([binary, "quit"], check=True, timeout=5)
+    assert app.wait(timeout=5) == 0
+sys.exit(bool(failures))
