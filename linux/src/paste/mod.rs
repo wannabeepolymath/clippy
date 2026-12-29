@@ -113,22 +113,38 @@ impl Paster {
     /// Send off the UI thread, without prompting or running a main context.
     /// The target may not have read the clipboard yet when this returns.
     pub fn paste(&self, keys: Keys) -> io::Result<()> {
-        self.send(keys, None)
+        self.send(keys, None, None)
     }
 
     /// As for paste, but stop initiating presses at the deadline and release
     /// attempted keys. A press already accepted by the portal can still arrive
     /// later, even if the reply is outstanding. Cleanup may outlive the deadline.
     pub fn paste_until(&self, keys: Keys, deadline: Instant) -> io::Result<()> {
-        // Reject stale work before taking or invalidating the live keyboard.
-        check_deadline(Some(deadline)).map_err(io::Error::other)?;
-        self.send(keys, Some(deadline))
+        self.paste_until_with_keycode(keys, deadline, None)
     }
 
-    fn send(&self, keys: Keys, deadline: Option<Instant>) -> io::Result<()> {
+    /// As for paste_until, optionally using GTK's hardware keycode for V
+    /// (evdev + 8) on the desktop portal. Other backends ignore it.
+    pub fn paste_until_with_keycode(
+        &self,
+        keys: Keys,
+        deadline: Instant,
+        v_keycode: Option<u32>,
+    ) -> io::Result<()> {
+        // Reject stale work before taking or invalidating the live keyboard.
+        check_deadline(Some(deadline)).map_err(io::Error::other)?;
+        self.send(keys, Some(deadline), v_keycode)
+    }
+
+    fn send(
+        &self,
+        keys: Keys,
+        deadline: Option<Instant>,
+        v_keycode: Option<u32>,
+    ) -> io::Result<()> {
         match &self.0 {
             Connection::Wayland(w) => w.paste(keys, deadline),
-            Connection::Portal(Some(s)) if !s.closed() => s.paste(keys, deadline),
+            Connection::Portal(Some(s)) if !s.closed() => s.paste(keys, deadline, v_keycode),
             Connection::Portal(_) => Err("Automatic paste requires keyboard access".into()),
             Connection::X11(x) => x.paste(keys, deadline),
         }
