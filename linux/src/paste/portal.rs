@@ -172,10 +172,14 @@ impl Session {
             handle,
             responses,
         };
+        let granted = |(code, data)| match code {
+            0 => Ok(data),
+            _ => Err("Remote desktop request cancelled or denied"),
+        };
         let mut create = Options::new();
         create.insert("handle_token".into(), "create".to_variant());
         create.insert("session_handle_token".into(), "clippy".to_variant());
-        let data = s.request("CreateSession", (create,)).await?;
+        let data = granted(s.request("CreateSession", (create,)).await?)?;
         if data.get("session_handle").and_then(Variant::str) != Some(s.handle.as_str()) {
             return Err("Unexpected portal session".into());
         }
@@ -187,9 +191,15 @@ impl Session {
         if let Some(token) = restore_token(directory) {
             select.insert("restore_token".into(), token.to_variant());
         }
-        s.request("SelectDevices", (&s.handle, select)).await?;
+        let restoring = select.contains_key("restore_token");
+        granted(s.request("SelectDevices", (&s.handle, select)).await?)?;
         let start = HashMap::from([("handle_token", "start".to_variant())]);
-        let data = s.request("Start", (&s.handle, "", start)).await?;
+        let response = s.request("Start", (&s.handle, "", start)).await?;
+        // Only a user cancellation of Start should stop future login prompts.
+        if restoring && response.0 == 1 {
+            store(&file, None).map_err(|_| "Could not remove saved keyboard permission")?;
+        }
+        let data = granted(response)?;
         if data.get("devices").and_then(Variant::get::<u32>) != Some(1) || s.closed() {
             return Err("Keyboard access was not granted".into());
         }
@@ -207,7 +217,7 @@ impl Session {
         Ok(s)
     }
 
-    async fn request(&self, method: &str, args: impl ToVariant) -> Result<Options> {
+    async fn request(&self, method: &str, args: impl ToVariant) -> Result<(u32, Options)> {
         if self.closed() {
             return Err("Portal session closed".into());
         }
@@ -235,10 +245,10 @@ impl Session {
                 return Err("Invalid portal response".into());
             }
         }
-        if actual != path.as_str() || code != 0 {
-            return Err("Remote desktop request cancelled or denied".into());
+        if actual != path.as_str() {
+            return Err("Invalid portal response".into());
         }
-        Ok(data)
+        Ok((code, data))
     }
 
     pub(super) fn closed(&self) -> bool {
