@@ -367,7 +367,7 @@ fn formatted_selection_obeys_settings(session: &Session) {
         let _ = tx.send(s);
     })
     .unwrap();
-    for plain in [false, true] {
+    for (plain, shortcut) in [(false, false), (true, false), (false, true)] {
         fs::write(
             session.config(),
             format!("remove_formatting_by_default = {plain}"),
@@ -384,8 +384,13 @@ fn formatted_selection_obeys_settings(session: &Session) {
         session.invoke(&["toggle"]);
         app.event("paint");
         session.focus();
-        session.enter();
+        if shortcut {
+            session.key("alt+shift+Return");
+        } else {
+            session.enter();
+        }
         app.event("closed");
+        let plain = plain || shortcut;
         let picked = rx.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(picked.contents.len(), if plain { 1 } else { 2 });
         assert!(picked.contents.contains(&rich[0]));
@@ -775,11 +780,22 @@ fn busy_main_loop_bounds_pending_copies() {
             thread::sleep(Duration::from_millis(100));
         }
         assert_eq!(lines.next().unwrap().len(), filler.len() - 1);
+        thread::sleep(Duration::from_millis(250));
         s.invoke(&["quit"]);
         finish(&mut app);
         let refreshes = lines.filter(|line| line.ends_with(" rows")).count();
         let titles = s.titles();
-        assert!((2..12).contains(&titles.len()), "{titles:?}");
+        // One commit blocked on the pipe, plus exactly four waiting for GTK.
+        assert_eq!(
+            titles,
+            [
+                "pending 4",
+                "pending 3",
+                "pending 2",
+                "pending 1",
+                "pending 0"
+            ]
+        );
         assert!(refreshes < titles.len());
         let log = fs::read_to_string(s.root.join("stderr")).unwrap();
         assert!(log.contains("dropped") && !log.contains("pending"));
@@ -1934,5 +1950,56 @@ fn lost_clipboard_exits_and_restarts() {
         app.event("committed");
         s.invoke(&["quit"]);
         finish(&mut app.child);
+    });
+}
+
+#[test]
+fn closed_previews_stop_work() {
+    desktop(|s| {
+        fs::write(s.config(), "preview_automatic = false").unwrap();
+        let app = s.start(&[]);
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let copy = || image_copy(&source, 4000, 3000);
+        copy();
+        app.event("committed");
+        s.popup(&app);
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..8 {
+            s.key("F4");
+            app.event("preview-request");
+            s.key("F4");
+        }
+        let quiet = || {
+            thread::sleep(Duration::from_millis(500));
+            assert!(!app.events.try_iter().any(|line| line.contains(" preview-")));
+        };
+        quiet();
+        copy();
+        app.event("committed");
+        quiet();
+        s.key("F4");
+        app.event("preview-copies 2");
+        copy();
+        app.event("committed");
+        app.event("preview-copies 3");
+    });
+}
+
+#[test]
+fn legacy_thumbnail_height_survives_unrelated_save() {
+    desktop(|s| {
+        fs::write(s.config(), "thumbnail_height = 128").unwrap();
+        let app = s.start(&[]);
+        preferences(s, &app);
+        s.key("Tab");
+        s.key("space");
+        app.event("applied");
+        let text = fs::read_to_string(s.config()).unwrap();
+        let saved: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(saved["thumbnail_height"].as_integer(), Some(128));
+        assert_eq!(saved["remove_formatting_by_default"].as_bool(), Some(true));
+        assert!(!fs::read_to_string(s.root.join("stderr"))
+            .unwrap()
+            .contains("thumbnail_height"));
     });
 }

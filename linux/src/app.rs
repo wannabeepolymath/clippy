@@ -719,3 +719,7 @@ fn text_preview_stops_before_a_split_character() {
     assert!(preview_text(format!("{prefix}🚲").into_bytes()) == Some(prefix));
     assert_eq!(preview_text("hello 🚲".into()), Some("hello 🚲".into()));
 }
+
+#[cfg(test)]
+#[path = "../tests/support/popup.rs"]
+mod popup;
