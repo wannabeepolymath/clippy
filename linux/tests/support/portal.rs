@@ -226,10 +226,13 @@ fn permission_and_paste() {
             .env_remove("WAYLAND_SOCKET")
             .env("WAYLAND_DISPLAY", &socket)
             .env("XDG_CURRENT_DESKTOP", "KDE")
-            .status()
+            // Pipes: the file size limit set below must not hit a redirected log.
+            .output()
             .unwrap();
         fs::remove_file(socket).unwrap();
-        assert!(status.success());
+        print!("{}", String::from_utf8_lossy(&status.stdout));
+        eprint!("{}", String::from_utf8_lossy(&status.stderr));
+        assert!(status.status.success());
         return;
     }
     let fake = Arc::new(Mutex::new(Fake::default()));
