@@ -4,10 +4,13 @@
 #   linux/dev/run linux/dev/headless wayland cargo test -p clippy
 set -e
 root=$(cd "$(dirname "$0")/../.." && pwd)
-docker image inspect clippy-linux-dev >/dev/null 2>&1 || docker build -t clippy-linux-dev "$root/linux/dev"
+image=${CLIPPY_LINUX_IMAGE:-clippy-linux-dev}
+if [ "$image" = clippy-linux-dev ]; then
+  docker image inspect clippy-linux-dev >/dev/null 2>&1 || docker build -t clippy-linux-dev "$root/linux/dev"
+fi
 # One build cache per checkout, so worktrees do not rebuild each other's artifacts.
 target=clippy-target-$(printf %s "$root" | cksum | cut -d' ' -f1)
 exec docker run --rm -i --init -v "$root":/src -w /src \
   -v clippy-cargo-registry:/usr/local/cargo/registry \
   -v "$target":/target \
-  clippy-linux-dev "$@"
+  "$image" "$@"

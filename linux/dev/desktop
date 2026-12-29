@@ -1,0 +1,59 @@
+#!/bin/sh
+# Inside the private session bus started by headless.
+set -e
+exec 2>&3 3>&-
+kind=$1; shift
+log=$XDG_RUNTIME_DIR/desktop.log
+cleanup() {
+  trap - EXIT
+  if [ -n "${wm:-}" ]; then
+    kill "$wm" 2>/dev/null || :
+    wait "$wm" || :
+  fi
+  kill ${wire:-} ${pipe:-} ${bus:-} 2>/dev/null || :
+  wait
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+mkdir -p /run/dbus /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+dbus-daemon --system --nopidfile --nofork >>"$log" 2>&1 & bus=$!
+pipewire >>"$log" 2>&1 & pipe=$!
+wireplumber >>"$log" 2>&1 & wire=$!
+case $kind in
+  kde)
+    backend=kde
+    kwin_wayland --virtual --width 1280 --height 800 --xwayland \
+      --no-lockscreen --no-kactivities >>"$log" 2>&1 & ;;
+  *)
+    backend=gnome
+    extra=
+    if [ "$kind" = gnome-noxwayland ]; then extra=--no-x11; fi
+    gnome-shell --wayland --headless --virtual-monitor 1280x800 \
+      --sm-disable $extra >>"$log" 2>&1 & ;;
+esac
+wm=$!
+
+ready() {
+  timeout 2 wayland-info >/dev/null 2>&1 || return 1
+  case $kind in
+    gnome-noxwayland) return 0 ;;
+    gnome)
+      for file in "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.*; do export XAUTHORITY="$file"; done ;;
+  esac
+  export DISPLAY=:0
+  timeout 2 xdpyinfo >/dev/null 2>&1
+}
+end=$(($(date +%s) + 15))
+until ready; do
+  if ! kill -0 "$wm" 2>/dev/null || [ "$(date +%s)" -ge "$end" ]; then cat "$log" >&2; exit 1; fi
+  sleep .05
+done
+dbus-update-activation-environment WAYLAND_DISPLAY ${DISPLAY:+DISPLAY} ${XAUTHORITY:+XAUTHORITY}
+if ! gdbus wait --session --timeout 10 --activate org.freedesktop.portal.Desktop ||
+   ! gdbus wait --session --timeout 5 "org.freedesktop.impl.portal.desktop.$backend"; then
+  cat "$XDG_RUNTIME_DIR/bus.log" >&2
+fi
+if ! ready; then cat "$log" >&2; exit 1; fi
+"$@"
