@@ -8,6 +8,9 @@ desk = sys.argv[1]
 assert Path("/.dockerenv").exists() and desk in ("kde", "gnome")
 hint = "x-kde-passwordManagerHint"
 private = "private-x11-427"
+startup = "private-startup-728"
+rich = "private-rich-942"
+html_only = f"<b>{rich}</b>"
 if len(sys.argv) == 2:
     sp.run(["cargo", "test", "--locked", "-p", "clippy", "--test", "app", "--no-run"], check=True)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
@@ -29,14 +32,20 @@ if sys.argv[2] == "offer":
     # Use raw X atoms to preserve the mixed-case, non-MIME password hint.
     def send(_, data, info, timestamp):
         target = data.get_target()
-        data.set(target, 8, b"secret" if target.name() == hint else text.encode())
+        value = {hint: "secret", "text/html": html_only}.get(target.name(), text)
+        data.set(target, 8, value.encode())
 
     def copy():
         if not win.is_active():
             return True
         if os.environ["GDK_BACKEND"] == "x11":
             win.connect("selection-get", send)
-            for name in ["text/plain", "UTF8_STRING"] + ([hint] if text == private else []):
+            targets = ["text/html"] if text == html_only else ["text/plain", "UTF8_STRING"]
+            if text in (private, startup, rich):
+                targets.append(hint)
+            if text == rich:
+                targets.append("text/html")
+            for name in targets:
                 Gtk.selection_add_target(win, clipboard, Gdk.Atom.intern(name, False), 0)
             assert Gtk.selection_owner_set(win, clipboard, Gdk.CURRENT_TIME)
         else:
@@ -73,8 +82,8 @@ def offer(backend, text):
     try:
         ready(proc, b"owned")
         if backend == "x11":
-            assert xread("text/plain") == text.encode()
-            if text == private:
+            assert xread("text/html" if text == html_only else "text/plain") == text.encode()
+            if text in (private, startup, rich):
                 assert xread(hint) == b"secret"
         yield
         assert proc.poll() is None
@@ -86,7 +95,11 @@ def recorded(text, seconds):
     end = time.monotonic() + seconds
     with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
         while time.monotonic() < end:
-            if conn.execute("SELECT 1 FROM contents WHERE kind='text/plain' AND data=?", (text.encode(),)).fetchone():
+            query = "SELECT 1 FROM contents WHERE kind='text/plain' AND data=?1"
+            if text in (private, startup, rich):
+                query = """SELECT 1 FROM contents WHERE instr(data, ?1)
+                           UNION ALL SELECT 1 FROM items WHERE instr(CAST(title AS BLOB), ?1)"""
+            if conn.execute(query, (text.encode(),)).fetchone():
                 return True
             time.sleep(.04)
     return False
@@ -104,9 +117,21 @@ def ordinary(backend, suffix=""):
 failures = []
 db = Path(os.environ["XDG_DATA_HOME"]) / "clippy/history.sqlite"
 binary = "/target/debug/clippy"
-app = sp.Popen([binary, "--background"], stdout=sp.PIPE)
+def launch():
+    proc = sp.Popen([binary, "--background"], stdout=sp.PIPE)
+    ready(proc, b"ready")
+    return proc
+
+if desk == "gnome":
+    with offer("x11", startup):
+        app = launch()
+        check("startup selection ignored", not recorded(startup, 1))
+    saved = recorded(startup, 2.5)
+    assert xread("UTF8_STRING") == startup.encode() and hint.encode() not in xread("TARGETS").splitlines()
+    check("startup private after exit", not saved)
+else:
+    app = launch()
 try:
-    ready(app, b"ready")
     with offer("x11", private):
         check("X11 private while alive", not recorded(private, 2.5))
         if desk == "kde":
@@ -119,6 +144,13 @@ try:
         check("X11 private after exit", not saved)
     ordinary("x11")
     ordinary("wayland")
+    if desk == "kde":
+        with offer("x11", rich):
+            assert xread("text/html") == html_only.encode()
+            check("rich private while alive", not recorded(rich, 1))
+        with offer("x11", html_only):
+            assert sp.check_output(["wl-paste", "--list-types"], timeout=3).splitlines() == [b"text/html"]
+            check("HTML-only re-offer", not recorded(rich, 2.5))
     if not failures:
         check("private absent after ordinary copies", not recorded(private, .5))
 finally:

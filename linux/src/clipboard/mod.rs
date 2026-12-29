@@ -363,6 +363,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn privacy_direct_replacement() {
+        let now = Instant::now();
+        let mut p = Privacy {
+            checking: true,
+            ..Privacy::default()
+        };
+        p.replace(now);
+        let mut s = Snapshot::default();
+        s.add("UTF8_STRING", b"ordinary".to_vec());
+        p.classify(&mut s, now, now);
+        assert!(!s.concealed);
+    }
+
+    #[test]
+    fn privacy_hint_values() {
+        for (value, private) in [
+            ("public", false),
+            ("public\0\0", false),
+            ("sec", true),
+            ("publicX", true),
+        ] {
+            let mut s = Snapshot::default();
+            s.add(HINT, value.as_bytes().to_vec());
+            assert_eq!(s.concealed, private);
+        }
+    }
+
+    #[test]
+    fn privacy_normalized() {
+        let hash = |v: &str| {
+            let mut s = Snapshot::default();
+            s.add("UTF8_STRING", v.as_bytes().to_vec());
+            s.fingerprint()
+        };
+        assert_eq!(hash("a\r\nb\r\n\0\0"), hash("a\nb"));
+        assert_ne!(hash("a\nb "), hash("a\nb"));
+    }
+
+    #[test]
+    fn privacy_tail_selection() {
+        let now = Instant::now();
+        let mut s = Snapshot::default();
+        s.add("text/plain", b"sample".to_vec());
+        let mut p = Privacy {
+            live: s.fingerprint(),
+            ..Privacy::default()
+        };
+        p.replace(now);
+        let end = now + Duration::from_secs(60);
+        p.classify(&mut s, end - HOLD, end + HOLD);
+        assert!(s.concealed);
+        s.concealed = false;
+        p.classify(&mut s, end, end + HOLD);
+        assert!(!s.concealed);
+    }
+
+    #[test]
     fn privacy_reoffers() {
         let start = Instant::now();
         let later = start + Duration::from_secs(60);
@@ -380,10 +437,10 @@ mod tests {
         };
         assert!(check(&mut p, later, b"sample"));
         assert!(!check(&mut p, later, b"different"));
-        assert!(!check(&mut p, later, b"sample\n"));
+        assert!(check(&mut p, later, b"sample\n"));
         p.replace(later);
         assert!(check(&mut p, later + TIMEOUT, b"sample"));
-        assert!(!check(&mut p, later + Duration::from_secs(5), b"sample"));
+        assert!(!check(&mut p, later + Duration::from_secs(60), b"sample"));
         assert!(p.recent.is_empty());
     }
 

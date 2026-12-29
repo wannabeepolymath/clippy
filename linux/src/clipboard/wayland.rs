@@ -459,7 +459,7 @@ mod tests {
         let mut receive = |s: Snapshot| seen.push(s.concealed);
         assert_eq!(
             state.publish(Some(&mut p), start, &mut receive),
-            Some(start + HOLD)
+            Some(start + Duration::from_millis(250))
         );
         p.checking = true;
         assert_eq!(

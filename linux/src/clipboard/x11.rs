@@ -561,6 +561,55 @@ mod tests {
     use crate::clipboard::offers;
 
     #[test]
+    fn privacy_reconnect() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let mut x = None;
+        let mut s = Snapshot {
+            change: 1,
+            ..Snapshot::default()
+        };
+        X11::observe(&mut x, &mut s);
+        assert!(x.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_unreadable_text() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let mut x = X11::observer().unwrap();
+        x.privacy.checking = true;
+        x.request(TARGETS, x.atoms[TARGETS])?;
+        let r = x.read.as_ref().unwrap();
+        x.conn.change_property32(
+            PropMode::REPLACE,
+            r.window,
+            r.target,
+            AtomEnum::ATOM,
+            &[x.atoms[HINT], x.atoms["UTF8_STRING"]],
+        )?;
+        x.receive()?;
+        let r = x.read.as_ref().unwrap();
+        x.conn
+            .change_property8(PropMode::REPLACE, r.window, r.target, r.target, b"secret")?;
+        x.receive()?;
+        x.next()?; // The owner refuses the advertised text.
+        let now = Instant::now() + TIMEOUT;
+        let mut s = Snapshot::default();
+        s.add("text/plain", b"unmarked".to_vec());
+        x.privacy.classify(&mut s, now, now);
+        assert!(s.concealed);
+        x.privacy.replace(now);
+        s.concealed = false;
+        x.privacy.classify(&mut s, now + TIMEOUT, now + TIMEOUT);
+        assert!(s.concealed);
+        Ok(())
+    }
+
+    #[test]
     fn privacy_observer() -> Result<()> {
         if !xvfb() {
             return Ok(());
@@ -605,6 +654,14 @@ mod tests {
             assert!(x.read.is_none() && !x.privacy.checking);
             assert!(x.snapshot.contents.is_empty() && x.privacy.failed_until.is_none());
             assert_eq!(x.privacy.live.is_some(), hint == Some(b"secret".as_slice()));
+        }
+        let now = Instant::now();
+        for (kind, hidden) in [("text/html", false), ("image/png", true)] {
+            let mut s = Snapshot::default();
+            s.offered.push(kind.into());
+            s.add(kind, vec![1]);
+            x.privacy.classify(&mut s, now, now);
+            assert_eq!(s.concealed, hidden);
         }
         x.privacy.replace(Instant::now());
         assert!(x.deadline().is_some());
