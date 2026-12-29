@@ -720,6 +720,42 @@ fn custom_ignores_keep_private_markers() -> Result<()> {
 }
 
 #[test]
+fn ignore_plain_text_with_trailing_nuls() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        ignore_regexp: vec![r"^OTP: \d{6}$".into()],
+        ..Settings::default()
+    })?;
+    let clip = plain("OTP: 123456\0\0");
+    let result = h.add(vec![clip.clone()], None, 1)?;
+    assert!(result.is_none());
+    h.set_settings(Settings {
+        ignore_regexp: vec!["^Private:".into()],
+        ..Settings::default()
+    })?;
+    let id = h.add(vec![clip.clone()], None, 2)?.unwrap();
+    assert!(h.contents(id)? == [clip]);
+    Ok(())
+}
+
+#[test]
+fn ignore_extracted_html_text() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        ignore_regexp: vec![r"^OTP: \d{6}$".into(), "data-private".into()],
+        ..Settings::default()
+    })?;
+    let html = part(HTML, "<p>OTP: <b>12345&#54;</b></p>");
+    let ordinary = part(HTML, "<b data-private='false'>Meeting notes</b>");
+    let mixed = vec![plain("Meeting notes"), ordinary.clone()];
+    let result = h.add(vec![html.clone()], None, 1)?;
+    assert!(result.is_none());
+    let result = h.add(vec![ordinary.clone(), html], None, 2)?;
+    assert!(result.is_none());
+    assert!(h.add(vec![ordinary], None, 3)?.is_some());
+    assert!(h.add(mixed, None, 4)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn ignore_final_terminator() -> Result<()> {
     let mut h = History::in_memory(Settings {
         ignore_regexp: vec![r"^OTP: \d{6}$".into(), r"(?<=code: )\d+".into()],
