@@ -54,6 +54,8 @@ impl Section {
                     .downcast_ref::<gtk::ListItem>()
                     .expect("ListView item");
                 item.set_focusable(false);
+                // Otherwise GTK also selects rows that move under a resting pointer.
+                item.set_selectable(false);
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
                 line.set_height_request(HEIGHT);
                 let title = gtk::Label::builder()
@@ -232,6 +234,15 @@ impl Section {
             // immediately before Escape hid the window.
             self.view.scroll_to(0, gtk::ListScrollFlags::NONE, None);
         }
+    }
+
+    /// The row under a point in the window.
+    pub fn row_at(&self, window: &gtk::ApplicationWindow, x: f64, y: f64) -> Option<u32> {
+        let point = gtk::graphene::Point::new(x as f32, y as f32);
+        let point = window.compute_point(&self.view, &point)?;
+        let (x, y) = (point.x() as f64, point.y() as f64);
+        let row = (y + self.scroll.vadjustment().value()) as u32 / HEIGHT as u32;
+        (self.view.contains(x, y) && row < self.len()).then_some(row)
     }
 
     pub fn page(&self) -> u32 {

@@ -1,0 +1,55 @@
+#!/bin/sh
+# Inside the dev container: run every ignored widget test in its own headless
+# session, then the preview on narrow and wide displays.
+#   linux/dev/run linux/dev/widget-tests
+set -eu
+cd "$(dirname "$0")/../.."
+export GTK_A11Y=test CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+unset CLIPPY_TEST_LEFT CLIPPY_TEST_FLIP
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cargo test --locked -p clippy --lib --no-run --message-format=json-render-diagnostics >"$tmp/build"
+bin=$(python3 -c 'import json, sys
+print([x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable")][-1])' <"$tmp/build")
+failed=0
+
+# check <name> <test> <command...>: the command gets the test binary and its arguments.
+check() {
+  name=$1 test=$2; shift 2
+  rm -rf "$tmp/xdg"; mkdir -p "$tmp/xdg/config" "$tmp/xdg/data"
+  if XDG_CONFIG_HOME="$tmp/xdg/config" XDG_DATA_HOME="$tmp/xdg/data" \
+    "$@" "$bin" --include-ignored --exact "$test" --test-threads=1 >"$tmp/log" 2>&1 </dev/null &&
+    grep -q '^test result: ok\. 1 passed' "$tmp/log"
+  then echo "ok   $name"
+  else
+    failed=1
+    reason=$(grep -A1 -m1 'panicked at' "$tmp/log") || reason=$(tail -n 3 "$tmp/log")
+    echo "FAIL $name: $(echo "$reason" | tr '\n' ' ')"
+  fi
+}
+
+"$bin" --ignored --list --format terse >"$tmp/list"
+sed -n 's/: test$//p' "$tmp/list" >"$tmp/tests"
+[ -s "$tmp/tests" ] || { echo "FAIL no ignored tests found"; exit 1; }
+while read -r test; do
+  check "x11 $test" "$test" linux/dev/headless x11
+done <"$tmp/tests"
+
+fits=ui::events::preview_fits_display
+x11() { # <name> <width> [VAR=1]
+  name=$1 width=$2; shift 2
+  check "x11 $width $name" $fits env "$@" linux/dev/headless x11 xvfb-run -a -s "-screen 0 ${width}x720x24"
+}
+for width in 640 800 1024 1152 1280; do
+  x11 centered $width
+  x11 left $width CLIPPY_TEST_LEFT=1
+done
+x11 flip 1024 CLIPPY_TEST_FLIP=1
+for width in 1920 1024 862 861 800 720; do
+  check "wayland $width" $fits linux/dev/headless wayland sh -ec '
+    swaymsg output HEADLESS-1 mode "$1"; sleep .3; shift; exec "$@"' sh "${width}x720"
+done
+stationary=ui::events::stationary_pointer_keeps_keyboard_and_preview_on_the_same_row
+check "wayland $stationary" $stationary linux/dev/headless wayland
+exit $failed

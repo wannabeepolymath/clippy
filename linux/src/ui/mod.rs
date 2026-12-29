@@ -113,6 +113,8 @@ struct Inner {
     buttons: Vec<gtk::Button>,
     footer_selection: Cell<Option<usize>>,
     query_changed: Cell<bool>,
+    /// Frames until the compositor has reported a pointer resting on the popup.
+    settling: Cell<u8>,
     preview: preview::Pane,
     emit: Box<dyn Fn(Action)>,
 }
@@ -192,6 +194,7 @@ impl Popup {
             buttons,
             footer_selection: Cell::new(None),
             query_changed: Cell::new(false),
+            settling: Cell::new(0),
             preview: preview::Pane::default(),
             emit: Box::new(on_action),
         });
@@ -238,6 +241,7 @@ impl Popup {
     pub fn show(&self) {
         self.0.search.set_text("");
         self.0.reset(None);
+        self.0.ignore_pointer_entry();
         self.0.window.present();
         self.0.search.grab_focus();
         self.0.follow_selection();
@@ -318,6 +322,29 @@ impl Inner {
         self.connect_keys();
         self.connect_preview_keys();
 
+        // Wayland can report the first movement only as an entry without a time.
+        // It reports a resting pointer the same way when a surface opens or
+        // closes, but before it asks for the next frame.
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_, x, y| {
+                if !ui.body.display().backend().is_wayland()
+                    || ui.settling.get() > 0
+                    || ui.preview.covers_list()
+                {
+                    return;
+                }
+                for (section, pinned) in [(&ui.pins, true), (&ui.history, false)] {
+                    if let Some(row) = section.row_at(&ui.window, x, y) {
+                        ui.highlight(ui.offset(pinned) + row, false);
+                    }
+                }
+            }
+        ));
+        self.window.add_controller(pointer);
+
         // ListView binds a look-ahead buffer. Only after layout can we
         // distinguish those items from images inside the actual viewport.
         let handler = Cell::new(None);
@@ -334,6 +361,11 @@ impl Inner {
                         ui,
                         move |_| {
                             if ui.window.is_mapped() {
+                                let settling = ui.settling.get();
+                                if settling > 0 {
+                                    ui.settling.set(settling - 1);
+                                    ui.window.queue_draw();
+                                }
                                 for section in [&ui.pins, &ui.history] {
                                     section.request_visible(&ui.emit);
                                 }
@@ -349,6 +381,11 @@ impl Inner {
                 clock.disconnect(id);
             }
         });
+    }
+
+    fn ignore_pointer_entry(&self) {
+        self.settling.set(2);
+        self.window.queue_draw();
     }
 
     /// Wayland popups must close before their parent.
