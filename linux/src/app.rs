@@ -953,6 +953,122 @@ fn failed_clipboard_clear_invalidates_rows() {
     assert!(app.stale.get());
 }
 
+#[cfg(test)]
+mod delayed_copy {
+    use super::*;
+
+    fn start() -> Rc<App> {
+        for dir in [glib::user_config_dir(), glib::user_data_dir()] {
+            assert!(dir.starts_with(std::env::temp_dir()) && !dir.join("clippy").exists());
+        }
+        let gtk = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+        gtk.register(gio::Cancellable::NONE).unwrap();
+        App::start(&gtk).unwrap()
+    }
+
+    fn external(change: u64, text: &str) -> Snapshot {
+        Snapshot {
+            change,
+            offered: vec!["UTF8_STRING".into()],
+            contents: vec![("text/plain".into(), text.as_bytes().to_vec())],
+            ..Snapshot::default()
+        }
+    }
+
+    fn next_copy_switch(widget: &gtk::Widget) -> Option<gtk::Switch> {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            if label.text() == "Pause for the next copy only" {
+                return label.parent()?.next_sibling()?.downcast().ok();
+            }
+        }
+        std::iter::successors(widget.first_child(), |child| child.next_sibling())
+            .find_map(|child| next_copy_switch(&child))
+    }
+
+    fn recorded(app: &App, text: &str) -> bool {
+        app.history
+            .borrow()
+            .unpinned()
+            .iter()
+            .any(|item| item.title == text)
+    }
+
+    fn check_pause(delayed: bool) {
+        let app = start();
+        app.preferences();
+        let switch = gtk::Window::list_toplevels()
+            .iter()
+            .find_map(next_copy_switch)
+            .expect("one-copy pause switch");
+        // Freeze the announcement number before the edit, then deliver by hand.
+        let at = app.clipboard.changes.current();
+        let pending = external(at, "before pause");
+        switch.set_active(true);
+        assert!(app.history.borrow().settings().ignore_only_next_event);
+        if delayed {
+            app.record(pending).unwrap();
+        }
+        let still_armed = app.history.borrow().settings().ignore_only_next_event;
+
+        app.record(external(at + 1, "private")).unwrap();
+        assert!(!app.history.borrow().settings().ignore_events);
+        app.record(external(at + 2, "public")).unwrap();
+        assert!(recorded(&app, "public"));
+        assert!(!recorded(&app, "private"), "the next copy entered history");
+        assert!(still_armed, "an earlier selection consumed the pause");
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn earlier_selection_cannot_consume_one_copy_pause() {
+        check_pause(true);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn one_copy_pause_skips_only_the_next_selection() {
+        check_pause(false);
+    }
+
+    fn check_clear(delayed: bool) {
+        let app = start();
+        assert!(!app.config.borrow().linux.clear_system_clipboard);
+        let at = app.clipboard.changes.current();
+        // Our own write can seed history without advancing the foreign count.
+        app.record(Snapshot {
+            from_clippy: true,
+            ..external(at, "existing")
+        })
+        .unwrap();
+        assert!(recorded(&app, "existing"));
+        let pending = external(at, "before clear");
+        app.clear(false, Clipboard::clear).unwrap();
+        assert!(app.history.borrow().unpinned().is_empty());
+        if delayed {
+            app.record(pending).unwrap();
+        }
+        let empty_after_delivery = app.history.borrow().unpinned().is_empty();
+        app.record(external(at + 1, "after clear")).unwrap();
+        assert!(recorded(&app, "after clear"));
+        assert!(
+            empty_after_delivery,
+            "a pending selection repopulated history"
+        );
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn earlier_selection_cannot_repopulate_cleared_history() {
+        check_clear(true);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn clear_removes_existing_clips_and_accepts_new_copies() {
+        check_clear(false);
+    }
+}
+
 fn preview_text(mut data: Vec<u8>) -> Option<String> {
     data.truncate(1024 * 1024);
     if let Err(e) = std::str::from_utf8(&data) {
