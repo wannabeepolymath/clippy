@@ -1,0 +1,22 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "👩🏽‍💻 a12"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "界 a34"}], "app": "org.example.Editor", "at": 2},
+    {"search": "a[0-9]+", "mode": "regexp"}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [
+        {"title": "👩🏽‍💻 a12", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": [
+        {"title": "界 a34", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ],
+      "searches": [
+        [{"title": "👩🏽‍💻 a12", "ranges": [[5, 8]]}, {"title": "界 a34", "ranges": [[2, 5]]}]
+      ]
+    }
+  }
+}

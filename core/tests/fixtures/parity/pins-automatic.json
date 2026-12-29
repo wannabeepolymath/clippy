@@ -1,0 +1,22 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1}
+  ],
+  "difference": "Mac chooses any free shortcut while core assigns the first free key, b here.",
+  "expected": {
+    "mac": {
+      "pinned": [
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "any available"}
+      ],
+      "unpinned": []
+    },
+    "core": {
+      "pinned": [
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": []
+    }
+  }
+}

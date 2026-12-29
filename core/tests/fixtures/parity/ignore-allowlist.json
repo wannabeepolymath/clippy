@@ -1,0 +1,24 @@
+{
+  "config": {"ignored_apps": ["org.example.Editor"], "ignore_all_apps_except_listed": true},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Browser", "at": 2},
+    {"copy": [{"kind": "text", "value": "C"}], "app": null, "at": 3}
+  ],
+  "difference": "Mac records copies from unidentified apps while core excludes them in allowlist mode.",
+  "expected": {
+    "mac": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "C", "count": 1, "first": 3, "last": 3, "kinds": ["text"]},
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"]}
+      ]
+    },
+    "core": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"]}
+      ]
+    }
+  }
+}

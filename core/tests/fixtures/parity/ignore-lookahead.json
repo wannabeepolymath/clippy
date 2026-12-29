@@ -1,0 +1,23 @@
+{
+  "config": {"ignore_regexp": ["code (?=[0-9])"]},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "code 123"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "code red"}], "app": "org.example.Editor", "at": 2}
+  ],
+  "difference": "Mac filters numeric codes with this lookahead rule while core leaves the rule inactive and records them.",
+  "expected": {
+    "mac": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "code red", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ]
+    },
+    "core": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "code red", "count": 1, "first": 2, "last": 2, "kinds": ["text"]},
+        {"title": "code 123", "count": 1, "first": 1, "last": 1, "kinds": ["text"]}
+      ]
+    }
+  }
+}

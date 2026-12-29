@@ -1,0 +1,20 @@
+{
+  "config": {"size": 3, "sort_by": "number_of_copies"},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2},
+    {"copy": [{"kind": "text", "value": "C"}], "app": "org.example.Editor", "at": 3},
+    {"copy": [{"kind": "text", "value": "C"}], "app": "org.example.Editor", "at": 4},
+    {"copy": [{"kind": "text", "value": "E"}], "app": "org.example.Editor", "at": 5}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "C", "count": 2, "first": 3, "last": 4, "kinds": ["text"]},
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"]},
+        {"title": "E", "count": 1, "first": 5, "last": 5, "kinds": ["text"]}
+      ]
+    }
+  }
+}

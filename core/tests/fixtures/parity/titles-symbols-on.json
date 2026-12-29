@@ -1,0 +1,14 @@
+{
+  "config": {"show_special_symbols": true},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "  A B\nC\tD  "}], "app": "org.example.Editor", "at": 1}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "··A B⏎C⇥D··", "count": 1, "first": 1, "last": 1, "kinds": ["text"]}
+      ]
+    }
+  }
+}
