@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, LazyLock,
     },
     time::{Duration, Instant},
@@ -41,7 +41,7 @@ impl std::error::Error for ClipboardUnavailable {}
 const DEADLINE: Duration = Duration::from_millis(350);
 enum Paste {
     Send(usize, u64, Instant, Keys),
-    Check,
+    Check(std::sync::Weak<()>),
     Authorize,
 }
 
@@ -57,6 +57,8 @@ pub struct App {
     paste: OnceCell<std::sync::mpsc::Sender<Paste>>,
     directory: std::path::PathBuf,
     access: Cell<Access>,
+    waiting: Cell<Option<usize>>,
+    checking: Arc<AtomicBool>,
     explained: Cell<bool>,
     popup: Popup,
     query: RefCell<String>,
@@ -124,6 +126,8 @@ impl App {
                 paste: OnceCell::new(),
                 directory: database.parent().unwrap().to_owned(),
                 access: Cell::new(Access::Native),
+                waiting: Cell::default(),
+                checking: Arc::default(),
                 explained: Cell::new(false),
                 popup,
                 query: RefCell::default(),
@@ -253,6 +257,7 @@ impl App {
             self.popup.hide();
             return;
         }
+        self.waiting.set(None);
         self.generation.fetch_add(1, Ordering::SeqCst);
         if !self.query.take().is_empty() || self.stale.get() {
             self.refresh();
@@ -305,6 +310,7 @@ impl App {
                     self.refresh();
                 }
             }
+            Action::Select { .. } if self.waiting.get().is_some() => {}
             Action::Select { id, mode } => {
                 let start = Instant::now();
                 let ticket = self
@@ -370,7 +376,10 @@ impl App {
                     app.quit();
                 }
             }
-            Action::Closed => mark("closed"),
+            Action::Closed => {
+                self.waiting.set(None);
+                mark("closed");
+            }
             Action::NeedThumbnail(id) => self.images.try_send((id, None))?,
         }
         Ok(())
@@ -414,15 +423,24 @@ impl App {
                 },
             );
             let weak = Rc::downgrade(self);
-            window.on_access(move |allow| {
-                if let Some(app) = weak.upgrade() {
-                    if allow {
+            let owner = weak.clone();
+            window.on_access(
+                move || {
+                    if let Some(app) = owner.upgrade() {
                         app.authorize();
-                    } else if app.access.get() != Access::Pending {
-                        let _ = app.worker(Paster::connect).send(Paste::Check);
                     }
-                }
-            });
+                },
+                move |opening, mapped| {
+                    let Some(app) = weak.upgrade() else { return };
+                    let access = app.access.get();
+                    if access != Access::Pending
+                        && (opening || access == Access::Allowed)
+                        && !app.checking.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = app.worker(Paster::connect).send(Paste::Check(mapped));
+                    }
+                },
+            );
             window.paste_access(self.access.get());
             self.history_notice(&window, false);
             window
@@ -491,7 +509,9 @@ impl App {
             self.popup.hide();
             return;
         }
-        if access != Access::Allowed {
+        if access == Access::Allowed {
+            self.waiting.set(Some(ticket));
+        } else {
             self.popup.hide();
         }
         let sender = self.worker(connect).clone();
@@ -505,10 +525,10 @@ impl App {
                     .and_then(|s| s.keyboard());
                 let limit = Instant::now() + Duration::from_millis(500);
                 loop {
-                    if !app.popup.is_visible() || app.generation.load(Ordering::SeqCst) != ticket {
+                    if app.waiting.get() != Some(ticket) {
                         return;
                     }
-                    if Instant::now() >= limit {
+                    if app.generation.load(Ordering::SeqCst) != ticket || Instant::now() >= limit {
                         app.popup.hide();
                         return;
                     }
@@ -583,6 +603,7 @@ impl App {
             let current = self.generation.clone();
             let changes = self.clipboard.changes.clone();
             let directory = self.directory.clone();
+            let checking = self.checking.clone();
             std::thread::spawn(move || {
                 let mut keyboard = None;
                 let mut warned = false;
@@ -598,9 +619,18 @@ impl App {
                     if stale() {
                         continue;
                     }
+                    if let Paste::Check(mapped) = &request {
+                        if mapped.upgrade().is_none() {
+                            checking.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                    }
                     let grant = matches!(request, Paste::Authorize);
                     if keyboard.is_none() {
                         keyboard = connect().ok();
+                    }
+                    if matches!(request, Paste::Check(_)) {
+                        checking.store(false, Ordering::SeqCst);
                     }
                     let Some(paster) = &mut keyboard else {
                         let _ = tx.try_send((Access::Unavailable, false, grant));

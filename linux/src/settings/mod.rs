@@ -198,10 +198,13 @@ impl SettingsWindow {
         self.3.notice.set_visible(true);
     }
 
-    pub fn on_access(&self, request: impl Fn(bool) + 'static) {
-        let check = Rc::new(request);
-        let allow = check.clone();
-        self.3.allow.connect_clicked(move |_| allow(true));
+    pub fn on_access(
+        &self,
+        allow: impl Fn() + 'static,
+        check: impl Fn(bool, std::sync::Weak<()>) + 'static,
+    ) {
+        let check = Rc::new(check);
+        self.3.allow.connect_clicked(move |_| allow());
         // ponytail: Paster exposes no close notification. Check only while Preferences is mapped.
         let timer = Rc::new(std::cell::Cell::new(None::<glib::SourceId>));
         let stop = timer.clone();
@@ -211,12 +214,14 @@ impl SettingsWindow {
             }
         });
         self.0.connect_map(move |_| {
-            check(false);
+            // Dropping the timer also cancels a probe queued behind a paste.
+            let mapped = std::sync::Arc::new(());
+            check(true, std::sync::Arc::downgrade(&mapped));
             let check = check.clone();
             timer.set(Some(glib::timeout_add_local(
                 std::time::Duration::from_millis(500),
                 move || {
-                    check(false);
+                    check(false, std::sync::Arc::downgrade(&mapped));
                     glib::ControlFlow::Continue
                 },
             )));

@@ -928,12 +928,12 @@ fn paste_to_focused_field() {
         let mut app = s.start(&[]);
         s.copy("selected text");
         app.event("committed");
+        // The reopen case runs synchronously in reopening_cancels_paste.
         let mut unexpected = Vec::new();
         for interrupt in [
             "copy",
             "delayed",
             "clear",
-            "reopen",
             "foreign",
             "concealed",
             "expired",
@@ -948,7 +948,6 @@ fn paste_to_focused_field() {
             s.focus_target("PasteTarget"); // Xvfb has no window manager.
             match interrupt {
                 "copy" => {} // Default Enter must not paste until enabled.
-                "reopen" => s.invoke(&["toggle"]),
                 "delayed" => delayed::offer(s.wayland, true),
                 "clear" => source.clear().unwrap(),
                 "foreign" => s.copy("another clip"),
@@ -978,10 +977,6 @@ fn paste_to_focused_field() {
             }
             if matches!(interrupt, "clear" | "delayed") {
                 assert_eq!(s.titles(), ["selected text"]);
-            }
-            if interrupt == "reopen" {
-                s.invoke(&["toggle"]);
-                app.event("closed");
             }
         }
         assert!(

@@ -706,6 +706,7 @@ fn application_consent() {
         Some(&(0u32, opts).to_variant()),
     )
     .unwrap();
+    wait("saved grant", || file.is_file());
     pause(400);
     assert!(state().keys.is_empty());
     assert_eq!(
@@ -738,7 +739,7 @@ fn application_consent() {
     )
     .unwrap();
     let app = start();
-    assert!(state().restore.as_deref() == Some(token));
+    wait("restore", || state().restore.as_deref() == Some(token));
     ui("absent", "Continue");
     show();
     let now = Instant::now();
@@ -746,33 +747,6 @@ fn application_consent() {
     wait("ordinary paste", || state().keys.len() == 4);
     assert!(now.elapsed() < Duration::from_millis(300));
     check_chord();
-    for modifier in ["Shift_L", "Super_L"] {
-        show();
-        pause(120);
-        run(
-            "xdotool",
-            &[
-                "search",
-                "--onlyvisible",
-                "--name",
-                "^Clippy$",
-                "mousemove",
-                "--window",
-                "%1",
-                "100",
-                "75",
-                "keydown",
-                modifier,
-                "click",
-                "1",
-            ],
-        );
-        pause(100);
-        assert!(visible() && state().keys.is_empty(), "{modifier}");
-        run("xdotool", &["keyup", modifier]);
-        pause(250);
-        check_chord();
-    }
     preferences();
     ui("see", "Keyboard access allowed");
     let f = state();

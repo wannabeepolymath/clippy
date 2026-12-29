@@ -16,6 +16,7 @@ Remote Desktop dialog, turn on Allow Remote Interaction and share. On KDE, choos
 Share when asked for remote control. Clippy uses this permission only for paste
 shortcuts. Without permission, paste the copied clip yourself with Ctrl+V.
 Release modifier keys within half a second or Clippy skips the shortcut.
+On Wayland, Clippy cannot detect a modifier you press after the popup closes.
 
 ## Build and install
 
