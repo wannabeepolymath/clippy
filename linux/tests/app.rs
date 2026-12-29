@@ -5,6 +5,8 @@ use gtk::{
     gio,
     glib::{self, monotonic_time, prelude::ToVariant},
 };
+#[path = "support/delayed.rs"]
+mod delayed;
 #[path = "support/panel.rs"]
 mod panel;
 use panel::*;
@@ -910,7 +912,16 @@ fn paste_to_focused_field() {
         let mut app = s.start(&[]);
         s.copy("selected text");
         app.event("committed");
-        for interrupt in ["copy", "reopen", "foreign", "concealed", "expired"] {
+        let mut unexpected = Vec::new();
+        for interrupt in [
+            "copy",
+            "delayed",
+            "clear",
+            "reopen",
+            "foreign",
+            "concealed",
+            "expired",
+        ] {
             s.popup(&app);
             s.key(if interrupt == "copy" {
                 "Return"
@@ -922,6 +933,8 @@ fn paste_to_focused_field() {
             match interrupt {
                 "copy" => {} // Default Enter must not paste until enabled.
                 "reopen" => s.invoke(&["toggle"]),
+                "delayed" => delayed::offer(s.wayland, true),
+                "clear" => source.clear().unwrap(),
                 "foreign" => s.copy("another clip"),
                 "concealed" => source
                     .set(vec![
@@ -936,21 +949,29 @@ fn paste_to_focused_field() {
                     run("kill", &["-CONT", &pid]);
                 }
             }
-            thread::sleep(Duration::from_millis(400));
-            while glib::MainContext::default().iteration(false) {}
-            assert!(
-                !app.events.try_iter().any(|line| line.ends_with(" pasted")),
-                "{interrupt}"
-            );
-            assert!(
-                received.get().is_none() && entry.text().is_empty(),
-                "{interrupt}"
-            );
+            glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(400)));
+            let sent = app.events.try_iter().any(|line| line.ends_with(" pasted"));
+            if sent || received.get().is_some() || !entry.text().is_empty() {
+                unexpected.push((
+                    interrupt,
+                    sent,
+                    received.take().is_some(),
+                    !entry.text().is_empty(),
+                ));
+                entry.set_text("");
+            }
+            if matches!(interrupt, "clear" | "delayed") {
+                assert_eq!(s.titles(), ["selected text"]);
+            }
             if interrupt == "reopen" {
                 s.invoke(&["toggle"]);
                 app.event("closed");
             }
         }
+        assert!(
+            unexpected.is_empty(),
+            "unexpected paste (case, sent, received, text): {unexpected:?}"
+        );
         assert_eq!(s.titles(), ["another clip", "selected text"]);
         s.invoke(&["quit"]);
         finish(&mut app.child);
@@ -1567,5 +1588,69 @@ fn benchmark_tray_idle() {
         own(bus, true).await;
         click(bus, &name, 4).await;
         finish(&mut app.child);
+    });
+}
+
+#[test]
+fn paused_offer_stays_private_after_resume() {
+    with_panel(async |s, bus, items| {
+        fs::write(s.config(), "ignore_events = true").unwrap();
+        let app = s.start(&[]);
+        let name = registered(items).await;
+        delayed::offer(s.wayland, false);
+        thread::sleep(Duration::from_millis(80));
+        click(bus, &name, 2).await;
+        app.event("applied");
+        thread::sleep(Duration::from_millis(350));
+        assert!(s.titles().is_empty());
+        s.copy("resumed");
+        app.event("committed");
+        assert_eq!(s.titles(), ["resumed"]);
+    });
+}
+
+#[test]
+fn ignored_offers() {
+    desktop(|s| {
+        fs::write(s.config(), "ignored_kinds = ['application/x-private']").unwrap();
+        let app = s.start(&[]);
+        let source = Clipboard::connect(|_| {}).unwrap();
+        for kind in ["application/x-private", "org.nspasteboard.ConcealedType"] {
+            source
+                .set(vec![
+                    (TEXT.into(), b"sample".to_vec()),
+                    (kind.into(), vec![]),
+                ])
+                .unwrap();
+            thread::sleep(Duration::from_millis(180));
+        }
+        assert!(s.titles().is_empty());
+        source.set(vec![(TEXT.into(), b"sample".to_vec())]).unwrap();
+        app.event("committed");
+        assert_eq!(s.titles(), ["sample"]);
+    });
+}
+
+#[test]
+fn unknown_application() {
+    desktop(|s| {
+        for allowlist in [true, false] {
+            fs::write(
+                s.config(),
+                format!("ignored_apps = ['Other']\nignore_all_apps_except_listed = {allowlist}"),
+            )
+            .unwrap();
+            let mut app = s.start(&[]);
+            s.copy("ordinary");
+            if allowlist {
+                thread::sleep(Duration::from_millis(200));
+                assert!(s.titles().is_empty());
+            } else {
+                app.event("committed");
+                assert_eq!(s.titles(), ["ordinary"]);
+            }
+            s.invoke(&["quit"]);
+            finish(&mut app.child);
+        }
     });
 }

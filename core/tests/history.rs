@@ -134,6 +134,18 @@ fn enabled_ignored_and_opaque_offers() -> Result<()> {
 }
 
 #[test]
+fn ignored_offered_names() {
+    let settings = Settings {
+        ignored_kinds: vec!["application/x-private".into(), IMAGE.into()],
+        ..Settings::default()
+    };
+    assert!(settings.ignores_kind("application/x-private"));
+    assert!(settings.ignores_kind("org.nspasteboard.ConcealedType"));
+    assert!(settings.ignores_kind("image/png"));
+    assert!(!settings.ignores_kind(TEXT));
+}
+
+#[test]
 fn application_rules_follow_known_sources_in_both_directions() -> Result<()> {
     for inverted in [false, true] {
         let mut h = History::in_memory(Settings {
@@ -144,7 +156,7 @@ fn application_rules_follow_known_sources_in_both_directions() -> Result<()> {
         for (app, allowed) in [
             (Some("Editor"), inverted),
             (Some("Browser"), !inverted),
-            (None, true),
+            (None, !inverted),
         ] {
             assert_eq!(h.add(vec![plain("sample")], app, 1)?.is_some(), allowed);
         }
