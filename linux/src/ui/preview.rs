@@ -445,10 +445,6 @@ mod tests {
         assert_eq!(display_text(&prose[..2000]), &prose[..2000]);
         assert_eq!(display_text("a\0b\tc"), "a b\tc");
         assert_eq!(display_text(&"step\r\n".repeat(96)), "step\r\n".repeat(96));
-        assert_eq!(
-            display_text(&"é".repeat(257)),
-            format!("{}…", "é".repeat(256))
-        );
         for sep in LINE_BREAKS {
             let normal = format!("{}{}{}", "é".repeat(50), sep, "é".repeat(50));
             assert_eq!(display_text(&normal), normal);
@@ -461,9 +457,25 @@ mod tests {
             "The first day of the summer was beautiful\n".repeat(100_000),
             prose.repeat(5),
         ] {
-            let shown = display_text(&clip);
+            let shown = display_text(&clip).replace('\u{200b}', "");
             assert!(shown.ends_with('…') && shown.chars().count() <= 2049);
             assert!(clip.starts_with(shown.trim_end_matches('…').trim_end()));
         }
+    }
+
+    #[test]
+    fn previews_keep_long_urls_tokens_and_unspaced_paragraphs() {
+        for clip in [
+            format!("https://example.org/{}", "a".repeat(280)),
+            format!("https://example.org/{}", "x".repeat(1480)),
+            "fa6aa2387d".repeat(60),
+            "ab".repeat(1024),
+            "春天到了".repeat(512),
+            "春の河川敷を歩いていると小さな鳥を見つけた。".repeat(55),
+        ] {
+            assert_eq!(display_text(&clip).replace('\u{200b}', ""), clip);
+        }
+        let long = display_text(&"é".repeat(3000)).replace('\u{200b}', "");
+        assert_eq!(long, format!("{}…", "é".repeat(2048)));
     }
 }

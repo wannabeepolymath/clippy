@@ -550,6 +550,66 @@ fn preview_waits_for_rest_and_respects_manual_close() {
 }
 
 #[gtk::test]
+#[ignore = "isolated Xvfb or headless sway with a pointer at 1280x720"]
+fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
+    let app = application();
+    let actions = Log::default();
+    let log = actions.clone();
+    let popup = Popup::new(&app, move |action| log.borrow_mut().push(action));
+    let ui = &popup.0;
+    let x11 = ui.body.display().backend().is_x11();
+    let requests = Rc::new(RefCell::new(vec![]));
+    let received = requests.clone();
+    popup.set_preview_options(false, Duration::ZERO);
+    popup.on_preview_request(move |_, id| received.borrow_mut().push(id));
+    popup.set_rows(vec![], (1..=5).map(row).collect());
+    // The third row is in the middle of a five-row popup.
+    if x11 {
+        assert!(std::env::var("XAUTHORITY").unwrap().contains("/xvfb-run."));
+        run("xdotool mousemove 100 150");
+    } else {
+        assert_eq!(std::env::var("WLR_BACKENDS").unwrap(), "headless");
+        run("swaymsg seat seat0 cursor set 640 360");
+    }
+    popup.show();
+    settle();
+    if x11 {
+        run("xdotool search --onlyvisible --name ^Clippy$ windowfocus");
+    }
+    let check = |id| {
+        let highlighted = ui.row_id(ui.position());
+        if x11 {
+            keys("F4 Return F4");
+        } else {
+            run("wtype -k F4 -k Return -k F4");
+        }
+        let shown = requests.borrow_mut().pop();
+        let activated = actions.borrow_mut().pop();
+        assert_eq!(
+            (highlighted, shown, activated),
+            (Some(id), Some(id), Some(selected(id)))
+        );
+    };
+    check(1);
+    if x11 {
+        run("xdotool mousemove 101 150");
+    } else {
+        run("swaymsg seat seat0 cursor move 1 0");
+    }
+    check(3);
+    if x11 {
+        run("xdotool click 1");
+        assert_eq!(actions.borrow_mut().pop(), Some(selected(3)));
+        run("xdotool mousemove 580 150");
+        keys("Home");
+        run("xdotool search --onlyvisible --name ^Clippy$ windowmove 480 0");
+        check(1);
+    }
+    popup.hide();
+    ui.window.destroy();
+}
+
+#[gtk::test]
 #[ignore = "isolated Xvfb or headless sway"]
 fn preview_fits_display() {
     let app = application();
@@ -569,8 +629,28 @@ fn preview_fits_display() {
         }
     };
     popup.set_preview_options(false, Duration::ZERO);
-    popup.on_preview_request(|popup, id| popup.set_preview(id, preview(&format!("Clip {id}"))));
-    popup.set_rows(vec![], (1..=20).map(row).collect());
+    let requests = Rc::new(RefCell::new(vec![]));
+    let received = requests.clone();
+    popup.on_preview_request(move |popup, id| {
+        received.borrow_mut().push(id);
+        let mut reply = preview(&format!("Clip {id}"));
+        if id == 1 {
+            reply.content = PreviewContent::Image(
+                gdk::MemoryTexture::new(
+                    1,
+                    1,
+                    gdk::MemoryFormat::R8g8b8,
+                    &glib::Bytes::from_static(&[1, 2, 3]),
+                    3,
+                )
+                .upcast(),
+            );
+        }
+        popup.set_preview(id, reply);
+    });
+    let mut rows: Vec<_> = (1..=20).map(row).collect();
+    rows[0].has_image = true;
+    popup.set_rows(vec![], rows);
     if x11 {
         // On small Xvfb displays the pointer starts over a row.
         run("xdotool mousemove 0 0");
@@ -582,7 +662,10 @@ fn preview_fits_display() {
         .unwrap()
         .geometry();
     let centered = (screen.width() - 450) / 2;
-    let x = if x11 && std::env::var_os("CLIPPY_TEST_LEFT").is_some() {
+    let flip = x11 && std::env::var_os("CLIPPY_TEST_FLIP").is_some();
+    let x = if flip {
+        400
+    } else if x11 && std::env::var_os("CLIPPY_TEST_LEFT").is_some() {
         0
     } else {
         centered
@@ -600,6 +683,8 @@ fn preview_fits_display() {
     send("F4");
     settle();
     let pane = descendant::<gtk::Popover>(&ui.window).expect("preview visible");
+    assert_eq!(*requests.borrow(), [1]);
+    assert!(descendant::<gtk::Picture>(&pane).unwrap().is_mapped());
     let surface = pane.surface().and_downcast::<gdk::Popup>().unwrap();
     let (px, py) = (x + surface.position_x(), y + surface.position_y());
     assert!(pane.is_mapped() && px >= 0 && py >= 0);
@@ -615,11 +700,14 @@ fn preview_fits_display() {
     } else {
         centered
     };
-    if room < 206 {
+    if flip {
+        assert!(surface.width() >= 200 && px + surface.width() <= x - 6);
+    } else if room < 206 {
         assert_eq!((px, surface.width()), (x, 450));
         let search = ui.search.compute_bounds(&ui.window).unwrap();
         assert!(py >= y + (search.y() + search.height()) as i32);
         send("Down");
+        assert_eq!(*requests.borrow(), [1, 2]);
         assert_eq!(ui.row_id(ui.position()), Some(2));
         let buf = descendant::<gtk::TextView>(&pane).unwrap().buffer();
         assert_eq!(buf.text(&buf.start_iter(), &buf.end_iter(), true), "Clip 2");
