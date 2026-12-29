@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["core", "linux"]
+# The Linux app needs GTK; keep plain `cargo` commands on macOS to the shared core.
+default-members = ["core"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

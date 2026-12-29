@@ -1,0 +1,976 @@
+use clippy::{
+    clipboard::{Clipboard, Snapshot},
+    paste::{Backend, Keys, Paster},
+    settings::{config, Access, Config, SettingsWindow},
+    shortcut,
+    tray::{Tray, TrayAction},
+    ui::{Action, Popup, Preview, PreviewContent, Row, SelectMode},
+};
+use clippy_core::{without_formatting, Content, History, Item, Result};
+use gtk::{gdk, gdk_pixbuf::PixbufLoader, gio, glib, prelude::*};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, LazyLock,
+    },
+    time::{Duration, Instant},
+};
+
+// The headless benchmark uses the same monotonic clock as GLib. No clip data.
+static TIMING: LazyLock<bool> = LazyLock::new(|| std::env::var_os("CLIPPY_TIMING").is_some());
+
+fn mark(event: &str) {
+    if *TIMING {
+        println!("{} {event}", glib::monotonic_time());
+    }
+}
+
+#[derive(Debug)]
+pub struct ClipboardUnavailable(std::io::Error);
+
+impl std::fmt::Display for ClipboardUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ClipboardUnavailable {}
+
+const DEADLINE: Duration = Duration::from_millis(350);
+enum Paste {
+    Send(usize, u64, Instant, Keys, Option<u32>),
+    Check(std::sync::Weak<()>),
+    Authorize,
+}
+
+pub struct App {
+    pub disconnected: Cell<bool>,
+    history: RefCell<History>,
+    clipboard: Clipboard,
+    generation: Arc<AtomicUsize>,
+    resumed_at: Cell<Option<u64>>,
+    config: RefCell<Config>,
+    preferences: OnceCell<SettingsWindow>,
+    tray: RefCell<Option<Tray>>,
+    shortcut: RefCell<Option<shortcut::Shortcut>>,
+    shortcut_state: RefCell<Option<shortcut::State>>,
+    paste: OnceCell<std::sync::mpsc::Sender<Paste>>,
+    directory: std::path::PathBuf,
+    access: Cell<Access>,
+    waiting: Cell<Option<usize>>,
+    checking: Arc<AtomicBool>,
+    explained: Cell<bool>,
+    popup: Popup,
+    query: RefCell<String>,
+    stale: Cell<bool>,
+    images: async_channel::Sender<(i64, Option<u64>)>,
+    preview_request: Cell<u64>,
+    window: gtk::Window,
+    _resident_lock: std::fs::File,
+}
+
+impl App {
+    pub fn start(application: &gtk::Application) -> Result<Rc<Self>> {
+        let database = config::database()?;
+        // GApplication falls back to local commands when the bus is unavailable.
+        let lock = std::fs::File::open(database.parent().expect("data directory"))?;
+        lock.try_lock().map_err(|e| {
+            format!("Cannot contact the resident over D-Bus or lock its data directory: {e}")
+        })?;
+        let mut config = config::startup()?;
+        if config.history.ignore_all_apps_except_listed || !config.history.ignored_apps.is_empty() {
+            eprintln!("Clippy: Linux cannot identify source apps. App exclusions cannot match and allowlist mode blocks all recording.");
+        }
+        let mut history = History::open(&database, config.history.clone())?;
+        // Load without eviction until we know if an implicit default is safe.
+        if config.history.size == usize::MAX {
+            config.history.size = Config::default().history.size;
+            if history.unpinned().len() <= config.history.size {
+                history.set_settings(config.history.clone())?;
+            }
+        }
+        const MAX_PENDING_COPIES: usize = 4;
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        let (tx, snapshots) = async_channel::bounded(MAX_PENDING_COPIES);
+        let generation = Arc::new(AtomicUsize::new(0));
+        let current = generation.clone();
+        let clipboard = Clipboard::connect(move |snapshot| {
+            if snapshot.concealed || !snapshot.from_clippy {
+                current.fetch_add(1, Ordering::SeqCst);
+            }
+            if !snapshot.concealed && tx.try_send(snapshot).is_err() {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .map_err(ClipboardUnavailable)?;
+        mark("ready");
+        let (images, requests) = async_channel::unbounded();
+        let app = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
+            let weak = weak.clone();
+            let popup = Popup::new(application, move |action| {
+                if let Some(app) = weak.upgrade() {
+                    if app.handle(action).is_err() {
+                        eprintln!("Clippy: could not perform clipboard action");
+                    }
+                }
+            });
+            Self {
+                disconnected: Cell::new(false),
+                history: history.into(),
+                clipboard,
+                generation,
+                resumed_at: Cell::default(),
+                config: config.into(),
+                preferences: OnceCell::new(),
+                tray: RefCell::default(),
+                shortcut: RefCell::default(),
+                shortcut_state: RefCell::default(),
+                paste: OnceCell::new(),
+                directory: database.parent().unwrap().to_owned(),
+                access: Cell::new(Access::Native),
+                waiting: Cell::default(),
+                checking: Arc::default(),
+                explained: Cell::new(false),
+                popup,
+                query: RefCell::default(),
+                stale: Cell::new(true),
+                images,
+                preview_request: Cell::default(),
+                window: application
+                    .windows()
+                    .into_iter()
+                    .find(|w| w.is::<gtk::ApplicationWindow>())
+                    .expect("popup window"),
+                _resident_lock: lock,
+            }
+        });
+        app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
+        app.configure();
+        if Paster::saved_permission(&app.directory) {
+            app.authorize();
+        }
+        let weak = Rc::downgrade(&app);
+        app.popup.on_preview_request(move |_, id| {
+            if let Some(app) = weak.upgrade() {
+                app.request_preview(id);
+            }
+        });
+        let weak = Rc::downgrade(&app);
+        glib::spawn_future_local(async move {
+            while let Ok(snapshot) = snapshots.recv().await {
+                let Some(app) = weak.upgrade() else { break };
+                let batch = std::iter::once(snapshot)
+                    .chain(std::iter::from_fn(|| snapshots.try_recv().ok()));
+                for copy in batch.take(MAX_PENDING_COPIES) {
+                    if app.record(copy).is_err() {
+                        eprintln!("Clippy: cannot save clipboard entry");
+                    }
+                    let lost = DROPPED.swap(0, Ordering::Relaxed);
+                    if lost > 0 {
+                        eprintln!("Clippy: dropped {lost} clipboard changes while busy");
+                    }
+                }
+                // Even a rejected copy may have evicted a newly unpinned entry.
+                app.changed();
+                if !snapshots.is_empty() {
+                    drop(app);
+                    glib::timeout_future(std::time::Duration::ZERO).await;
+                }
+            }
+            // Only the clipboard worker holds a sender. Losing it while still
+            // resident means we can no longer record or serve selections.
+            if let Some(app) = weak.upgrade() {
+                app.disconnected.set(true);
+                app.window.application().unwrap().quit();
+            }
+        });
+        app.load_images(requests);
+        if app.config.borrow().linux.global_shortcut {
+            app.set_shortcut(true);
+        }
+        Ok(app)
+    }
+
+    // ponytail: A large blob read blocks GTK for its duration. Move reads to
+    // a second, read-only SQLite connection owned by the decoder thread if needed.
+    fn contents(&self, id: i64) -> Result<Vec<Content>> {
+        self.history.borrow().contents(id)
+    }
+
+    fn record(&self, snapshot: Snapshot) -> Result<()> {
+        if !snapshot.from_clippy
+            && self
+                .resumed_at
+                .get()
+                .is_some_and(|at| snapshot.change <= at)
+        {
+            return Ok(());
+        }
+        let mut history = self.history.borrow_mut();
+        // A one-copy pause belongs to the next external clipboard change.
+        if snapshot.from_clippy && history.settings().ignore_events {
+            return Ok(());
+        }
+        if snapshot
+            .offered
+            .iter()
+            .any(|name| history.settings().ignores_kind(name))
+        {
+            return Ok(());
+        }
+        // Include our own writes so selecting an old entry moves it to the top.
+        let contents = snapshot
+            .contents
+            .into_iter()
+            .map(|(kind, data)| Content { kind, data })
+            .collect();
+        let once = history.settings().ignore_only_next_event;
+        let added = history.add(contents, None, glib::real_time() / 1000)?;
+        if once && !history.settings().ignore_only_next_event {
+            // The one-shot pause ends at this offer, even if another is queued.
+            self.resumed_at.set(Some(snapshot.change));
+            drop(history);
+            let mut config = self.config.borrow_mut();
+            config.history.ignore_events = false;
+            config.history.ignore_only_next_event = false;
+            drop(config);
+            if config::reset_pause().is_err() {
+                eprintln!("Clippy: could not reset recording pause");
+            }
+            if let Some(window) = self.preferences.get() {
+                window.resume_recording();
+            }
+            mark("applied");
+        }
+        if let Some(id) = added {
+            mark("committed");
+            if self.popup.preview_id() == Some(id) {
+                self.request_preview(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn show(&self, toggle: bool) {
+        // GtkAlertDialog owns the modal surface until its response arrives.
+        if let Some(dialog) = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.is_modal() && w.transient_for().as_ref() == Some(&self.window))
+        {
+            dialog.present();
+            mark("confirmation");
+            return;
+        }
+        if toggle && self.popup.is_visible() {
+            self.popup.hide();
+            return;
+        }
+        self.waiting.set(None);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if !self.query.take().is_empty() || self.stale.get() {
+            self.refresh();
+        }
+        self.popup.show();
+        mark("present");
+        self.after_paint("paint");
+    }
+
+    fn after_paint(&self, event: &'static str) {
+        if *TIMING {
+            if let Some(clock) = self.window.frame_clock() {
+                let handler = Rc::new(Cell::new(None));
+                let id = clock.connect_after_paint(glib::clone!(
+                    #[strong]
+                    handler,
+                    move |clock| {
+                        mark(event);
+                        if let Some(id) = handler.take() {
+                            clock.disconnect(id);
+                        }
+                    }
+                ));
+                handler.set(Some(id));
+            }
+        }
+    }
+
+    fn changed(&self) {
+        if self.popup.is_visible() {
+            self.refresh();
+        } else {
+            self.stale.set(true);
+        }
+    }
+
+    fn refresh(&self) {
+        let (pins, clips) = rows(&self.history.borrow(), &self.query.borrow());
+        self.popup.set_rows(pins, clips);
+        self.stale.set(false);
+        mark("rows");
+    }
+
+    fn handle(self: &Rc<Self>, action: Action) -> Result<()> {
+        match action {
+            Action::Query(query) => {
+                if query != *self.query.borrow() {
+                    mark("query");
+                    self.query.replace(query);
+                    self.refresh();
+                }
+            }
+            Action::Select { .. } if self.waiting.get().is_some() => {}
+            Action::Select { id, mode } => {
+                let start = Instant::now();
+                let ticket = self
+                    .generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
+                let settings = &self.config.borrow().linux;
+                let paste = matches!(mode, SelectMode::Paste | SelectMode::PasteWithoutFormatting)
+                    || (mode == SelectMode::Default && settings.paste_by_default);
+                if paste {
+                    mark("paste-request");
+                }
+                let mut contents = self.contents(id)?;
+                if contents.is_empty() {
+                    self.refresh();
+                    return Ok(());
+                }
+                if settings.remove_formatting_by_default
+                    || mode == SelectMode::PasteWithoutFormatting
+                {
+                    contents = without_formatting(contents);
+                }
+                let change = self
+                    .clipboard
+                    .set_and_track(contents.into_iter().map(|c| (c.kind, c.data)).collect())?;
+                if paste {
+                    let keys = if settings.paste_with_shift {
+                        Keys::CtrlShiftV
+                    } else {
+                        Keys::CtrlV
+                    };
+                    self.paste(ticket, change, start, keys, Paster::connect);
+                } else {
+                    self.popup.hide();
+                }
+            }
+            Action::Delete(id) => {
+                self.history.borrow_mut().delete(id)?;
+                self.refresh();
+            }
+            Action::TogglePin(id) => {
+                self.history.borrow_mut().toggle_pin(id)?;
+                self.refresh();
+            }
+            Action::Clear | Action::ClearAll => self.confirm_clear(action == Action::ClearAll),
+            Action::Preferences => {
+                self.popup.hide();
+                self.preferences().present();
+                mark("preferences");
+            }
+            Action::About => {
+                self.popup.hide();
+                gtk::AboutDialog::builder()
+                    .program_name("Clippy")
+                    .logo_icon_name("io.github.wannabeepolymath.Clippy")
+                    .version(env!("CARGO_PKG_VERSION"))
+                    .website("https://clippy-olive.vercel.app")
+                    .build()
+                    .present();
+            }
+            Action::Quit => {
+                if let Some(app) = gio::Application::default() {
+                    app.quit();
+                }
+            }
+            Action::Closed => {
+                self.waiting.set(None);
+                mark("closed");
+            }
+            Action::NeedThumbnail(id) => self.images.try_send((id, None))?,
+        }
+        Ok(())
+    }
+
+    fn preferences(self: &Rc<Self>) -> &SettingsWindow {
+        self.preferences.get_or_init(|| {
+            let weak = Rc::downgrade(self);
+            let (_, reason) = config::read_with_reason();
+            let window = SettingsWindow::new(
+                &self.window.application().unwrap(),
+                self.config.borrow().clone(),
+                reason,
+                move |config| {
+                    let Some(app) = weak.upgrade() else { return };
+                    let mut settings = config.history.clone();
+                    // An unrelated edit must not turn an unreadable size into 200.
+                    let mut history = app.history.borrow_mut();
+                    if settings.size == app.config.borrow().history.size {
+                        settings.size = history.settings().size;
+                    }
+                    let resuming = history.settings().ignore_events && !settings.ignore_events;
+                    let failed = history.set_settings(settings).is_err();
+                    if failed {
+                        eprintln!("Clippy: could not update clipboard history settings");
+                    }
+                    if resuming {
+                        app.resumed_at.set(Some(app.clipboard.changes.current()));
+                    }
+                    drop(history);
+                    let previous = app.config.replace(config.clone());
+                    if previous.linux.global_shortcut != config.linux.global_shortcut {
+                        app.set_shortcut(config.linux.global_shortcut);
+                    }
+                    if previous.linux.show_tray_icon != config.linux.show_tray_icon {
+                        app.set_tray_visible(config.linux.show_tray_icon);
+                    }
+                    if let Some(window) = app.preferences.get() {
+                        app.history_notice(window, failed);
+                    }
+                    app.configure();
+                    app.changed();
+                    mark("applied");
+                },
+            );
+            let weak = Rc::downgrade(self);
+            let owner = weak.clone();
+            window.on_access(
+                move || {
+                    if let Some(app) = owner.upgrade() {
+                        app.authorize();
+                    }
+                },
+                move |opening, mapped| {
+                    let Some(app) = weak.upgrade() else { return };
+                    let access = app.access.get();
+                    if access != Access::Pending
+                        && (opening || access == Access::Allowed)
+                        && !app.checking.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = app.worker(Paster::connect).send(Paste::Check(mapped));
+                    }
+                },
+            );
+            window.paste_access(self.access.get());
+            window.shortcut_state(self.shortcut_state.borrow().as_ref());
+            self.history_notice(&window, false);
+            window
+        })
+    }
+
+    fn history_notice(&self, window: &SettingsWindow, failed: bool) {
+        let size = self.history.borrow().settings().size;
+        if failed || (size != usize::MAX && size != self.config.borrow().history.size) {
+            window.history_error();
+            mark("history-error");
+        } else if size == usize::MAX {
+            window.protected_history();
+            mark("history-protected");
+        }
+    }
+
+    fn set_shortcut(self: &Rc<Self>, enabled: bool) {
+        self.shortcut.take();
+        self.shortcut_state.take();
+        if let Some(window) = self.preferences.get() {
+            window.shortcut_state(None);
+        }
+        if enabled {
+            let weak = Rc::downgrade(self);
+            let target = weak.clone();
+            self.shortcut.replace(Some(shortcut::bind(
+                move |state| {
+                    if let Some(app) = weak.upgrade() {
+                        app.shortcut_changed(state);
+                    }
+                },
+                move |token| {
+                    if let Some(app) = target.upgrade() {
+                        if let Some(token) = token.filter(|_| !app.popup.is_visible()) {
+                            app.window.set_startup_id(&token);
+                        }
+                        app.show(true);
+                    }
+                },
+            )));
+        }
+    }
+
+    fn shortcut_changed(&self, state: shortcut::State) {
+        if matches!(state, shortcut::State::Refused) {
+            if let Some(window) = self.preferences.get() {
+                window.disable_shortcut();
+            } else {
+                let mut config = self.config.borrow_mut();
+                config.linux.global_shortcut = false;
+                if config::save(&config).is_err() {
+                    eprintln!("Clippy: could not save preferences");
+                }
+            }
+        }
+        if let Some(window) = self.preferences.get() {
+            window.shortcut_state(Some(&state));
+        }
+        self.shortcut_state.replace(Some(state));
+    }
+
+    fn set_tray_visible(self: &Rc<Self>, visible: bool) {
+        if !visible {
+            self.tray.take();
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        match Tray::new(move |action| {
+            let Some(app) = weak.upgrade() else { return };
+            match action {
+                TrayAction::Toggle => app.show(true),
+                TrayAction::PauseChanged(paused) => app.preferences().set_paused(paused),
+                TrayAction::Preferences => {
+                    let _ = app.handle(Action::Preferences);
+                }
+                TrayAction::Quit => {
+                    let _ = app.handle(Action::Quit);
+                }
+            }
+        }) {
+            Ok(tray) => *self.tray.borrow_mut() = Some(tray),
+            Err(_) => eprintln!("Clippy: tray icon unavailable"),
+        }
+    }
+
+    fn configure(&self) {
+        let config = self.config.borrow();
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            // Match the persistent Pause recording switch. A one-copy pause
+            // leaves both it and the tray unchecked, even before consumption.
+            tray.set_paused(config.history.ignore_events && !config.history.ignore_only_next_event);
+        }
+        self.popup.set_pins_position(config.history.pin_to);
+        self.popup.set_preview_options(
+            config.linux.preview_automatic,
+            Duration::from_millis(config.linux.preview_delay_ms.into()),
+        );
+    }
+
+    fn paste(
+        self: &Rc<Self>,
+        ticket: usize,
+        change: u64,
+        start: Instant,
+        keys: Keys,
+        connect: impl Fn() -> std::io::Result<Paster> + Send + 'static,
+    ) {
+        let access = self.access.get();
+        if access == Access::Pending {
+            self.popup.hide();
+            return;
+        }
+        let code = if access == Access::Allowed {
+            self.waiting.set(Some(ticket));
+            self.popup.paste_keycode()
+        } else {
+            self.popup.hide();
+            None
+        };
+        let sender = self.worker(connect).clone();
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let mut start = start;
+            if access == Access::Allowed {
+                use gdk::ModifierType as M;
+                let keyboard = WidgetExt::display(&app.window)
+                    .default_seat()
+                    .and_then(|s| s.keyboard());
+                let limit = Instant::now() + Duration::from_millis(500);
+                loop {
+                    if app.waiting.get() != Some(ticket) {
+                        return;
+                    }
+                    if app.generation.load(Ordering::SeqCst) != ticket || Instant::now() >= limit {
+                        app.popup.hide();
+                        return;
+                    }
+                    if keyboard.as_ref().is_some_and(|k| {
+                        !k.modifier_state()
+                            .intersects(M::ALT_MASK | M::SUPER_MASK | M::SHIFT_MASK)
+                    }) {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(8)).await;
+                }
+                app.popup.hide();
+                start = Instant::now();
+            }
+            drop(app);
+            // Give the compositor time to restore keyboard focus.
+            glib::timeout_future(Duration::from_millis(80)).await;
+            let _ = sender.send(Paste::Send(ticket, change, start, keys, code));
+        });
+    }
+
+    fn authorize(self: &Rc<Self>) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.access.set(Access::Pending);
+        if let Some(prefs) = self.preferences.get() {
+            prefs.paste_access(Access::Pending);
+        }
+        let _ = self.worker(Paster::connect).send(Paste::Authorize);
+    }
+
+    fn explain(self: &Rc<Self>) {
+        if self.explained.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        gtk::AlertDialog::builder()
+            .message("Clip copied")
+            .detail("Paste with Ctrl+V this time. Your desktop will ask whether to allow remote control of the keyboard. Clippy uses this access only to send the paste shortcut.")
+            .buttons(["Not now", "Continue"]).cancel_button(0).default_button(0).build()
+            .choose(Some(&self.window), gio::Cancellable::NONE, move |answer| {
+                if let (Ok(1), Some(app)) = (answer, weak.upgrade()) { app.authorize(); }
+            });
+    }
+
+    fn worker(
+        self: &Rc<Self>,
+        connect: impl Fn() -> std::io::Result<Paster> + Send + 'static,
+    ) -> &std::sync::mpsc::Sender<Paste> {
+        self.paste.get_or_init(|| {
+            let (sender, requests) = std::sync::mpsc::channel();
+            let (tx, replies) = async_channel::unbounded::<(Access, bool, bool)>();
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                while let Ok((access, prompt, finished)) = replies.recv().await {
+                    let Some(app) = weak.upgrade() else { break };
+                    if app.access.get() == Access::Pending && !finished {
+                        continue;
+                    }
+                    if app.access.replace(access) != access {
+                        if access == Access::Allowed {
+                            app.explained.set(false);
+                        }
+                        if let Some(prefs) = app.preferences.get() {
+                            prefs.paste_access(access);
+                        }
+                    }
+                    if prompt {
+                        app.explain();
+                    }
+                }
+            });
+            let current = self.generation.clone();
+            let changes = self.clipboard.changes.clone();
+            let directory = self.directory.clone();
+            let checking = self.checking.clone();
+            std::thread::spawn(move || {
+                let mut keyboard = None;
+                let mut warned = false;
+                for request in requests {
+                    let stale = || match request {
+                        Paste::Send(ticket, change, start, ..) => {
+                            changes.current() != change
+                                || current.load(Ordering::SeqCst) != ticket
+                                || start.elapsed() >= DEADLINE
+                        }
+                        _ => false,
+                    };
+                    if stale() {
+                        continue;
+                    }
+                    if let Paste::Check(mapped) = &request {
+                        if mapped.upgrade().is_none() {
+                            checking.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                    }
+                    let grant = matches!(request, Paste::Authorize);
+                    if keyboard.is_none() {
+                        keyboard = connect().ok();
+                    }
+                    if matches!(request, Paste::Check(_)) {
+                        checking.store(false, Ordering::SeqCst);
+                    }
+                    let Some(paster) = &mut keyboard else {
+                        let _ = tx.try_send((Access::Unavailable, false, grant));
+                        if !warned && matches!(request, Paste::Send(..)) {
+                            eprintln!(
+                                "Clippy: Automatic paste unavailable. Paste manually instead."
+                            );
+                            warned = true;
+                        }
+                        continue;
+                    };
+                    if grant {
+                        let _ = glib::MainContext::new().block_on(paster.authorize(&directory));
+                    }
+                    if stale() {
+                        continue;
+                    }
+                    let mut prompt = false;
+                    if let Paste::Send(_, _, _, keys, code) = request {
+                        if paster.needs_authorization() {
+                            prompt = true;
+                        } else if paster.paste_checked(keys, code, &|| !stale()).is_ok() {
+                            mark("pasted");
+                        } else if !stale() {
+                            eprintln!("Clippy: could not send paste shortcut");
+                            if paster.backend() != Backend::RemoteDesktop {
+                                keyboard = None;
+                                continue;
+                            }
+                        }
+                    }
+                    let access = match paster.backend() {
+                        Backend::RemoteDesktop if paster.needs_authorization() => Access::Denied,
+                        Backend::RemoteDesktop => Access::Allowed,
+                        _ => Access::Native,
+                    };
+                    let _ = tx.try_send((access, prompt, grant));
+                }
+            });
+            sender
+        })
+    }
+
+    fn confirm_clear(self: &Rc<Self>, all: bool) {
+        // Release layer-shell's exclusive keyboard focus before opening a dialog.
+        self.popup.hide();
+        let message = if all {
+            "Clear all clips, including pins?"
+        } else {
+            "Clear unpinned clips?"
+        };
+        let dialog = gtk::AlertDialog::builder()
+            .message(message)
+            .detail("This cannot be undone.")
+            .buttons(["Cancel", "Clear"])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        let weak = Rc::downgrade(self);
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
+            if let (Ok(1), Some(app)) = (result, weak.upgrade()) {
+                if app.clear(all, Clipboard::clear).is_err() {
+                    eprintln!("Clippy: cannot clear history or system clipboard");
+                }
+            }
+        });
+    }
+
+    fn clear(&self, all: bool, clear_system: fn(&Clipboard) -> std::io::Result<()>) -> Result<()> {
+        if all {
+            self.history.borrow_mut().clear_all()?;
+        } else {
+            self.history.borrow_mut().clear()?;
+        }
+        self.changed();
+        if self.config.borrow().linux.clear_system_clipboard {
+            clear_system(&self.clipboard)?;
+        }
+        Ok(())
+    }
+
+    // Reopening the same clip must not revive work from the previous pane.
+    fn request_preview(&self, id: i64) {
+        mark("preview-request");
+        let request = self.preview_request.get().wrapping_add(1);
+        self.preview_request.set(request);
+        let _ = self.images.try_send((id, Some(request)));
+    }
+
+    fn load_images(self: &Rc<Self>, requests: async_channel::Receiver<(i64, Option<u64>)>) {
+        let weak = Rc::downgrade(self);
+        // Queue IDs only. Previews and thumbnails share one serial decoder.
+        glib::spawn_future_local(async move {
+            let mut cache = VecDeque::<((i64, i32), gdk::Texture)>::new();
+            while let Ok((id, request)) = requests.recv().await {
+                let Some(app) = weak.upgrade() else { break };
+                let preview = request.is_some();
+                let stale = || {
+                    app.popup.preview_id() != Some(id) || request != Some(app.preview_request.get())
+                };
+                if preview && stale() {
+                    continue;
+                }
+                if !app.popup.is_visible() {
+                    // Rebind on show so rows marked requested can ask again.
+                    app.stale.set(true);
+                    continue;
+                }
+                let height = if preview {
+                    1024
+                } else {
+                    clippy::ui::THUMBNAIL_SIZE * app.window.scale_factor()
+                };
+                if let Some((_, texture)) = cache.iter().find(|(key, _)| *key == (id, height)) {
+                    app.popup.set_thumbnail(id, texture);
+                    continue;
+                }
+                let data = app.contents(id).unwrap_or_default();
+                let content =
+                    if let Some(image) = data.iter().position(|c| c.kind.starts_with("image/")) {
+                        if preview {
+                            mark("preview-decoding");
+                        }
+                        decode(data.into_iter().nth(image).unwrap(), height)
+                            .await
+                            .map(PreviewContent::Image)
+                    } else {
+                        data.into_iter()
+                            .find(|c| {
+                                matches!(c.kind.as_str(), clippy_core::TEXT | clippy_core::URI_LIST)
+                            })
+                            .and_then(|c| preview_text(c.data))
+                            .map(PreviewContent::Text)
+                    };
+                if preview {
+                    if stale() {
+                        continue;
+                    }
+                    let history = app.history.borrow();
+                    let item = history
+                        .pinned()
+                        .iter()
+                        .chain(history.unpinned())
+                        .find(|i| i.id == id);
+                    match &content {
+                        Some(PreviewContent::Text(_)) => mark("preview-text"),
+                        Some(PreviewContent::Image(_)) => mark("preview-image"),
+                        _ => {}
+                    }
+                    let preview = Preview {
+                        content: content.unwrap_or_else(unavailable_preview),
+                        application: item.and_then(|i| i.application.clone()),
+                        first_copied_at: item.map_or(i64::MAX, |i| i.first_copied_at),
+                        last_copied_at: item.map_or(i64::MAX, |i| i.last_copied_at),
+                        number_of_copies: item.map_or(0, |i| i.number_of_copies),
+                    };
+                    if *TIMING {
+                        mark(&format!("preview-copies {}", preview.number_of_copies));
+                    }
+                    app.popup.set_preview(id, preview);
+                    app.after_paint("preview-painted");
+                } else if let Some(PreviewContent::Image(texture)) = content {
+                    app.popup.set_thumbnail(id, &texture);
+                    mark("thumbnail");
+                    cache.push_front(((id, height), texture));
+                    cache.truncate(32);
+                }
+            }
+        });
+    }
+}
+
+// A deleted entry or an image that cannot be decoded.
+fn unavailable_preview() -> PreviewContent {
+    mark("preview-unavailable");
+    PreviewContent::Unavailable
+}
+
+async fn decode(image: Content, height: i32) -> Option<gdk::Texture> {
+    let (w, h, format, bytes, stride) = gio::spawn_blocking(move || {
+        // About 96 MiB of transient RGBA at the limit, one decode at a time.
+        const MAX_SOURCE_PIXELS: i64 = 24_000_000;
+        let loader = PixbufLoader::new();
+        let allowed = Rc::new(Cell::new(false));
+        let accept = allowed.clone();
+        loader.connect_size_prepared(move |loader, w, h| {
+            if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_SOURCE_PIXELS {
+                loader.set_size(0, 0);
+                return;
+            }
+            accept.set(true);
+            let ratio = f64::from(height) / f64::from(w.max(h));
+            let scale = |n: i32| ((f64::from(n) * ratio).round() as i32).max(1);
+            loader.set_size(scale(w), scale(h));
+        });
+        let written = loader.write(&image.data);
+        written.and(loader.close()).ok()?;
+        if !allowed.get() {
+            return None;
+        }
+        let pixels = loader.pixbuf()?;
+        let format = if pixels.has_alpha() {
+            gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gdk::MemoryFormat::R8g8b8
+        };
+        Some((
+            pixels.width(),
+            pixels.height(),
+            format,
+            pixels.read_pixel_bytes(),
+            pixels.rowstride() as usize,
+        ))
+    })
+    .await
+    .ok()??;
+    Some(gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast())
+}
+
+fn rows(history: &History, query: &str) -> (Vec<Row>, Vec<Row>) {
+    let row = |item: &Item, ranges| Row {
+        id: item.id,
+        title: item.title.clone(),
+        pin: item.pin.clone(),
+        has_image: item.has_image(),
+        ranges,
+    };
+    if query.is_empty() {
+        let section = |items: &[Item]| items.iter().map(|i| row(i, vec![])).collect();
+        return (section(history.pinned()), section(history.unpinned()));
+    }
+    let items: HashMap<_, _> = history
+        .pinned()
+        .iter()
+        .chain(history.unpinned())
+        .map(|i| (i.id, i))
+        .collect();
+    history
+        .search(query)
+        .into_iter()
+        .map(|hit| row(items[&hit.id], hit.ranges))
+        .partition(|item| item.pin.is_some())
+}
+
+#[cfg(test)]
+#[gtk::test]
+#[ignore = "headless desktop and fresh XDG directories"]
+fn failed_clipboard_clear_invalidates_rows() {
+    assert!(glib::user_data_dir().starts_with(std::env::temp_dir()));
+    let gtk = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+    gtk.register(gio::Cancellable::NONE).unwrap();
+    let app = App::start(&gtk).unwrap();
+    app.config.borrow_mut().linux.clear_system_clipboard = true;
+    app.stale.set(false);
+    let result = app.clear(false, |_| Err(std::io::Error::other("injected failure")));
+    assert!(result.is_err());
+    assert!(app.stale.get());
+}
+
+fn preview_text(mut data: Vec<u8>) -> Option<String> {
+    data.truncate(1024 * 1024);
+    if let Err(e) = std::str::from_utf8(&data) {
+        if e.error_len().is_some() {
+            return None;
+        }
+        data.truncate(e.valid_up_to());
+    }
+    String::from_utf8(data).ok()
+}
+
+#[test]
+fn text_preview_stops_before_a_split_character() {
+    let prefix = "a".repeat(1024 * 1024 - 1);
+    assert!(preview_text(format!("{prefix}🚲").into_bytes()) == Some(prefix));
+    assert_eq!(preview_text("hello 🚲".into()), Some("hello 🚲".into()));
+}
+
+#[cfg(test)]
+#[path = "../tests/support/popup.rs"]
+mod popup;

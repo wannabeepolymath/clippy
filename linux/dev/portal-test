@@ -1,0 +1,88 @@
+#!/usr/bin/python3
+"""Inside clippy-linux-desktops: portal-test gnome|kde [fresh Dvorak sessions|layouts]."""
+import json, os, pathlib, subprocess, sys, time
+
+desktop = sys.argv[1]
+if len(sys.argv) < 4:
+    assert desktop in ("gnome", "kde")
+    if sys.argv[2:] == ["layouts"]:
+        os.environ["CLIPPY_TEST_MATRIX"] = "1"
+        sys.argv[2] = "0"
+    os.environ.update(QT_QPA_PLATFORM="wayland", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1",
+                      QT_QUICK_BACKEND="software", GDK_BACKEND="wayland")
+    out = subprocess.check_output(["cargo", "test", "--locked", "-p", "clippy", "--test",
+                                   "paste", "--no-run", "--message-format=json"])
+    exe = next(m["executable"] for m in map(json.loads, out.splitlines())
+               if m.get("executable") and m["target"]["name"] == "paste")
+    for i in range(1 + int(sys.argv[2] if len(sys.argv) > 2 else 1)):
+        layout = "dvorak" if i else "us"
+        os.environ["CLIPPY_TEST_PORTAL_LAYOUT"] = layout
+        if desktop == "kde":
+            f = pathlib.Path.home() / ".config/kxkbrc"
+            f.parent.mkdir(exist_ok=True)
+            f.write_text("[Layout]\nUse=true\nLayoutList=us\nVariantList=" + ("dvorak" if i else "") + "\n")
+        print(desktop, layout, i, flush=True)
+        subprocess.run(["linux/dev/headless", desktop, "timeout", "30", __file__, desktop, exe, layout], check=True)
+    sys.exit()
+
+if desktop == "gnome":
+    import dbus
+    bus = dbus.SessionBus()
+    name = "org.gnome.Mutter.RemoteDesktop"
+    session = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name).CreateSession()
+    remote = dbus.Interface(bus.get_object(name, session), name + ".Session")
+    remote.Start()
+    def keys(*codes):
+        for code in codes:
+            for state in (True, False):
+                remote.NotifyKeyboardKeycode(code, state)
+            time.sleep(.15)
+    variant = "us+dvorak" if sys.argv[3] == "dvorak" else "us"
+    subprocess.run(["gsettings", "set", "org.gnome.desktop.input-sources", "sources", f"[('xkb','{variant}')]"], check=True)
+else:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    def share(obj):
+        if obj.get_role_name() == "button" and obj.get_name() == "Share":
+            return obj.get_action_iface().do_action(0)
+        return any(share(obj.get_child_at_index(i)) for i in range(obj.get_child_count()))
+
+for restored in (False, True):
+    if desktop == "gnome":
+        time.sleep(.6)
+        keys(1)  # Leave the overview.
+    proc = subprocess.Popen([sys.argv[2], "--exact", "focused_entry", "--test-threads=1"])
+    if not restored:
+        time.sleep(1.5)
+        if desktop == "gnome":
+            keys(15, 57, 15, 15, 28)  # Allow Remote Interaction, then Share.
+        else:
+            assert share(Atspi.get_desktop(0))
+    assert proc.wait(timeout=9) == 0
+
+if os.getenv("CLIPPY_TEST_MATRIX"):
+    import dbus
+    bus = dbus.SessionBus()
+    for layout in ("us", "dvorak", "de", "fr", "us,ru", "ru-active", "ru"):
+        print(desktop, "keycode", layout, flush=True)
+        names = "us+dvorak" if layout == "dvorak" else layout
+        if layout == "ru-active":
+            if desktop == "gnome":
+                for code, state in [(125, True), (57, True), (57, False), (125, False)]:
+                    remote.NotifyKeyboardKeycode(code, state)
+                    time.sleep(.08)
+            else:
+                dbus.Interface(bus.get_object("org.kde.keyboard", "/Layouts"), "org.kde.KeyboardLayouts").setLayout(1)
+        elif desktop == "gnome":
+            sources = [("xkb", name) for name in names.split(",")]
+            subprocess.run(["gsettings", "set", "org.gnome.desktop.input-sources", "sources", str(sources)], check=True)
+        else:
+            variant = "dvorak" if layout == "dvorak" else ""
+            f = pathlib.Path.home() / ".config/kxkbrc"
+            f.write_text(f"[Layout]\nUse=true\nLayoutList={names.split('+')[0]}\nVariantList={variant}\n")
+            bus.send_message(dbus.lowlevel.SignalMessage("/Layouts", "org.kde.keyboard", "reloadConfig"))
+            bus.flush()
+        time.sleep(.7)
+        subprocess.run([sys.argv[2], "--exact", "focused_entry", "--test-threads=1"], timeout=9, check=True,
+                       env=dict(os.environ, CLIPPY_TEST_PORTAL_LAYOUT=layout, CLIPPY_TEST_KEYCODE="1"))
