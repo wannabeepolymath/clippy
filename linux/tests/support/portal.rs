@@ -773,18 +773,14 @@ fn application_portal(checked: bool) {
         key("Escape");
         wait("Preferences hidden", || !visible("Clippy Preferences"));
     };
-    let check_chord = |mouse: bool| {
+    let check_chord = || {
         wait("complete shortcut", || state().keys.len() >= 4);
         let ctrl = 0xffe3;
-        let v = if mouse { 118 } else { 47 };
+        let v = 47; // evdev KEY_V
         let mut f = state();
         assert!(std::mem::take(&mut f.keys) == [(ctrl, 1), (v, 1), (v, 0), (ctrl, 0)]);
         let calls = std::mem::take(&mut f.keycode_calls);
-        assert!(if mouse {
-            calls.is_empty()
-        } else {
-            calls == [2, 3]
-        });
+        assert_eq!(calls, [2, 3]);
     };
     if checked {
         state().available = true;
@@ -826,7 +822,7 @@ fn application_portal(checked: bool) {
             };
             paste();
             if case == "wanted" {
-                check_chord(false);
+                check_chord();
                 continue;
             }
             if case != "expired" {
@@ -857,6 +853,7 @@ fn application_portal(checked: bool) {
         }
         state().fault = "";
         show();
+        // No keyboard event since show. Both V events should still use a keycode.
         let click = [
             "getwindowfocus",
             "mousemove",
@@ -868,7 +865,7 @@ fn application_portal(checked: bool) {
             "1",
         ];
         run("xdotool", &click);
-        check_chord(true);
+        check_chord();
         quit(app);
         fs::remove_file(socket).unwrap();
         return;
@@ -976,7 +973,7 @@ fn application_portal(checked: bool) {
     pause(150);
     assert!(state().keys.is_empty());
     run("xdotool", &["keyup", "Alt_L"]);
-    check_chord(false);
+    check_chord();
     show();
     run("xdotool", &["keydown", "Alt_L", "key", "Return"]);
     let requested = event("paste-request");
@@ -1000,7 +997,7 @@ fn application_portal(checked: bool) {
     let requested = event("paste-request");
     let elapsed = event("pasted") - requested;
     assert!(elapsed < 300_000, "ordinary paste took {elapsed} µs");
-    check_chord(false);
+    check_chord();
     preferences();
     ui("see", "Keyboard access allowed");
     let f = state();
@@ -1015,7 +1012,7 @@ fn application_portal(checked: bool) {
     close();
     assert!(state().keys.is_empty());
     paste();
-    check_chord(false);
+    check_chord();
     quit(app);
     fs::remove_file(socket).unwrap();
 }
