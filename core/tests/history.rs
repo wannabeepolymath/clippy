@@ -703,7 +703,10 @@ fn custom_ignores_keep_private_markers() -> Result<()> {
     let mut kept = 0;
     for kind in [
         "app/custom",
+        "Pasteboard generator type",
         "com.agilebits.onepassword",
+        "com.typeit4me.clipping",
+        "de.petermaurer.TransientPasteboardType",
         "net.antelle.keeweb",
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
