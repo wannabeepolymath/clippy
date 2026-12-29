@@ -1727,7 +1727,7 @@ fn selecting_history_preserves_one_copy_pause() {
             "ignore_events = true\nignore_only_next_event = true",
         )
         .unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         s.popup(&app);
         s.key("Down");
         s.enter();
@@ -1805,14 +1805,14 @@ fn startup_protects_oversized_limits_and_applies_valid_limits() {
     desktop(|s| {
         seed(s, 60);
         fs::write(s.config(), "size = 50").unwrap();
-        let _app = s.start(&[]);
+        let _app = s.start(&["--background"]);
         assert_eq!(s.history().unpinned().len(), 50);
     });
     desktop(|s| {
         seed(s, 10_001);
         for setting in ["", "size = 9223372036854775808"] {
             fs::write(s.config(), setting).unwrap();
-            let mut app = s.start(&[]);
+            let mut app = s.start(&["--background"]);
             assert_eq!(s.history().unpinned().len(), 10_001);
             s.invoke(&["quit"]);
             finish(&mut app.child);
