@@ -538,11 +538,11 @@ fn no_bus_cannot_start_another_recorder_or_fake_quit() {
         s.focus();
         s.key("Escape");
         app.event("closed");
-        for action in ["toggle", "quit"] {
+        for action in [None, Some("toggle"), Some("quit")] {
             let mut cmd = Command::new("timeout");
             offline(&mut cmd);
-            let result = cmd.arg("3").arg(&s.binary).arg(action).output().unwrap();
-            assert_eq!(result.status.code(), Some(1), "{action}");
+            let result = cmd.arg("3").arg(&s.binary).args(action).output().unwrap();
+            assert_eq!(result.status.code(), Some(1), "{action:?}");
             assert!(String::from_utf8_lossy(&result.stderr).contains("resident"));
         }
         s.copy("still recording");
@@ -2006,4 +2006,45 @@ fn legacy_thumbnail_height_survives_unrelated_save() {
             .unwrap()
             .contains("thumbnail_height"));
     });
+}
+
+#[test]
+fn no_display_exits_with_a_diagnostic() {
+    let output = Command::new("timeout")
+        .args(["5", env!("CARGO_BIN_EXE_clippy")])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("LANG", "C")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("display"));
+}
+
+#[test]
+fn application_icons_match_their_hicolor_sizes() {
+    for size in [32, 64, 128, 256, 512] {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "assets/hicolor/{size}x{size}/apps/io.github.wannabeepolymath.Clippy.png"
+        ));
+        let icon = gtk::gdk_pixbuf::Pixbuf::from_file(file).unwrap();
+        assert_eq!((icon.width(), icon.height()), (size, size));
+    }
+}
+
+#[test]
+#[ignore = "linux/dev/headless gnome-noxwayland"]
+fn shortcuts_do_not_show_startup_errors() {
+    assert!(glib::user_runtime_dir().join("desktop.log").is_file());
+    assert!(env::var_os("DISPLAY").is_none());
+    for action in ["toggle", "quit"] {
+        let output = Command::new("timeout")
+            .args(["5", env!("CARGO_BIN_EXE_clippy"), action])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!output.stderr.is_empty());
+    }
 }

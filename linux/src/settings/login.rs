@@ -3,6 +3,7 @@ use clippy_core::Result;
 use gtk::{glib, prelude::*};
 use std::{env, fs, io::ErrorKind, path::Path};
 
+const ICON: &str = "io.github.wannabeepolymath.Clippy";
 const GROUP: &str = "Desktop Entry";
 const MARKER: &str = "X-Clippy-Managed";
 
@@ -40,6 +41,8 @@ fn sync(file: &Path, executable: &Path, desired: Option<bool>) -> Result<bool> {
         .replace('%', "%%");
     let command = format!("\"{path}\"");
     if active
+        && entry.string(GROUP, "Icon").as_deref() == Ok(ICON)
+        && entry.string(GROUP, "Name").as_deref() == Ok("Clippy")
         && entry
             .string(GROUP, "Exec")
             .is_ok_and(|v| v.as_str() == command)
@@ -52,6 +55,7 @@ fn sync(file: &Path, executable: &Path, desired: Option<bool>) -> Result<bool> {
     for (key, value) in [
         ("Type", "Application"),
         ("Name", "Clippy"),
+        ("Icon", ICON),
         ("Exec", &command),
     ] {
         entry.set_string(GROUP, key, value);
@@ -104,6 +108,19 @@ fn autostart_quotes_a_single_argument_and_can_be_removed() {
     entry
         .load_from_file(&file, glib::KeyFileFlags::NONE)
         .unwrap();
+    let desktop = glib::KeyFile::new();
+    desktop
+        .load_from_file(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("assets/{ICON}.desktop")),
+            glib::KeyFileFlags::NONE,
+        )
+        .unwrap();
+    for key in ["Icon", "Name"] {
+        assert_eq!(
+            entry.string(GROUP, key).unwrap(),
+            desktop.string(GROUP, key).unwrap()
+        );
+    }
     let command = entry.string("Desktop Entry", "Exec").unwrap();
     assert_eq!(glib::shell_parse_argv(command).unwrap(), [exe.as_os_str()]);
     sync(&file, exe, Some(false)).unwrap();

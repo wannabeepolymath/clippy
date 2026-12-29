@@ -14,14 +14,16 @@ const HELP: &str = "Usage: clippy [toggle|quit]
   -V, --version   Print the version";
 
 fn main() -> glib::ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
+    let args: Vec<_> = std::env::args_os()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    match &args[1..] {
         [arg] if arg == "--help" || arg == "-h" => println!("{HELP}"),
         [arg] if arg == "--version" || arg == "-V" => {
             println!("Clippy {}", env!("CARGO_PKG_VERSION"))
         }
-        [] => return run(),
-        [arg] if arg == "toggle" || arg == "quit" => return run(),
+        [] => return run(&args),
+        [arg] if arg == "toggle" || arg == "quit" => return run(&args),
         _ => {
             eprintln!("{HELP}");
             return glib::ExitCode::FAILURE;
@@ -30,7 +32,7 @@ fn main() -> glib::ExitCode {
     glib::ExitCode::SUCCESS
 }
 
-fn run() -> glib::ExitCode {
+fn run(args: &[String]) -> glib::ExitCode {
     let application = gtk::Application::new(
         Some("io.github.wannabeepolymath.Clippy"),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
@@ -56,20 +58,63 @@ fn run() -> glib::ExitCode {
             }
             Err(e) => {
                 eprintln!("Clippy: failed to start: {e}");
-                application.quit();
+                if action.is_none() && !command.is_remote() && e.is::<app::ClipboardUnavailable>() {
+                    clipboard_error(application);
+                }
                 return glib::ExitCode::FAILURE;
             }
         }
         glib::ExitCode::SUCCESS
     });
     application.connect_startup(|_| install_shutdown_signals());
-    let status = application.run();
+    let status = application.run_with_args(args);
     // Release the history and clipboard even if GTK still holds the window.
     application.disconnect(handler);
-    if matches!(state.get(), Some(Ok(app)) if app.disconnected.get()) {
-        return glib::ExitCode::FAILURE;
+    match state.get() {
+        Some(Err(_)) => glib::ExitCode::FAILURE,
+        Some(Ok(app)) if app.disconnected.get() => glib::ExitCode::FAILURE,
+        _ => status,
     }
-    status
+}
+
+fn clipboard_error(application: &gtk::Application) {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let detail = if display.backend().is_wayland() {
+        "Clippy cannot read the clipboard in this Wayland session. Enable XWayland or use a compositor that supports data-control."
+    } else {
+        "Clippy cannot read the clipboard in this X11 session. Use an X server with the XFixes extension enabled."
+    };
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    let label = gtk::Label::new(Some(detail));
+    label.set_max_width_chars(42);
+    label.set_wrap(true);
+    content.append(&label);
+    let close = gtk::Button::with_label("Close");
+    close.set_halign(gtk::Align::End);
+    close.set_action_name(Some("app.close"));
+    content.append(&close);
+    let window = gtk::ApplicationWindow::builder()
+        .application(application)
+        .title("Clippy cannot start")
+        .icon_name("io.github.wannabeepolymath.Clippy")
+        .resizable(false)
+        .child(&content)
+        .build();
+    let action = gio::SimpleAction::new("close", None);
+    action.connect_activate(glib::clone!(
+        #[weak]
+        window,
+        move |_, _| window.close()
+    ));
+    application.add_action(&action);
+    application.set_accels_for_action("app.close", &["Escape"]);
+    window.present();
 }
 
 // gtk-rs 0.11 does not re-export GLib's Unix signal sources.
@@ -95,3 +140,7 @@ fn install_shutdown_signals() {
         unsafe { g_unix_signal_add(signal.as_raw(), Some(quit), std::ptr::null_mut()) };
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/startup.rs"]
+mod startup;

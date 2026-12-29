@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.wannabeepolymath.Clippy</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Clippy</name>
+  <summary>Keep a searchable history of copied text and images</summary>
+  <description>
+    <p>Clippy saves clipboard history on your computer.
+    Search for an earlier clip to copy it again, or pin it for later.</p>
+  </description>
+  <url type="homepage">https://clippy-olive.vercel.app</url>
+  <launchable type="desktop-id">io.github.wannabeepolymath.Clippy.desktop</launchable>
+  <categories>
+    <category>Utility</category>
+  </categories>
+</component>

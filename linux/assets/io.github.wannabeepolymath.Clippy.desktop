@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Clippy
+Comment=Keep a searchable history of copied text and images
+Exec=clippy
+Icon=io.github.wannabeepolymath.Clippy
+Categories=Utility;
+StartupNotify=false
+Keywords=clipboard;history;copy;paste;
+Actions=History;
+
+[Desktop Action History]
+Name=Show clipboard history
+Exec=clippy toggle
