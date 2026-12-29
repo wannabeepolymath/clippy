@@ -24,6 +24,10 @@ Use a current stable Rust toolchain, a C compiler, pkg-config and development
 files for GTK 4.12 or later, gtk4-layer-shell and libxkbcommon. From the repository
 root, run the following commands to install for your account.
 
+If gtk4-layer-shell is unavailable, add `--no-default-features` to the build
+command. On wlroots compositors such as sway, the popup then opens as a normal
+window instead of an overlay.
+
 ```sh
 cargo build --release -p clippy
 prefix="$HOME/.local"
