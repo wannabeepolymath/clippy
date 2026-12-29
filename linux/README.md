@@ -7,10 +7,15 @@ type to filter, then press Enter to copy a clip or Alt+Enter to request a paste.
 
 - Sway supports recording and automatic paste. Other wlroots compositors need
   data-control for native recording and the virtual keyboard protocol for paste.
-- KDE Plasma on Wayland records clips. Paste manually after selecting a clip.
-- GNOME on Wayland records through XWayland. Paste manually. Without XWayland,
-  Clippy cannot record on GNOME.
+- KDE Plasma on Wayland supports recording and automatic paste with keyboard access.
+- GNOME on Wayland needs XWayland to record and keyboard access to paste automatically.
 - X11 needs XFixes for recording and XTEST for automatic paste.
+
+On GNOME and KDE, enable keyboard access under Preferences → Paste. In GNOME’s
+Remote Desktop dialog, turn on Allow Remote Interaction and share. On KDE, choose
+Share when asked for remote control. Clippy uses this permission only for paste
+shortcuts. Without permission, paste the copied clip yourself with Ctrl+V.
+Release modifier keys within half a second or Clippy skips the shortcut.
 
 ## Build and install
 

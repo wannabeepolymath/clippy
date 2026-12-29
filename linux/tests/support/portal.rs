@@ -475,20 +475,25 @@ fn application_consent() {
         run(bin, &["quit"]);
         assert!(app.wait().unwrap().success());
     };
-    let show = || {
-        run(bin, &["toggle"]);
+    let focus = |title| {
         run(
-            "xdotool",
+            "timeout",
             &[
+                "3",
+                "xdotool",
                 "search",
-                "--onlyvisible",
                 "--sync",
+                "--onlyvisible",
                 "--name",
-                "^Clippy$",
+                title,
                 "windowfocus",
                 "--sync",
             ],
         );
+    };
+    let show = || {
+        run(bin, &["toggle"]);
+        focus("^Clippy$");
     };
     let key = |k| run("xdotool", &["key", k]);
     let paste = || {
@@ -503,17 +508,7 @@ fn application_consent() {
         pause(250);
     };
     let close = || {
-        run(
-            "xdotool",
-            &[
-                "search",
-                "--onlyvisible",
-                "--name",
-                "Clippy Preferences",
-                "windowfocus",
-                "--sync",
-            ],
-        );
+        focus("Clippy Preferences");
         key("Escape");
     };
     let check_chord = || {
@@ -537,13 +532,14 @@ fn application_consent() {
     pause(300);
     paste();
     ui("click", "Not now");
-    assert_eq!(
+    pause(300);
+    assert!(
         Command::new("xclip")
             .args(["-selection", "clipboard", "-o"])
             .output()
             .unwrap()
-            .stdout,
-        b"sample"
+            .stdout
+            == b"sample"
     );
     paste();
     ui("absent", "Continue");
@@ -605,10 +601,19 @@ fn application_consent() {
     quit(app);
 
     state().pending = false;
+    fs::write(
+        glib::user_config_dir().join("clippy/config.toml"),
+        "paste_by_default = true",
+    )
+    .unwrap();
     let app = start();
     assert!(state().restore.as_deref() == Some(token));
     ui("absent", "Continue");
-    paste();
+    show();
+    let now = Instant::now();
+    key("Return");
+    wait("ordinary paste", || state().keys.len() == 4);
+    assert!(now.elapsed() < Duration::from_millis(300));
     check_chord();
     preferences();
     ui("see", "Keyboard access allowed");

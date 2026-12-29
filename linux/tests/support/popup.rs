@@ -166,3 +166,17 @@ fn paste_cancelled_during_connection() {
     assert_eq!(entry.text(), "sample");
     window.close();
 }
+
+#[gtk::test]
+#[ignore = "isolated sway or Xvfb"]
+fn native_paste_needs_no_permission_row() {
+    let app = start();
+    app.handle(Action::Preferences).unwrap();
+    settle();
+    let window = app.window.application().unwrap().active_window().unwrap();
+    let labels = widgets::<gtk::Label>(&window);
+    assert!(labels.iter().any(|l| l.text() == "Paste by default"));
+    assert!(!labels.iter().any(|l| l.text().contains("Keyboard access")
+        || l.text().contains("unavailable in this session")));
+    window.close();
+}
