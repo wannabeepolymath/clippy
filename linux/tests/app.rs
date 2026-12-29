@@ -77,7 +77,8 @@ impl Session {
         History::open(
             &self.database(),
             Settings {
-                size: 300,
+                // Inspect the resident's history without trimming it ourselves.
+                size: usize::MAX,
                 ..Settings::default()
             },
         )
@@ -581,10 +582,10 @@ fn invalid_syntax_does_not_trim_history() {
     desktop(|s| settings_recovery(s, "size = [", 207));
 }
 
-fn seed_205(s: &Session) {
+fn seed(s: &Session, count: i64) {
     fs::create_dir_all(s.database().parent().unwrap()).unwrap();
     let mut db = s.history();
-    for i in 0..205 {
+    for i in 0..count {
         db.add(
             vec![Content {
                 kind: TEXT.into(),
@@ -598,7 +599,7 @@ fn seed_205(s: &Session) {
 }
 
 fn settings_recovery(s: &Session, text: &str, count: usize) {
-    seed_205(s);
+    seed(s, 205);
     fs::write(s.config(), text).unwrap();
     let mut app = s.start(&[]);
     s.copy("skip");
@@ -1310,7 +1311,7 @@ fn immediate_selection_uses_new_query() {
 #[test]
 fn unrelated_edit_keeps_unbounded_history() {
     desktop(|s| {
-        seed_205(s);
+        seed(s, 205);
         fs::write(s.config(), "size = [").unwrap();
         let mut app = s.start(&[]);
         s.copy("additional");
@@ -1718,7 +1719,7 @@ fn only_an_explicit_limit_trims_existing_history() {
         "size = 100",
     ] {
         desktop(|s| {
-            seed_205(s);
+            seed(s, 205);
             match setting {
                 "missing link" => std::os::unix::fs::symlink("gone", s.config()).unwrap(),
                 "" => (),
@@ -1734,6 +1735,22 @@ fn only_an_explicit_limit_trims_existing_history() {
     }
     if !counts.is_empty() {
         assert_eq!(counts, [205, 205, 205, 205, 205, 205, 205, 205, 100, 100]);
+    }
+}
+
+#[test]
+fn startup_protects_oversized_limits_and_applies_valid_limits() {
+    for (setting, count, expected) in [
+        ("size = 50", 60, 50),
+        ("", 10_001, 10_001),
+        ("size = 9223372036854775808", 10_001, 10_001),
+    ] {
+        desktop(|s| {
+            seed(s, count);
+            fs::write(s.config(), setting).unwrap();
+            let _app = s.start(&[]);
+            assert_eq!(s.history().unpinned().len(), expected);
+        });
     }
 }
 
