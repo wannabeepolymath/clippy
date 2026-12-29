@@ -1,0 +1,15 @@
+FROM clippy-linux-desktops-portal AS deb
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    plasma-workspace kscreen kde-spectacle gnome-shell-extension-appindicator gnome-session-bin \
+    openbox python3-xdg xbindkeys tint2 scrot mousepad libreoffice-writer libreoffice-gtk3 eog \
+    python3-pil gir1.2-atspi-2.0 && rm -rf /var/lib/apt/lists/* /run/systemd/seats
+COPY *-1_*.deb /tmp/package.deb
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pyqt6 plasma-desktop /tmp/package.deb && rm -rf /var/lib/apt/lists/* /tmp/package.deb
+
+FROM ubuntu:24.04 AS noble
+COPY *-1~ubuntu24.04.1_*.deb /tmp/package.deb
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    /tmp/package.deb python3-gi gir1.2-atspi-2.0 at-spi2-core python3-dbus python3-pil \
+    dbus-x11 libglib2.0-bin sway grim wtype wl-clipboard waybar fonts-dejavu-core adwaita-icon-theme \
+    && rm -rf /var/lib/apt/lists/* /tmp/package.deb
+ENV GSK_RENDERER=cairo LIBGL_ALWAYS_SOFTWARE=1

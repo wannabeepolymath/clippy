@@ -1,0 +1,438 @@
+#!/usr/bin/python3
+"""Run only inside a disposable installed-test image. See linux/README.md."""
+import os, signal, sqlite3, subprocess as sp, sys, tempfile, time, traceback
+from pathlib import Path
+
+desk = sys.argv[1]
+gnome, kde, x11, sway = (desk == d for d in ("gnome", "kde", "x11", "sway"))
+assert Path("/.dockerenv").exists() and any((gnome, kde, x11, sway))
+app = "io.github.wannabeepolymath.Clippy"
+entry = f"/usr/share/applications/{app}.desktop"
+home = Path.home()
+db = home / ".local/share/clippy/history.sqlite"
+config = home / ".config/clippy/config.toml"
+search = "Search clipboard history"
+clip, control, private = "amber", "indigo", "synthetic-private-739"
+quiet = dict(stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+sleep = time.sleep
+sys.excepthook = lambda kind, _, tb: print(desk, kind.__name__, [f.lineno for f in traceback.extract_tb(tb)], flush=True)
+
+def run(*args):
+    return sp.check_output(args, stderr=sp.DEVNULL, timeout=12)
+
+def start(*args):
+    return sp.Popen(args, **quiet)
+
+def result(label, ok):
+    print(desk, label, "PASS" if ok else "FAIL", flush=True)
+    if not ok:
+        Path("/tmp/failed").touch()
+
+def test(label, check):
+    try:
+        result(label, check())
+    except Exception as error:
+        print(desk, label, type(error).__name__, traceback.extract_tb(error.__traceback__)[-1].lineno)
+        result(label, False)
+
+def installed():
+    return [p for p in Path("/proc").glob("[0-9]*/exe") if str(p.resolve()).removesuffix(" (deleted)") == "/usr/bin/clippy"]
+
+if len(sys.argv) == 2:
+    assert os.getuid() == 0 and not installed() and not db.exists() and not config.exists()
+    files = [Path(f) for f in run("dpkg", "-L", "clippy-clipboard").decode().splitlines() if Path(f).is_file()]
+    assert len(files) == 9 and (b"layer-shell" in run("ldd", "/usr/bin/clippy")) != sway
+    os.environ.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", QT_QUICK_BACKEND="software",
+                      QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", GDK_BACKEND="x11" if x11 else "wayland")
+    for mode in (["main"] if sway else ["main", "login"] + ([] if x11 else ["dual"])):
+        print(desk, mode, flush=True)
+        cmd = [__file__, desk, mode]
+        if x11 or sway:
+            cmd = [str(Path(__file__).with_name("headless")), "x11" if x11 else "wayland", *cmd]
+        else:
+            os.environ.update(XDG_RUNTIME_DIR=tempfile.mkdtemp(), XDG_CURRENT_DESKTOP=desk.upper(),
+                              WAYLAND_DISPLAY="wayland-0", XDG_SESSION_TYPE="wayland", QT_QPA_PLATFORM="wayland")
+            cmd = ["dbus-run-session", "--", *cmd]
+        proc = sp.Popen(["timeout", "180", *cmd], start_new_session=True, stderr=sp.DEVNULL)
+        if proc.wait():
+            result(mode + " session", False)
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        sleep(1)
+    before = {p: p.read_bytes() for p in [db, config] if p.exists()}
+    assert not installed()
+    run("apt-get", "remove", "-y", "clippy-clipboard")
+    result("uninstall", not installed() and not any(p.exists() or p.is_symlink() for p in files)
+           and len(before) == 2 and all(p.read_bytes() == data for p, data in before.items()))
+    sys.exit(int(Path("/tmp/failed").exists()))
+
+import dbus, gi
+from dbus.mainloop.glib import DBusGMainLoop
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, GLib
+
+mode = sys.argv[2]
+if mode == "offer":
+    from PyQt6.QtWidgets import QApplication, QWidget
+    from PyQt6.QtCore import QMimeData, QTimer
+    gui = QApplication([])
+    window = QWidget()
+    window.show()
+    data = QMimeData()
+    data.setText(private + sys.argv[3])
+    data.setData("x-kde-passwordManagerHint", b"secret")
+    QTimer.singleShot(300, lambda: gui.clipboard().setMimeData(data))
+    gui.exec()
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+
+def wait(fn, seconds=6):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        GLib.MainContext.default().iteration(False)
+        try:
+            if value := fn():
+                return value
+        except (GLib.Error, StopIteration, sp.CalledProcessError):
+            pass
+        sleep(.08)
+    raise TimeoutError
+
+def find(label, button=False, obj=None):
+    obj = obj or Atspi.get_desktop(0)
+    if obj.get_name() == label and (not button or obj.get_role_name() in ("button", "check box")):
+        return obj
+    if obj.get_name() not in ("gnome-shell", "plasmashell", "soffice"):
+        for i in range(obj.get_child_count()):
+            child = obj.get_child_at_index(i)
+            if child and (found := find(label, button, child)):
+                return found
+
+def click(label):
+    assert wait(lambda: find(label, True)).get_action_iface().do_action(0)
+    sleep(.3)
+
+def shot(label):
+    sleep(.4)
+    file = f"/out/{desk}-{label}.png"
+    if gnome:
+        run("gnome-screenshot", "-p", "-f", file)
+    elif kde:
+        run("env", "DISPLAY=:99", "scrot", "-o", file)
+    elif sway:
+        run("grim", file)
+    else:
+        run("scrot", "-o", file)
+    assert Path(file).read_bytes().startswith(b"\x89PNG")
+
+def keys(*codes):
+    if x11:
+        run("xdotool", "key", "+".join(names[c] for c in codes))
+    elif sway:
+        run("wtype", "-k", names[codes[0]])
+    else:
+        for down, seq in [(True, codes), (False, reversed(codes))]:
+            for code in seq:
+                inject(code, down)
+                sleep(.04)
+    sleep(.35)
+
+names = {1:"Escape", 28:"Return", 29:"ctrl", 30:"a", 42:"shift", 46:"c", 47:"v", 25:"p",
+         56:"alt", 125:"Super_L", 14:"BackSpace", 44:"z", 31:"s", 50:"m"}
+dual = mode == "dual"
+if gnome or kde:
+    Path("/tmp/.X11-unix").mkdir(exist_ok=True)
+    Path("/tmp/.X11-unix").chmod(0o1777)
+    Path("/run/dbus").mkdir(exist_ok=True)
+    start("dbus-daemon", "--system", "--nopidfile", "--nofork")
+    start("pipewire")
+    start("wireplumber")
+    if gnome:
+        uuid = next(Path("/usr/share/gnome-shell/extensions").glob("*appindicator*")).name
+        run("gsettings", "set", "org.gnome.shell", "enabled-extensions", str([uuid]))
+        run("gsettings", "set", "org.gnome.desktop.interface", "enable-hot-corners", "false")
+        extra = ["--virtual-monitor", "2560x1600"] if dual else []
+        start("gnome-shell", "--wayland", "--headless", "--sm-disable", "--virtual-monitor", "1280x800", *extra)
+    else:
+        os.environ.update(KDE_SESSION_VERSION="6", KDE_FULL_SESSION="true")
+        start("Xvfb", ":99", "-screen", "0", ("5120x1600" if dual else "1280x800") + "x24", "-ac")
+        wait(lambda: run("xdpyinfo", "-display", ":99"))
+        start("kwin_wayland", "--x11-display", ":99", "--width", "2560" if dual else "1280",
+              "--height", "1600" if dual else "800", "--xwayland",
+              "--no-lockscreen", "--no-kactivities", "--output-count", "2" if dual else "1")
+    os.environ["DISPLAY"] = ":0"
+    wait(lambda: run("wayland-info"), 15)
+    if gnome:
+        os.environ["XAUTHORITY"] = str(wait(lambda: next(Path(os.environ["XDG_RUNTIME_DIR"]).glob(".mutter-Xwaylandauth.*"))))
+    wait(lambda: run("xdpyinfo"))
+    run("dbus-update-activation-environment", "--all")
+    if kde:
+        start("kded6")
+        start("plasmashell")
+    run("gdbus", "wait", "--session", "--timeout", "10", "--activate", "org.freedesktop.portal.Desktop")
+    sleep(2)
+elif x11:
+    (home/".xbindkeysrc").write_text('"clippy toggle"\n  Mod4+Shift + v\n')
+    start("openbox-session")
+    start("xbindkeys", "-n")
+    start("tint2")
+else:
+    start("wtype", "-s", "170000")
+    Path("/tmp/bar").write_text('{"modules-right":["tray","clock"]}')
+    start("waybar", "-c", "/tmp/bar")
+
+if mode == "login":
+    if gnome:
+        session = home / ".config/gnome-session/sessions/test.session"
+        session.parent.mkdir(parents=True, exist_ok=True)
+        session.write_text("[GNOME Session]\nName=Test\nRequiredComponents=\n")
+        start("/usr/libexec/gnome-session-binary", "--disable-acceleration-check", "--session=test")
+    if kde:
+        start("plasma_session")
+    sleep(6)
+    test("login", lambda: bus.name_has_owner(app) and len(installed()) == 1 and not find(search)
+         and b"--background" in (installed()[0].parent / "cmdline").read_bytes())
+    sys.exit()
+
+if gnome:
+    name = "org.gnome.Mutter.RemoteDesktop"
+    h = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/RemoteDesktop"), name).CreateSession()
+    remote = dbus.Interface(bus.get_object(name, h), name + ".Session")
+    remote.Start()
+    inject = remote.NotifyKeyboardKeycode
+    keys(1)
+elif kde:
+    name = "org.freedesktop.portal.Desktop"
+    remote = dbus.Interface(bus.get_object(name, "/org/freedesktop/portal/desktop"), "org.freedesktop.portal.RemoteDesktop")
+    replies = []
+    sub = bus.add_signal_receiver(lambda code, data: replies.append((code, data)), "Response", bus_name=name)
+    def request(method, *args):
+        getattr(remote, method)(*args)
+        if method == "Start":
+            click("Share")
+        code, data = wait(lambda: replies.pop(0) if replies else None)
+        assert code == 0
+        return data
+    h = request("CreateSession", {"handle_token":"remote", "session_handle_token":"input"})["session_handle"]
+    request("SelectDevices", h, {"types":dbus.UInt32(3)})
+    request("Start", h, "", dbus.Dictionary({}, signature="sv"))
+    sub.remove()
+    def inject(code, down):
+        remote.NotifyKeyboardKeycode(h, {}, code, dbus.UInt32(down))
+
+def launch():
+    sp.run(["gio", "launch", entry], check=True, **quiet)
+    wait(lambda: bus.name_has_owner(app) and len(installed()) == 1 and find(search))
+    sleep(.4)
+
+def recorded(data, kind="text/plain"):
+    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+        return any(data in row[0] for row in conn.execute("SELECT data FROM contents WHERE kind=?", (kind,)))
+
+def copy(text):
+    sp.run(["wl-copy"] if sway else ["xclip", "-selection", "clipboard"], input=text.encode(), check=True, **quiet)
+    sleep(.6)
+
+def selected():
+    return run("wl-paste", "-n") == clip.encode()
+
+def focus():
+    keys(30)
+    wait(lambda: find(clip) and not find(control))
+    keys(44)
+    wait(lambda: find("No matching clips"))
+    keys(1)
+    keys(30)
+    keys(50)
+    return find(clip) and not find(control)
+
+def move(x, y):
+    motion = remote.NotifyPointerMotion if kde else remote.NotifyPointerMotionRelative
+    for dx, dy in [(-5000,0), (x,0), (0,-5000), (0,y)]:
+        motion(h, {}, float(dx), float(dy)) if kde else motion(float(dx), float(dy))
+        sleep(.2)
+
+if dual:
+    if kde:
+        tree = run("xwininfo", "-display", ":99", "-root", "-children")
+        windows = sorted(line.split()[0] for line in tree.splitlines() if b"2560x1600+" in line)
+        assert len(windows) == 2
+        for i, win in enumerate(windows):
+            run("env", "DISPLAY=:99", "xdotool", "windowmove", win, str(i*2560), "0")
+        run("kscreen-doctor", "output.2.scale.2", "output.2.position.2560,0")
+    else:
+        name = "org.gnome.Mutter.DisplayConfig"
+        display = dbus.Interface(bus.get_object(name, "/org/gnome/Mutter/DisplayConfig"), name)
+        serial, monitors, *_ = display.GetCurrentState()
+        layout = []
+        for spec, modes, props in monitors:
+            current = next(m for m in modes if m[-1].get("is-current"))
+            large = current[1] == 2560
+            layout.append((1280 if large else 0, 0, 2. if large else 1., 0, not large, [(spec[0], current[0], {})]))
+        display.ApplyMonitorsConfig(serial, 1, layout, {})
+    sleep(1)
+    keys(1)
+    for i in range(2):
+        move(300 + i*(2560 if kde else 1280), 500)
+        launch()
+        shot(f"monitor-{i+1}")
+        keys(1)
+    sys.exit()
+
+launch()
+result("desktop", True)
+click("Preferences")
+wait(lambda: find("Show tray icon"))
+shot("preferences")
+click("Launch at login")
+click("Open preview automatically")
+if kde or gnome:
+    def grant():
+        click("Allow")
+        if gnome:
+            sleep(1)
+            for code in (15, 57, 15, 15, 28):
+                keys(code)
+        else:
+            click("Share")
+        return wait(lambda: find("Keyboard access allowed"))
+    test("permission", grant)
+    def bind():
+        click("Global shortcut")
+        if gnome:
+            click("Add")
+        return wait(lambda: "global_shortcut = true" in config.read_text())
+    test("bind", bind)
+keys(1)
+shot("tray")
+
+if sway:
+    for text in (clip, "citrus", control):
+        copy(text)
+    launch()
+    shot("popup")
+    def choose():
+        assert focus()
+        keys(28)
+        return not find(search) and selected()
+    test("focus/search/choose", choose)
+    run("clippy", "quit")
+    sys.exit()
+
+def concealed(platform):
+    sentinel = private + platform
+    ordinary = control if platform == "xcb" else "violet"
+    proc = sp.Popen([__file__, desk, "offer", platform], env=dict(os.environ, QT_QPA_PLATFORM=platform), **quiet)
+    reader = (["wl-paste", "-n", "--type"] if platform == "wayland"
+              else ["xclip", "-selection", "clipboard", "-o", "-t"])
+    wait(lambda: run(*reader, "x-kde-passwordManagerHint") == b"secret")
+    assert run(*reader, "text/plain") == sentinel.encode()
+    sleep(.5)
+    if kde and platform == "xcb":
+        print("KDE Wayland offers hint", b"x-kde-passwordManagerHint" in run("wl-paste", "--list-types"))
+    copy(ordinary)
+    proc.terminate()
+    launch()
+    result(platform + " ordinary copy", find(ordinary) and recorded(ordinary.encode()))
+    result(platform + " private history", not find(sentinel))
+    keys(1)
+    clean = all(sentinel.encode() not in p.read_bytes() for p in db.parent.glob("history.sqlite*"))
+    return not recorded(sentinel.encode()) and clean
+if kde:
+    test("wayland private database", lambda: concealed("wayland"))
+test("xcb private database", lambda: concealed("xcb"))
+
+def document():
+    Path("/tmp/rich.html").write_text("<html><body><b>Orchid</b></body></html>")
+    start("libreoffice", "--writer", "--view", "/tmp/rich.html")
+    sleep(4)
+    keys(1)
+    keys(29,30)
+    keys(29,46)
+    return wait(lambda: recorded(b"Orchid", "text/html"))
+test("html", document)
+def image():
+    start("eog", f"/usr/share/icons/hicolor/128x128/apps/{app}.png")
+    sleep(2)
+    keys(29,46)
+    return wait(lambda: recorded(b"\x89PNG", "image/png"))
+test("image", image)
+source = Path("/tmp/plain.txt")
+source.write_text(clip)
+start("mousepad", str(source))
+sleep(2)
+keys(29,30)
+keys(29,46)
+test("plain", lambda: recorded(clip.encode()))
+keys(14)
+keys(29,31)
+assert not source.read_text()
+copy("citrus")
+keys(125,42,47)
+test("shortcut", lambda: wait(lambda: find(search)))
+if not find(search):
+    launch()
+shot("popup")
+test("search", focus)
+keys(29,42,25)
+test("pin", lambda: wait(lambda: find("Pinned, " + clip)))
+keys(56,28)
+sleep(1)
+def saved(text):
+    keys(29,31)
+    return source.read_text() == text
+test("paste", lambda: saved(clip))
+if kde:
+    keys(29,30)
+    keys(14)
+    assert saved("")
+    copy(control)
+    keys(125,42,47)
+    assert focus()
+    move(640,380)
+    inject(56, True)
+    for down in (1,0):
+        remote.NotifyPointerButton(h, {}, 272, dbus.UInt32(down))
+    inject(56, False)
+    sleep(.8)
+    test("alt-click", lambda: not find(search) and selected() and saved(""))
+run("clippy", "quit")
+wait(lambda: not installed())
+launch()
+test("restart", lambda: find("Pinned, " + clip) and find(control) and recorded(clip.encode()))
+test("permissions", lambda: all(p.stat().st_mode & 0o7777 == m for p,m in
+                                 [(db,0o600), (db.parent,0o700), (config.parent,0o700)]))
+keys(1)
+def tray():
+    watcher = "org.kde.StatusNotifierWatcher"
+    props = dbus.Interface(bus.get_object(watcher, "/StatusNotifierWatcher"), dbus.PROPERTIES_IFACE)
+    daemon = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+    for item in props.Get(watcher, "RegisteredStatusNotifierItems"):
+        name = item.split("/")[0]
+        if bus.name_has_owner(name) and daemon.GetConnectionUnixProcessID(name) == int(installed()[0].parent.name):
+            break
+    else:
+        return False
+    menu = dbus.Interface(bus.get_object(name, "/Menu"), "com.canonical.dbusmenu")
+    def event(i):
+        menu.Event(i, "clicked", dbus.Int32(0, variant_level=1), 0)
+        sleep(.5)
+    event(1)
+    assert find(search)
+    keys(1)
+    event(2)
+    copy("paused")
+    event(2)
+    copy("resumed")
+    assert not recorded(b"paused") and recorded(b"resumed")
+    event(3)
+    assert find("Show tray icon")
+    event(4)
+    return wait(lambda: not installed())
+if gnome or kde:
+    test("tray menu", tray)
+if installed():
+    run("clippy", "quit")
