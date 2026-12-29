@@ -126,6 +126,13 @@ fn focused_entry() {
         .child(&entry)
         .build();
     let events = Rc::new(RefCell::new(Vec::new()));
+    let matrix = env::var_os("CLIPPY_TEST_KEYCODE").is_some();
+    let group = i32::from(layout.as_deref() == Some("ru-active"));
+    let (lower, upper) = if matches!(layout.as_deref(), Some("ru-active" | "ru")) {
+        (Key::Cyrillic_em, Key::Cyrillic_EM)
+    } else {
+        (Key::v, Key::V)
+    };
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let log = events.clone();
@@ -135,16 +142,22 @@ fn focused_entry() {
         55
     };
     let text = entry.first_child().unwrap();
-    controller.connect_key_pressed(move |_, key, code, state| {
-        if portal && matches!(key, Key::v | Key::V) {
+    controller.connect_key_pressed(move |c, key, code, state| {
+        if portal && (key == lower || key == upper) {
             assert_eq!(code, expected);
+            let event = c
+                .current_event()
+                .unwrap()
+                .downcast::<gtk::gdk::KeyEvent>()
+                .unwrap();
+            assert_eq!(event.layout() as i32, group);
             // Add a terminal-style binding for the shifted shortcut.
-            if key == Key::V {
+            if key == upper {
                 text.emit_by_name::<()>("paste-clipboard", &[]);
             }
         }
         log.borrow_mut().push((true, key, state));
-        if matches!(key, Key::F1 | Key::F2) || (key == Key::V && state.contains(Mods::SHIFT_MASK)) {
+        if matches!(key, Key::F1 | Key::F2) || (key == upper && state.contains(Mods::SHIFT_MASK)) {
             Propagation::Stop
         } else {
             Propagation::Proceed
@@ -184,15 +197,47 @@ fn focused_entry() {
     });
 
     let saw = |key, state| events.borrow().contains(&(true, key, state));
+    let code = if matrix {
+        let code = gtk::prelude::WidgetExt::display(&window)
+            .map_keyval(Key::v)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|k| k.level() == 0)
+            .min_by_key(|k| k.group() != group)
+            .map_or(55, |k| k.keycode());
+        assert_eq!(code, expected);
+        Some(code)
+    } else {
+        (!portal).then_some(0) // XTEST and virtual keyboard ignore the hint.
+    };
+    let checks = std::cell::Cell::new(0);
+    let paste = |keys| {
+        paster
+            .paste_checked(keys, code, &|| {
+                checks.set(checks.get() + 1);
+                true
+            })
+            .unwrap()
+    };
     assert!(paster.paste_until(Keys::CtrlV, Instant::now()).is_err());
-    paster
-        .paste_until(Keys::CtrlV, Instant::now() + Duration::from_secs(1))
-        .unwrap();
+    paste(Keys::CtrlV);
+    assert!(checks.get() >= if portal { 4 } else { 5 });
+    wait("Ctrl+V event", || saw(lower, Mods::CONTROL_MASK));
+    // With no Latin group, even physical Ctrl+V does not paste in GTK on KWin.
+    if layout.as_deref() == Some("ru") && env::var("XDG_CURRENT_DESKTOP").unwrap() == "KDE" {
+        wait("Control released", || {
+            events
+                .borrow()
+                .iter()
+                .any(|e| !e.0 && e.1 == Key::Control_L)
+        });
+        assert!(entry.text().is_empty());
+        return;
+    }
     wait("Ctrl+V", || entry.text() == "ok");
-    assert!(saw(Key::v, Mods::CONTROL_MASK));
-    paster.paste(Keys::CtrlShiftV).unwrap();
+    paste(Keys::CtrlShiftV);
     wait("Ctrl+Shift+V", || {
-        saw(Key::V, Mods::CONTROL_MASK | Mods::SHIFT_MASK)
+        saw(upper, Mods::CONTROL_MASK | Mods::SHIFT_MASK)
     });
     let keyboard = gtk::prelude::WidgetExt::display(&window)
         .default_seat()
@@ -271,6 +316,22 @@ fn focused_entry() {
     assert!(other.wait().unwrap().success());
 
     entry.set_text("");
+    // Headless sway has no physical keyboard. Keep the seat alive when a
+    // cancelled batch drops its virtual keyboard, or GTK loses keyboard focus.
+    let _seat = wayland.then(|| Paster::connect().unwrap());
+    // Withdraw once at each press or before the Wayland flush. The 100
+    // subsequent pastes fence stray events and check the keyboard recovers.
+    events.take();
+    for stop in 3..=if wayland { 4 } else { 5 } {
+        checks.set(0);
+        let proceed = || {
+            checks.set(checks.get() + 1);
+            checks.get() != stop
+        };
+        assert!(paster
+            .paste_checked(Keys::CtrlShiftV, None, &proceed)
+            .is_err());
+    }
     let mut times = Vec::new();
     for _ in 0..100 {
         let start = Instant::now();
@@ -287,6 +348,7 @@ fn focused_entry() {
     );
     let repeated = "ok".repeat(100);
     wait("100 pastes", || entry.text().as_str() == repeated);
+    assert!(!saw(Key::V, both));
 
     if !wayland {
         entry.set_text("");

@@ -59,7 +59,7 @@ impl X11 {
         Ok(Self(conn))
     }
 
-    pub(super) fn paste(&self, keys: Keys, deadline: Option<std::time::Instant>) -> Result<()> {
+    pub(super) fn paste(&self, keys: Keys, proceed: &dyn Fn() -> bool) -> Result<()> {
         let conn = &self.0;
         // Fetch the active group and mapping together on every call. Both
         // may change while the popup is idle.
@@ -170,19 +170,18 @@ impl X11 {
         let mut send = |event, code| {
             sent.push(conn.xtest_fake_input(event, code, CURRENT_TIME, NONE, 0, 0, 0));
         };
-        super::check_deadline(deadline)?;
+        super::check(proceed)?;
         for &code in &lift {
             send(KEY_RELEASE_EVENT, code);
         }
         press.push(v);
         let mut count = 0;
-        for &code in &press {
-            if super::check_deadline(deadline).is_err() {
-                break;
-            }
+        let result: Result<()> = press.iter().try_for_each(|&code| {
+            super::check(proceed)?;
             send(KEY_PRESS_EVENT, code);
             count += 1;
-        }
+            Ok(())
+        });
         for &code in press[..count].iter().rev() {
             send(KEY_RELEASE_EVENT, code);
         }
@@ -205,6 +204,7 @@ impl X11 {
         for request in sent {
             request?.check()?;
         }
-        super::check_deadline(deadline)
+        result?;
+        super::check(proceed)
     }
 }
