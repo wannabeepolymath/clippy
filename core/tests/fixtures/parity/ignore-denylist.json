@@ -1,0 +1,15 @@
+{
+  "config": {"ignored_apps": ["org.example.Editor"]},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Browser", "at": 2}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "B", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2},
+    {"pin": 2, "key": "d"},
+    {"copy": [{"kind": "text", "value": "C"}], "app": "org.example.Editor", "at": 3},
+    {"pin": 3, "key": "c"},
+    {"copy": [{"kind": "text", "value": "D"}], "app": "org.example.Editor", "at": 4},
+    {"pin": 4, "key": "f"},
+    {"move": [0, 2]},
+    {"move": [3, 1]}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [
+        {"title": "B", "count": 1, "first": 2, "last": 2, "kinds": ["text"], "key": "d"},
+        {"title": "D", "count": 1, "first": 4, "last": 4, "kinds": ["text"], "key": "f"},
+        {"title": "C", "count": 1, "first": 3, "last": 3, "kinds": ["text"], "key": "c"},
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": []
+    }
+  }
+}

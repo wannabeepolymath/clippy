@@ -1,0 +1,25 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "a.b"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "axb"}], "app": "org.example.Editor", "at": 2},
+    {"copy": [{"kind": "text", "value": "ayb"}], "app": "org.example.Editor", "at": 3},
+    {"pin": 3, "key": "c"},
+    {"search": "a.b", "mode": "mixed"}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [
+        {"title": "a.b", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"},
+        {"title": "ayb", "count": 1, "first": 3, "last": 3, "kinds": ["text"], "key": "c"}
+      ],
+      "unpinned": [
+        {"title": "axb", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ],
+      "searches": [
+        [{"title": "a.b", "ranges": [[0, 3]]}, {"title": "axb", "ranges": [[0, 3]]}]
+      ]
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2},
+    {"clear": true}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": []
+    }
+  }
+}

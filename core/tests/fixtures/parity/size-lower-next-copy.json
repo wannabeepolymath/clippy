@@ -1,0 +1,22 @@
+{
+  "config": {"size": 5},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2},
+    {"copy": [{"kind": "text", "value": "C"}], "app": "org.example.Editor", "at": 3},
+    {"copy": [{"kind": "text", "value": "D"}], "app": "org.example.Editor", "at": 4},
+    {"copy": [{"kind": "text", "value": "E"}], "app": "org.example.Editor", "at": 5},
+    {"size": 3},
+    {"copy": [{"kind": "text", "value": "F"}], "app": "org.example.Editor", "at": 6}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "F", "count": 1, "first": 6, "last": 6, "kinds": ["text"]},
+        {"title": "E", "count": 1, "first": 5, "last": 5, "kinds": ["text"]},
+        {"title": "D", "count": 1, "first": 4, "last": 4, "kinds": ["text"]}
+      ]
+    }
+  }
+}

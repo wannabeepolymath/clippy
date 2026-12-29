@@ -1,0 +1,13 @@
+{
+  "config": {"ignore_events": true},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": []
+    }
+  }
+}

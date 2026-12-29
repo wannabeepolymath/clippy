@@ -1,0 +1,15 @@
+{
+  "config": {"ignore_regexp": ["^code [0-9]+$"]},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "code 123"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "code red"}], "app": "org.example.Editor", "at": 2}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "code red", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ]
+    }
+  }
+}

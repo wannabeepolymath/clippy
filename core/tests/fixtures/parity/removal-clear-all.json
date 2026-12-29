@@ -1,0 +1,15 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2},
+    {"clear_all": true}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": []
+    }
+  }
+}

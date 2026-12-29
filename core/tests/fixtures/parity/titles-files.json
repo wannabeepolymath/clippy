@@ -1,0 +1,14 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "files", "value": "file:///tmp/Blue%20Sky.txt"}, {"kind": "text", "value": "fallback"}], "app": "org.example.Editor", "at": 3}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "file:///tmp/Blue Sky.txt", "count": 1, "first": 3, "last": 3, "kinds": ["files", "text"]}
+      ]
+    }
+  }
+}

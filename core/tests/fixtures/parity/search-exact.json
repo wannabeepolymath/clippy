@@ -1,0 +1,22 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "🦊 Café"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "界 cAFÉ"}], "app": "org.example.Editor", "at": 2},
+    {"search": "CAFÉ", "mode": "exact"}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [
+        {"title": "🦊 Café", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": [
+        {"title": "界 cAFÉ", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ],
+      "searches": [
+        [{"title": "🦊 Café", "ranges": [[2, 6]]}, {"title": "界 cAFÉ", "ranges": [[2, 6]]}]
+      ]
+    }
+  }
+}

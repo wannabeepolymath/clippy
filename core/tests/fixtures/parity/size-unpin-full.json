@@ -1,0 +1,22 @@
+{
+  "config": {"size": 3},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "B"}], "app": "org.example.Editor", "at": 2},
+    {"copy": [{"kind": "text", "value": "C"}], "app": "org.example.Editor", "at": 3},
+    {"copy": [{"kind": "text", "value": "D"}], "app": "org.example.Editor", "at": 4},
+    {"unpin": 1}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "D", "count": 1, "first": 4, "last": 4, "kinds": ["text"]},
+        {"title": "C", "count": 1, "first": 3, "last": 3, "kinds": ["text"]},
+        {"title": "B", "count": 1, "first": 2, "last": 2, "kinds": ["text"]},
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"]}
+      ]
+    }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "foo bar baz"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "xxx yyy zzz"}], "app": "org.example.Editor", "at": 2},
+    {"copy": [{"kind": "text", "value": "foo bar zaz"}], "app": "org.example.Editor", "at": 3},
+    {"search": "foo", "mode": "fuzzy"},
+    {"search": "z", "mode": "fuzzy"},
+    {"search": "za", "mode": "fuzzy"}
+  ],
+  "difference": "Mac fuzzy search highlights extra occurrences and allows approximate matches while core highlights only an ordered subsequence.",
+  "expected": {
+    "mac": {
+      "pinned": [
+        {"title": "foo bar baz", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": [
+        {"title": "foo bar zaz", "count": 1, "first": 3, "last": 3, "kinds": ["text"]},
+        {"title": "xxx yyy zzz", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ],
+      "searches": [
+        [{"title": "foo bar baz", "ranges": [[0, 3]]}, {"title": "foo bar zaz", "ranges": [[0, 3]]}],
+        [{"title": "foo bar baz", "ranges": [[10, 11]]}, {"title": "foo bar zaz", "ranges": [[8, 9], [10, 11]]}, {"title": "xxx yyy zzz", "ranges": [[8, 11]]}],
+        [{"title": "foo bar baz", "ranges": [[5, 6], [9, 11]]}, {"title": "foo bar zaz", "ranges": [[5, 6], [8, 10]]}, {"title": "xxx yyy zzz", "ranges": [[8, 11]]}]
+      ]
+    },
+    "core": {
+      "pinned": [
+        {"title": "foo bar baz", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": [
+        {"title": "foo bar zaz", "count": 1, "first": 3, "last": 3, "kinds": ["text"]},
+        {"title": "xxx yyy zzz", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ],
+      "searches": [
+        [{"title": "foo bar baz", "ranges": [[0, 3]]}, {"title": "foo bar zaz", "ranges": [[0, 3]]}],
+        [{"title": "foo bar baz", "ranges": [[10, 11]]}, {"title": "foo bar zaz", "ranges": [[8, 9]]}, {"title": "xxx yyy zzz", "ranges": [[8, 9]]}],
+        [{"title": "foo bar zaz", "ranges": [[8, 10]]}]
+      ]
+    }
+  }
+}

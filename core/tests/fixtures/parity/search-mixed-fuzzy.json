@@ -1,0 +1,22 @@
+{
+  "config": {},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "fbb"}], "app": "org.example.Editor", "at": 1},
+    {"pin": 1, "key": "b"},
+    {"copy": [{"kind": "text", "value": "foo bar baz"}], "app": "org.example.Editor", "at": 2},
+    {"search": "fbb", "mode": "mixed"}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [
+        {"title": "fbb", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
+      ],
+      "unpinned": [
+        {"title": "foo bar baz", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
+      ],
+      "searches": [
+        [{"title": "fbb", "ranges": [[0, 3]]}, {"title": "foo bar baz", "ranges": [[0, 1], [4, 5], [8, 9]]}]
+      ]
+    }
+  }
+}

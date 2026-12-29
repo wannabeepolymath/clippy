@@ -1,0 +1,15 @@
+{
+  "config": {"ignored_kinds": ["org.example.Secret"]},
+  "operations": [
+    {"copy": [{"kind": "text", "value": "A"}], "app": "org.example.Editor", "at": 1},
+    {"copy": [{"kind": "text", "value": "filtered 2"}, {"kind": "org.example.Secret", "value": ""}], "app": "org.example.Editor", "at": 2}
+  ],
+  "expected": {
+    "both": {
+      "pinned": [],
+      "unpinned": [
+        {"title": "A", "count": 1, "first": 1, "last": 1, "kinds": ["text"]}
+      ]
+    }
+  }
+}
