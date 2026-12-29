@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/delayed.rs"]
+mod delayed;
+
 const PLAIN: &str = "text/plain";
 const HTML: &str = "text/html";
 const URI: &str = "text/uri-list";
@@ -120,6 +123,41 @@ fn clipboard() {
     })
     .unwrap();
     assert_eq!(clip.backend(), backend);
+    clip.set(vec![entry(PLAIN, b"own")]).unwrap();
+    assert_eq!(next(&events).1.change, 0);
+    clip.clear().unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(clip.changes.current(), 0);
+
+    delayed::offer(backend == Backend::WaylandDataControl, true);
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(clip.changes.current(), 1);
+    assert!(events.try_recv().is_err());
+    let snapshot = next(&events).1;
+    assert!(snapshot.concealed && snapshot.change == 1);
+    assert!(snapshot
+        .offered
+        .iter()
+        .any(|name| name == "x-kde-passwordManagerHint"));
+
+    let other = Clipboard::connect(|_| {}).unwrap();
+    other
+        .set(vec![
+            entry(PLAIN, b"value"),
+            entry("application/x-private", b""),
+        ])
+        .unwrap();
+    let snapshot = next(&events).1;
+    assert_eq!(snapshot.change, 2);
+    assert!(snapshot
+        .offered
+        .iter()
+        .any(|name| name == "application/x-private"));
+    other.clear().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(clip.changes.current(), 3);
+    drop(other);
+
     let mut samples = Vec::new();
     for i in 0..11 {
         samples.push(external(

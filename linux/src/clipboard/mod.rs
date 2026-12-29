@@ -11,7 +11,10 @@ use std::{
     env,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -43,8 +46,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Foreign change count when this selection was announced.
+    pub change: u64,
+    /// All advertised types, including those we never request.
+    pub offered: Vec<String>,
     pub contents: Vec<(String, Vec<u8>)>,
-    /// The offer carries Clippy's private marker.
+    /// This clipboard connection owns the selection.
     pub from_clippy: bool,
     pub concealed: bool,
 }
@@ -69,7 +76,6 @@ impl Snapshot {
     // Keep one successful variant per group. Treat an unreadable password
     // hint as private too, so an interrupted transfer cannot expose a secret.
     fn select<T>(&mut self, lookup: impl Fn(&str) -> Option<T>) -> Vec<Choices<T>> {
-        self.from_clippy = lookup(MARKER).is_some();
         self.concealed = lookup(HINT).is_some();
         [
             &[HINT][..],
@@ -161,9 +167,23 @@ fn offers(contents: Contents) -> io::Result<Offers> {
     Ok(data)
 }
 
+/// Changes from other owners, including clears, before any data transfer.
+#[derive(Clone, Default)]
+pub struct Changes(Arc<AtomicU64>);
+
+impl Changes {
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn advance(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 struct Command {
     data: Offers,
-    reply: mpsc::Sender<io::Result<()>>,
+    reply: mpsc::Sender<io::Result<u64>>,
 }
 
 struct Commands {
@@ -179,6 +199,7 @@ impl Commands {
 }
 
 pub struct Clipboard {
+    pub changes: Changes,
     backend: Backend,
     tx: mpsc::Sender<Command>,
     wake: UnixStream,
@@ -204,9 +225,9 @@ impl Clipboard {
                 if env::var_os("WAYLAND_DISPLAY").is_some() {
                     match wayland::Wayland::connect() {
                         Ok(wl) => {
-                            let _ = ready.send(Ok(Backend::WaylandDataControl));
-                            if let Err(e) = wl.run(commands, &mut on_change) {
-                                eprintln!("Wayland clipboard stopped: {e}");
+                            let _ = ready.send(Ok((Backend::WaylandDataControl, wl.changes())));
+                            if wl.run(commands, &mut on_change).is_err() {
+                                eprintln!("Clippy: clipboard connection lost");
                             }
                             return;
                         }
@@ -216,9 +237,9 @@ impl Clipboard {
                 if env::var_os("DISPLAY").is_some() {
                     match x11::X11::connect() {
                         Ok(x) => {
-                            let _ = ready.send(Ok(Backend::X11));
-                            if let Err(e) = x.run(commands, &mut on_change) {
-                                eprintln!("X11 clipboard stopped: {e}");
+                            let _ = ready.send(Ok((Backend::X11, x.changes.clone())));
+                            if x.run(commands, &mut on_change).is_err() {
+                                eprintln!("Clippy: clipboard connection lost");
                             }
                             return;
                         }
@@ -227,9 +248,10 @@ impl Clipboard {
                 }
                 let _ = ready.send(Err(io::Error::other(error)));
             })?;
-        let backend = result.recv().map_err(io::Error::other)??;
+        let (backend, changes) = result.recv().map_err(io::Error::other)??;
         Ok(Self {
             backend,
+            changes,
             tx,
             wake,
             worker,
@@ -242,6 +264,11 @@ impl Clipboard {
 
     /// Replace the selection. An empty list clears it.
     pub fn set(&self, contents: Vec<(String, Vec<u8>)>) -> io::Result<()> {
+        self.set_and_track(contents).map(drop)
+    }
+
+    /// Capture the count on the worker, before another owner can race the caller.
+    pub fn set_and_track(&self, contents: Contents) -> io::Result<u64> {
         if self.worker.thread().id() == thread::current().id() {
             return Err(io::Error::other("cannot set clipboard from its callback"));
         }

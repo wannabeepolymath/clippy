@@ -58,6 +58,10 @@ pub const ADD_TYPE: &str = "Add content type";
 pub const REMOVE_TYPE: &str = "Remove content type";
 pub const INVALID: &str = "Check config.toml";
 pub const BACKUP: &str = "Your first edit saves a backup as config.toml.bak, numbered if needed.";
+pub const PROTECTED: &str =
+    "Your history exceeds the default limit and will be kept until you choose a history size.";
+pub const HISTORY_ERROR: &str =
+    "Couldn’t update the history list. Recording preferences still apply.";
 pub const SAVE_ERROR: &str = "Couldn’t save preferences";
 pub const LOGIN_ERROR: &str = "Couldn’t update launch at login";
 pub const PATH_ERROR: &str = "The executable path must be valid UTF-8.";

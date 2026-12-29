@@ -55,6 +55,18 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     if meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o7777 != 0o700 {
         handle.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
+    verify_dir(&handle.metadata()?)
+}
+
+fn verify_dir(meta: &fs::Metadata) -> io::Result<()> {
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::other("Clippy directory belongs to another user"));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other(
+            "Clippy directory is writable by group or others",
+        ));
+    }
     Ok(())
 }
 
@@ -68,7 +80,8 @@ pub fn database() -> Result<PathBuf> {
 // permissions on our own directory when no component is a symlink.
 fn settings_dir(dir: &Path) -> io::Result<()> {
     if dir.ancestors().any(Path::is_symlink) {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        verify_dir(&fs::metadata(dir)?)
     } else {
         private_dir(dir)
     }
@@ -79,7 +92,12 @@ fn path() -> PathBuf {
 }
 
 pub fn read() -> Config {
-    let (config, reason) = load().unwrap_or_else(|error| {
+    read_with_reason().0
+}
+
+pub fn startup() -> Result<Config> {
+    settings_dir(path().parent().expect("config directory"))?;
+    let (config, reason) = load_config(&path(), true).unwrap_or_else(|error| {
         // A syntax or I/O failure says nothing about the chosen capacity.
         // Disable eviction for this session only, never persist this limit.
         let mut config = Config::default();
@@ -89,12 +107,12 @@ pub fn read() -> Config {
     if let Some(error) = reason {
         eprintln!("Clippy: {}: {error}", path().display());
     }
-    config
+    Ok(config)
 }
 
 /// Keep the editable defaults and a content-free reason for Preferences.
 pub fn read_with_reason() -> (Config, Option<String>) {
-    load().unwrap_or_else(|e| (Config::default(), Some(e.to_string())))
+    load_from(&path()).unwrap_or_else(|e| (Config::default(), Some(e.to_string())))
 }
 
 fn read_regular(file: &Path) -> io::Result<Vec<u8>> {
@@ -133,21 +151,18 @@ fn parse_table(bytes: &[u8]) -> Result<(toml::Table, bool)> {
         }
     }
     let offset = error.span().map_or(0, |s| s.start);
-    Err(
-        format!("Invalid TOML syntax at byte {offset}. Using defaults without trimming history.")
-            .into(),
-    )
-}
-
-fn load() -> Result<(Config, Option<String>)> {
-    load_from(&path())
+    Err(format!("Invalid TOML syntax at byte {offset}. Using defaults.").into())
 }
 
 fn load_from(file: &Path) -> Result<(Config, Option<String>)> {
     settings_dir(file.parent().expect("config directory"))?;
+    load_config(file, false)
+}
+
+fn load_config(file: &Path, startup: bool) -> Result<(Config, Option<String>)> {
     let bytes = match read_regular(file) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Config::default(), None)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
     let (mut table, oversized) = parse_table(&bytes)?;
@@ -175,7 +190,12 @@ fn load_from(file: &Path) -> Result<(Config, Option<String>)> {
     } else {
         reason
     };
-    Ok((table.try_into()?, reason))
+    let protect = startup && !table.contains_key("size");
+    let mut config: Config = table.try_into()?;
+    if protect {
+        config.history.size = usize::MAX;
+    }
+    Ok((config, reason))
 }
 
 pub fn save(config: &Config) -> Result<()> {
@@ -302,6 +322,7 @@ fn create_defaults(file: &Path) -> Result<()> {
         output,
         "# Uncomment settings to change them. Restart Clippy to apply changes."
     )?;
+    writeln!(output, "# Linux cannot identify source apps. ignored_apps has no effect and ignore_all_apps_except_listed blocks all recording.")?;
     for line in toml::to_string(&Config::default())?.lines() {
         writeln!(output, "# {line}")?;
     }

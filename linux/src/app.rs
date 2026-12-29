@@ -28,13 +28,15 @@ fn mark(event: &str) {
 }
 
 pub struct App {
+    pub disconnected: Cell<bool>,
     history: RefCell<History>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
+    resumed_at: Cell<Option<u64>>,
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
-    paste: OnceCell<std::sync::mpsc::Sender<(usize, Instant, Keys)>>,
+    paste: OnceCell<std::sync::mpsc::Sender<(usize, u64, Instant, Keys)>>,
     preview: Cell<Option<i64>>,
     popup: Popup,
     query: RefCell<String>,
@@ -52,11 +54,17 @@ impl App {
         lock.try_lock().map_err(|e| {
             format!("Cannot contact the resident over D-Bus or lock its data directory: {e}")
         })?;
-        let mut config = config::read();
-        let history = History::open(&database, config.history.clone())?;
-        // The no-eviction limit on a failed read is only for the engine.
+        let mut config = config::startup()?;
+        if config.history.ignore_all_apps_except_listed || !config.history.ignored_apps.is_empty() {
+            eprintln!("Clippy: Linux cannot identify source apps. App exclusions cannot match and allowlist mode blocks all recording.");
+        }
+        let mut history = History::open(&database, config.history.clone())?;
+        // Load without eviction until we know if an implicit default is safe.
         if config.history.size == usize::MAX {
             config.history.size = Config::default().history.size;
+            if history.unpinned().len() <= config.history.size {
+                history.set_settings(config.history.clone())?;
+            }
         }
         const MAX_PENDING_COPIES: usize = 4;
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -83,9 +91,11 @@ impl App {
                 }
             });
             Self {
+                disconnected: Cell::new(false),
                 history: history.into(),
                 clipboard,
                 generation,
+                resumed_at: Cell::default(),
                 config: config.into(),
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
@@ -135,6 +145,12 @@ impl App {
                     glib::timeout_future(std::time::Duration::ZERO).await;
                 }
             }
+            // Only the clipboard worker holds a sender. Losing it while still
+            // resident means we can no longer record or serve selections.
+            if let Some(app) = weak.upgrade() {
+                app.disconnected.set(true);
+                app.window.application().unwrap().quit();
+            }
         });
         app.load_images(requests);
         Ok(app)
@@ -147,27 +163,45 @@ impl App {
     }
 
     fn record(&self, snapshot: Snapshot) -> Result<()> {
+        if !snapshot.from_clippy
+            && self
+                .resumed_at
+                .get()
+                .is_some_and(|at| snapshot.change <= at)
+        {
+            return Ok(());
+        }
+        let mut history = self.history.borrow_mut();
+        if snapshot
+            .offered
+            .iter()
+            .any(|name| history.settings().ignores_kind(name))
+        {
+            return Ok(());
+        }
         // Include our own writes so selecting an old entry moves it to the top.
         let contents = snapshot
             .contents
             .into_iter()
             .map(|(kind, data)| Content { kind, data })
             .collect();
-        let mut history = self.history.borrow_mut();
         let once = history.settings().ignore_only_next_event;
         let added = history.add(contents, None, glib::real_time() / 1000)?;
         if once && !history.settings().ignore_only_next_event {
-            drop(history); // Resetting the switch calls set_settings synchronously.
+            // The one-shot pause ends at this offer, even if another is queued.
+            self.resumed_at.set(Some(snapshot.change));
+            drop(history);
+            let mut config = self.config.borrow_mut();
+            config.history.ignore_events = false;
+            config.history.ignore_only_next_event = false;
+            drop(config);
+            if config::reset_pause().is_err() {
+                eprintln!("Clippy: could not reset recording pause");
+            }
             if let Some(window) = self.preferences.get() {
                 window.resume_recording();
-            } else {
-                let mut config = self.config.borrow_mut();
-                config.history.ignore_events = false;
-                config.history.ignore_only_next_event = false;
-                if config::reset_pause().is_err() {
-                    eprintln!("Clippy: could not reset recording pause");
-                }
             }
+            mark("applied");
         }
         if let Some(id) = added {
             mark("committed");
@@ -269,8 +303,9 @@ impl App {
                 {
                     contents = without_formatting(contents);
                 }
-                self.clipboard
-                    .set(contents.into_iter().map(|c| (c.kind, c.data)).collect())?;
+                let change = self
+                    .clipboard
+                    .set_and_track(contents.into_iter().map(|c| (c.kind, c.data)).collect())?;
                 self.popup.hide();
                 if paste {
                     let keys = if settings.paste_with_shift {
@@ -278,7 +313,7 @@ impl App {
                     } else {
                         Keys::CtrlV
                     };
-                    self.paste(ticket, start, keys);
+                    self.paste(ticket, change, start, keys);
                 }
             }
             Action::Delete(id) => {
@@ -322,7 +357,7 @@ impl App {
         self.preferences.get_or_init(|| {
             let weak = Rc::downgrade(self);
             let (_, reason) = config::read_with_reason();
-            SettingsWindow::new(
+            let window = SettingsWindow::new(
                 &self.window.application().unwrap(),
                 self.config.borrow().clone(),
                 reason,
@@ -334,21 +369,41 @@ impl App {
                     if settings.size == app.config.borrow().history.size {
                         settings.size = history.settings().size;
                     }
-                    if history.set_settings(settings).is_err() {
+                    let resuming = history.settings().ignore_events && !settings.ignore_events;
+                    let failed = history.set_settings(settings).is_err();
+                    if failed {
                         eprintln!("Clippy: could not update clipboard history settings");
-                        return;
+                    }
+                    if resuming {
+                        app.resumed_at.set(Some(app.clipboard.changes.current()));
                     }
                     drop(history);
                     let previous = app.config.replace(config.clone());
                     if previous.linux.show_tray_icon != config.linux.show_tray_icon {
                         app.set_tray_visible(config.linux.show_tray_icon);
                     }
+                    if let Some(window) = app.preferences.get() {
+                        app.history_notice(window, failed);
+                    }
                     app.configure();
                     app.changed();
                     mark("applied");
                 },
-            )
+            );
+            self.history_notice(&window, false);
+            window
         })
+    }
+
+    fn history_notice(&self, window: &SettingsWindow, failed: bool) {
+        let size = self.history.borrow().settings().size;
+        if failed || (size != usize::MAX && size != self.config.borrow().history.size) {
+            window.history_error();
+            mark("history-error");
+        } else if size == usize::MAX {
+            window.protected_history();
+            mark("history-protected");
+        }
     }
 
     fn set_tray_visible(self: &Rc<Self>, visible: bool) {
@@ -389,7 +444,7 @@ impl App {
         );
     }
 
-    fn paste(&self, ticket: usize, start: Instant, keys: Keys) {
+    fn paste(&self, ticket: usize, change: u64, start: Instant, keys: Keys) {
         // Give the compositor time to restore keyboard focus.
         const FOCUS_DELAY: Duration = Duration::from_millis(80);
         // Allow another 270 ms for the blob read and keyboard connection,
@@ -398,14 +453,17 @@ impl App {
         let sender = self
             .paste
             .get_or_init(|| {
-                let (sender, requests) = std::sync::mpsc::channel::<(usize, Instant, Keys)>();
+                let (sender, requests) = std::sync::mpsc::channel::<(usize, u64, Instant, Keys)>();
                 let current = self.generation.clone();
+                let changes = self.clipboard.changes.clone();
                 std::thread::spawn(move || {
                     let mut keyboard = None;
                     let mut warned = false;
-                    for (ticket, start, keys) in requests {
+                    for (ticket, change, start, keys) in requests {
                         let stale = || {
-                            current.load(Ordering::SeqCst) != ticket || start.elapsed() > DEADLINE
+                            changes.current() != change
+                                || current.load(Ordering::SeqCst) != ticket
+                                || start.elapsed() > DEADLINE
                         };
                         if stale() {
                             continue;
@@ -439,7 +497,7 @@ impl App {
             })
             .clone();
         glib::timeout_add_local_once(FOCUS_DELAY, move || {
-            let _ = sender.send((ticket, start, keys));
+            let _ = sender.send((ticket, change, start, keys));
         });
     }
 
