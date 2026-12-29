@@ -42,7 +42,14 @@ to stop it.
 
 ## Keyboard shortcut
 
-Bind `clippy toggle` to an unused shortcut. It starts Clippy if needed.
+On GNOME and KDE Plasma, turn on **Global shortcut** in Preferences → General.
+Clippy suggests **Shift+Super+V**. GNOME needs Clippy’s application menu entry
+installed and `clippy` on your desktop session’s `PATH`. When GNOME asks you
+to confirm the shortcut, choose **Add**. KDE may open System Settings so you
+can change the shortcut.
+
+On other desktops, or if the switch is missing, bind `clippy toggle` to an
+unused shortcut. It starts Clippy if needed.
 
 - [GNOME](https://help.gnome.org/gnome-help/keyboard-shortcuts-set) — Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts. Add the command and choose a key combination.
 - [KDE Plasma](https://discuss.kde.org/t/personalized-keyboard-shortcuts-gone-after-update-to-plasma-6-how-to-put-them-back/13126) — System Settings → Shortcuts → Add New → Command or Script. Enter the command, assign the shortcut and apply.

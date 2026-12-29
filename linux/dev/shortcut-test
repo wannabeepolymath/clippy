@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """In clippy-linux-desktops-portal: linux/dev/shortcut-test wayland|x11|gnome|kde."""
-import os, pathlib, shutil, subprocess, sys, tempfile, time, tomllib
+
+import atexit, os, pathlib, shutil, subprocess, sys, tempfile, time, tomllib
 
 desktop = sys.argv[1]
 real = desktop in ("gnome", "kde")
@@ -17,15 +18,26 @@ if len(sys.argv) == 2:
                 out = prefix / "share" / folder / file.relative_to("linux/assets")
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(file, out)
-        os.environ.update(HOME=home, PATH=f"{prefix}/bin:{os.environ['PATH']}",
-                          QT_QPA_PLATFORM="wayland", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1",
-                          QT_QUICK_BACKEND="software", GDK_BACKEND="x11" if desktop=="x11" else "wayland")
-        for mode in (["real"] if real else ["absent", "fake"]):
-            subprocess.run(["linux/dev/headless", desktop, "timeout", "50", __file__, desktop, mode], check=True)
+        os.environ.update(
+            HOME=home,
+            CLIPPY_TEST_HOME=home,
+            XDG_CONFIG_HOME=f"{home}/.config",
+            XDG_DATA_HOME=f"{home}/.local/share",
+            PATH=f"{prefix}/bin:{os.environ['PATH']}",
+            QT_QPA_PLATFORM="wayland",
+            QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1",
+            QT_QUICK_BACKEND="software",
+            GDK_BACKEND="x11" if desktop == "x11" else "wayland",
+        )
+        for mode in ["real"] if real else ["absent", "fake"]:
+            subprocess.run(
+                ["linux/dev/headless", desktop, "timeout", "50", __file__, desktop, mode], check=True
+            )
     sys.exit()
 
 import dbus.service, gi
 from dbus.mainloop.glib import DBusGMainLoop
+
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
@@ -34,33 +46,36 @@ bus = dbus.SessionBus()
 name = "org.freedesktop.portal.Desktop"
 root = "/org/freedesktop/portal/desktop"
 gs = "org.freedesktop.portal.GlobalShortcuts"
-config = pathlib.Path.home() / ".config/clippy/config.toml"
+config = pathlib.Path(os.environ["CLIPPY_TEST_HOME"]) / ".config/clippy/config.toml"
 config.parent.mkdir(parents=True, exist_ok=True)
 mode = sys.argv[2]
 print(desktop, mode, flush=True)
 
-def wait(seconds=.2, condition=None):
-    end = time.monotonic()+seconds
-    while time.monotonic()<end:
+def wait(seconds=0.2, condition=None):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
         GLib.MainContext.default().iteration(False)
         if condition and (value := condition()):
             return value
-        time.sleep(.01)
+        time.sleep(0.01)
     assert not condition, condition
 
 def find(label, control=False):
     def visit(o):
-        if o.get_name()==label and (not control or o.get_action_iface() and o.get_n_actions()):
+        if o is None:  # A child can disappear between the two AT-SPI calls.
+            return
+        if o.get_name() == label and (not control or o.get_role_name() in ("button", "check box")):
             return o
-        if o.get_name()!="gnome-shell":
+        if o.get_name() != "gnome-shell":
             for i in range(o.get_child_count()):
-                if child:=visit(o.get_child_at_index(i)):
+                if child := visit(o.get_child_at_index(i)):
                     return child
+
     return visit(Atspi.get_desktop(0))
 
 def see(label, control=False):
     try:
-        return wait(4, lambda:find(label, control))
+        return wait(4, lambda: find(label, control))
     except AssertionError:
         raise AssertionError(label)
 
@@ -73,131 +88,154 @@ def saved():
 
 def start():
     global proc
-    proc=subprocess.Popen(["clippy"], stderr=subprocess.PIPE)
-    wait(4, lambda:bus.name_has_owner("io.github.wannabeepolymath.Clippy"))
-    wait(.6)
+    proc = subprocess.Popen(["clippy"], stderr=subprocess.PIPE)
+    wait(4, lambda: bus.name_has_owner("io.github.wannabeepolymath.Clippy"))
+    wait(0.6)
 
 def stop():
-    subprocess.run(["clippy","quit"],check=True)
-    assert proc.wait(timeout=6)==0
-    assert b"shortcut" not in proc.stderr.read().lower()
+    subprocess.run(["clippy", "quit"], check=True)
+    assert proc.wait(timeout=6) == 0
+    errors = proc.stderr.read()
+    assert b"shortcut" not in errors.lower()
+    return errors
 
 def keys(*codes):
-    if real:
-        for down, seq in [(True,codes),(False,reversed(codes))]:
-            for code in seq:
-                inject(code,down)
-                wait(.04)
-    elif desktop=="x11":
-        subprocess.run(["xdotool","search","--onlyvisible","--name","^Clippy$","windowfocus","--sync",
-                        "key","ctrl+comma"], check=True)
-    else:
-        subprocess.run(["wtype","-M","ctrl","-k","comma","-m","ctrl"],check=True)
-    wait(.4)
+    for down, seq in [(True, codes), (False, reversed(codes))]:
+        for code in seq:
+            inject(code, down)
+            wait(0.04)
+    wait(0.4)
 
 def preferences():
-    subprocess.run(["clippy","toggle"],check=True)
+    subprocess.run(["clippy", "toggle"], check=True)
     see("Search clipboard history")
-    keys(29,51)
+    click("Preferences")
     see("Show tray icon")
 
 def toggle():
     if real:
-        keys(125,42,47)
+        keys(125, 42, 47)
     else:
-        portal.emit(root,gs,"Activated","osta{sv}",portal.handle,"toggle",42,{})
-        wait(.4)
+        portal.emit(
+            root,
+            gs,
+            "Activated",
+            "osta{sv}",
+            portal.handle,
+            "toggle",
+            42,
+            {"activation_token": "test-activation"},
+        )
+        wait(0.4)
 
 class Session(dbus.service.Object):
-    closed=False
+    closed = False
 
-    @dbus.service.method("org.freedesktop.portal.Session", in_signature="",out_signature="")
+    @dbus.service.method("org.freedesktop.portal.Session", in_signature="", out_signature="")
     def Close(self):
-        self.closed=True
+        self.closed = True
 
 class Portal(dbus.service.Object):
-    sessions=0
-    pending=None
+    sessions = 0
+    pending = None
 
-    def emit(self,path,interface,member,signature,*args):
-        msg=dbus.lowlevel.SignalMessage(path,interface,member)
+    def emit(self, path, interface, member, signature, *args):
+        msg = dbus.lowlevel.SignalMessage(path, interface, member)
         msg.set_destination(self.client)
-        msg.append(*args,signature=signature)
+        msg.append(*args, signature=signature)
         bus.send_message(msg)
 
-    @dbus.service.method(dbus.PROPERTIES_IFACE,in_signature="ss",out_signature="v")
-    def Get(self,interface,key):
-        return dbus.UInt32(interface==gs and key=="version")
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, key):
+        return dbus.UInt32(interface == gs and key == "version")
 
-    def request(self,options,result):
-        path=f"{root}/request/{self.sender}/{options['handle_token']}"
+    def request(self, options, result):
+        path = f"{root}/request/{self.sender}/{options['handle_token']}"
         if result is None:
-            self.pending=path
+            self.pending = path
         else:
-            self.emit(path,"org.freedesktop.portal.Request","Response","ua{sv}",0,result)
+            self.emit(path, "org.freedesktop.portal.Request", "Response", "ua{sv}", 0, result)
         return path
 
-    @dbus.service.method(gs,in_signature="a{sv}",out_signature="o",sender_keyword="sender")
-    def CreateSession(self,options,sender):
-        self.sessions+=1
-        self.client=sender
-        self.sender=sender[1:].replace(".","_")
-        self.handle=f"{root}/session/{self.sender}/{options['session_handle_token']}"
-        self.session=Session(bus,self.handle)
-        return self.request(options,{"session_handle":self.handle})
+    @dbus.service.method(gs, in_signature="a{sv}", out_signature="o", sender_keyword="sender")
+    def CreateSession(self, options, sender):
+        self.sessions += 1
+        self.client = sender
+        self.sender = sender[1:].replace(".", "_")
+        self.handle = f"{root}/session/{self.sender}/{options['session_handle_token']}"
+        self.session = Session(bus, self.handle)
+        return self.request(options, {"session_handle": self.handle})
 
-    @dbus.service.method(gs,in_signature="oa{sv}",out_signature="o")
-    def ListShortcuts(self,h,options):
-        return self.request(options,{"shortcuts":dbus.Array([],signature="(sa{sv})")})
+    @dbus.service.method(gs, in_signature="oa{sv}", out_signature="o")
+    def ListShortcuts(self, h, options):
+        return self.request(options, {"shortcuts": dbus.Array([], signature="(sa{sv})")})
 
-    @dbus.service.method(gs,in_signature="oa(sa{sv})sa{sv}",out_signature="o")
-    def BindShortcuts(self,h,shortcuts,parent,options):
-        return self.request(options,None)
+    @dbus.service.method(gs, in_signature="oa(sa{sv})sa{sv}", out_signature="o")
+    def BindShortcuts(self, h, shortcuts, parent, options):
+        return self.request(options, None)
 
-    def answer(self,label):
-        path=wait(3,lambda:self.pending)
-        self.pending=None
-        data=dbus.Array([("toggle",{"trigger_description":label})],signature="(sa{sv})") if label else []
-        self.emit(path,"org.freedesktop.portal.Request","Response","ua{sv}",0 if label else 1,
-                  {"shortcuts":data} if label else {})
+    def answer(self, label):
+        path = wait(3, lambda: self.pending)
+        self.pending = None
+        props = {"trigger_description": label} if label else {}
+        data = dbus.Array([("toggle", props)], signature="(sa{sv})")
+        self.emit(
+            path,
+            "org.freedesktop.portal.Request",
+            "Response",
+            "ua{sv}",
+            1 if label is None else 0,
+            {} if label is None else {"shortcuts": data},
+        )
         wait()
 
-search="Search clipboard history"
+search = "Search clipboard history"
 if not real:
-    config.write_text("global_shortcut = true" if mode=="absent" else "")
-    if desktop=="wayland":
-        keyboard=subprocess.Popen(["wtype","-s","50000"])
-    if mode=="fake":
-        owner=dbus.service.BusName(name,bus)
-        portal=Portal(bus,root)
+    config.write_text("global_shortcut = true" if mode == "absent" else "")
+    if desktop == "wayland":
+        keyboard = subprocess.Popen(["wtype", "-s", "50000"])
+        atexit.register(keyboard.terminate)
+    if mode == "fake":
+        owner = dbus.service.BusName(name, bus)
+        portal = Portal(bus, root)
     start()
     preferences()
-    wait(.5)
-    if mode=="absent":
+    wait(0.5)
+    if mode == "absent":
         assert not find("Global shortcut") and saved()
         stop()
         sys.exit()
-    assert portal.sessions==0
+    assert portal.sessions == 0
+    see("Show clipboard history from any app.")
     click()
     see("Waiting for the desktop…")
-    assert not see("Global shortcut",True).get_state_set().contains(Atspi.StateType.SENSITIVE)
+    assert not see("Global shortcut", True).get_state_set().contains(Atspi.StateType.SENSITIVE)
     portal.answer(None)
-    see("The desktop didn’t add the shortcut. Install Clippy with its application menu entry and try again.")
-    assert not saved() and not see("Global shortcut",True).get_state_set().contains(Atspi.StateType.CHECKED)
+    refused = (
+        "The desktop didn’t add the shortcut. Install Clippy with its application menu entry and try again."
+    )
+    see(refused)
+    assert not saved() and not see("Global shortcut", True).get_state_set().contains(Atspi.StateType.CHECKED)
     click()
     portal.answer("Press <Shift><Super>v")
     see("Shift+Super+V · Change it in your desktop’s keyboard settings.")
     assert saved()
+    click("Show tray icon")
+    assert portal.sessions == 2 and not portal.session.closed
     toggle()
     see(search)
     toggle()
     assert not find(search)
-    portal.emit(portal.handle,"org.freedesktop.portal.Session","Closed","a{sv}",{})
+    portal.emit(portal.handle, "org.freedesktop.portal.Session", "Closed", "a{sv}", {})
     see("The desktop no longer has this shortcut. Switch it off and on to add it again.")
     assert saved()
     click()
+    see("Show clipboard history from any app.")
     click()
-    portal.answer("Meta+Shift+V")
+    portal.answer("")
+    see("Shortcut added. Change it in your desktop’s keyboard settings.")
+    changed = [("toggle", {"trigger_description": "Meta+Shift+V"})]
+    portal.emit(root, gs, "ShortcutsChanged", "oa(sa{sv})", portal.handle, changed)
     see("Meta+Shift+V · Change it in your desktop’s keyboard settings.")
     stop()
     start()
@@ -205,57 +243,81 @@ if not real:
     preferences()
     see("Meta+Shift+V · Change it in your desktop’s keyboard settings.")
     click()
-    wait(3,lambda:portal.session.closed)
+    wait(3, lambda: portal.session.closed)
     assert not saved()
     toggle()
     assert not find(search)
     stop()
+    # Refusal may also arrive before Preferences has been created.
+    config.write_text("global_shortcut = true")
+    start()
+    portal.answer(None)
+    assert not saved()
+    preferences()
+    see(refused)
+    assert b"could not save preferences" not in stop()
+    config.write_text("global_shortcut = true")
+    start()
+    wait(3, lambda: portal.pending)
+    config.unlink()
+    config.mkdir()
+    portal.answer(None)
+    assert b"Clippy: could not save preferences" in stop()
     sys.exit()
 
-if desktop=="gnome":
-    mutter="org.gnome.Mutter.RemoteDesktop"
-    h=dbus.Interface(bus.get_object(mutter,"/org/gnome/Mutter/RemoteDesktop"),mutter).CreateSession()
-    remote=dbus.Interface(bus.get_object(mutter,h),mutter+".Session")
+if desktop == "gnome":
+    mutter = "org.gnome.Mutter.RemoteDesktop"
+    h = dbus.Interface(bus.get_object(mutter, "/org/gnome/Mutter/RemoteDesktop"), mutter).CreateSession()
+    remote = dbus.Interface(bus.get_object(mutter, h), mutter + ".Session")
     remote.Start()
-    inject=remote.NotifyKeyboardKeycode
-    wait(.8)
+    inject = remote.NotifyKeyboardKeycode
+    wait(0.8)
     keys(1)
 else:
-    remote=dbus.Interface(bus.get_object(name,root),"org.freedesktop.portal.RemoteDesktop")
-    responses=[]
-    sub=bus.add_signal_receiver(lambda code,data:responses.append((code,data)),signal_name="Response",bus_name=name)
-    def request(method,*args):
-        getattr(remote,method)(*args)
-        if method=="Start":
+    remote = dbus.Interface(bus.get_object(name, root), "org.freedesktop.portal.RemoteDesktop")
+    responses = []
+    sub = bus.add_signal_receiver(
+        lambda code, data: responses.append((code, data)), signal_name="Response", bus_name=name
+    )
+
+    def request(method, *args):
+        getattr(remote, method)(*args)
+        if method == "Start":
             click("Share")
-        wait(4,lambda:responses)
-        code,data=responses.pop(0)
-        assert code==0
+        wait(4, lambda: responses)
+        code, data = responses.pop(0)
+        assert code == 0
         return data
-    h=request("CreateSession",{"handle_token":"remote","session_handle_token":"keys"})["session_handle"]
-    request("SelectDevices",h,{"types":dbus.UInt32(1)})
-    request("Start",h,"",dbus.Dictionary({},signature="sv"))
+
+    h = request("CreateSession", {"handle_token": "remote", "session_handle_token": "keys"})["session_handle"]
+    request("SelectDevices", h, {"types": dbus.UInt32(1)})
+    request("Start", h, "", dbus.Dictionary({}, signature="sv"))
     sub.remove()
-    def inject(code,down):
-        remote.NotifyKeyboardKeycode(h,{},code,dbus.UInt32(down))
+
+    def inject(code, down):
+        remote.NotifyKeyboardKeycode(h, {}, code, dbus.UInt32(down))
 
 for restored in (False, True):
     start()
     if not restored:
+        copy = ["xclip", "-selection", "clipboard"] if desktop == "gnome" else ["wl-copy"]
+        subprocess.run(copy, input=b"sample entry", check=True)
+        wait()
         preferences()
         click()
-        if desktop=="gnome":
+        if desktop == "gnome":
             click("Add")
-        wait(.6)
+        wait(0.6)
         assert saved()
         keys(1)
-    wait(.9)
-    assert not find("Add",True)
+    wait(0.9)
+    assert not find("Add", True)
     toggle()
     see(search)
+    see("sample entry")
     keys(44)
     see("No matching clips")
     toggle()
     assert not find(search)
-    print(desktop,"restart" if restored else "first bind","show, filter, hide passed",flush=True)
+    print(desktop, "restart" if restored else "first bind", "show, filter, hide passed", flush=True)
     stop()
