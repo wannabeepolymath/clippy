@@ -1301,13 +1301,20 @@ fn unrelated_edit_keeps_unbounded_history() {
     desktop(|s| {
         seed_205(s);
         fs::write(s.config(), "size = [").unwrap();
-        let app = s.start(&[]);
+        let mut app = s.start(&[]);
+        s.copy("additional");
+        app.event("committed");
         preferences(s, &app);
         // From search mode to the formatting switch.
         s.key("Tab");
         s.key("space");
         app.event("applied");
-        assert_eq!(s.titles().len(), 205);
+        assert_eq!(s.titles().len(), 206);
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let app = s.start(&[]);
+        assert_eq!(s.titles().len(), 206);
+        preferences(s, &app);
         history_size(s);
         s.key("ctrl+a");
         s.type_text("100");
@@ -1685,5 +1692,240 @@ fn selection_after_resume_moves_entry_to_top() {
         thread::sleep(Duration::from_millis(200));
         assert!(s.paste() == "older");
         assert!(s.titles() == ["older", "newer"]);
+    });
+}
+
+#[test]
+fn only_an_explicit_limit_trims_existing_history() {
+    let mut counts = Vec::new();
+    for setting in [
+        "size = '300'",
+        "size = -1",
+        "missing link",
+        "",
+        "size = 100",
+    ] {
+        desktop(|s| {
+            seed_205(s);
+            match setting {
+                "missing link" => std::os::unix::fs::symlink("gone", s.config()).unwrap(),
+                "" => (),
+                _ => fs::write(s.config(), setting).unwrap(),
+            }
+            for _ in 0..2 {
+                let mut app = s.start(&[]);
+                counts.push(s.titles().len());
+                s.invoke(&["quit"]);
+                finish(&mut app.child);
+            }
+        });
+    }
+    if !counts.is_empty() {
+        assert_eq!(counts, [205, 205, 205, 205, 205, 205, 205, 205, 100, 100]);
+    }
+}
+
+#[test]
+fn new_history_uses_default_limit() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        let source = Clipboard::connect(|_| {}).unwrap();
+        for i in 0..201 {
+            source
+                .set(vec![(TEXT.into(), i.to_string().into_bytes())])
+                .unwrap();
+            app.event("committed");
+        }
+        assert_eq!(s.titles().len(), 200);
+    });
+}
+
+#[test]
+fn automatic_reset_preserves_edits_after_preferences() {
+    desktop(|s| {
+        let pause = "ignore_events = true\nignore_only_next_event = true\n";
+        fs::write(s.config(), pause).unwrap();
+        let mut app = s.start(&[]);
+        preferences(s, &app);
+        s.key("Escape");
+        let edits = "size = 350\nignore_regexp = ['^skip']\nfuture = true\n";
+        fs::write(s.config(), format!("{pause}{edits}")).unwrap();
+        s.copy("one");
+        app.event("applied");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        assert!(fs::read_to_string(s.config()).unwrap().ends_with(edits));
+        let app = s.start(&[]);
+        s.copy("skip this");
+        thread::sleep(Duration::from_millis(180));
+        s.copy("ordinary");
+        app.event("committed");
+        assert!(s.titles() == ["ordinary"]);
+    });
+}
+
+#[test]
+fn pause_survives_failed_trim() {
+    with_panel(async |s, bus, items| {
+        let app = s.start(&[]);
+        let name = registered(items).await;
+        for text in ["older", "newer"] {
+            s.copy(text);
+            app.event("committed");
+        }
+        let create = r#"import sqlite3,sys
+sqlite3.connect(sys.argv[1]).execute("CREATE TRIGGER fail BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'failure'); END")"#;
+        run("python3", &["-c", create, s.database().to_str().unwrap()]);
+        preferences(s, &app);
+        history_size(s);
+        s.key("ctrl+a");
+        s.type_text("1");
+        s.enter();
+        thread::sleep(Duration::from_millis(200));
+        click(bus, &name, 2).await;
+        thread::sleep(Duration::from_millis(200));
+        let config: clippy::settings::Config =
+            toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
+        assert!(config.history.ignore_events && config.history.size == 1);
+        s.copy("private");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(s.titles().len(), 2);
+        assert!(paused(bus, &name).await);
+        assert!(fs::read_to_string(s.root.join("stderr"))
+            .unwrap()
+            .contains("could not update clipboard history settings"));
+    });
+}
+
+#[test]
+fn tray_save_failure_is_reported() {
+    with_panel(async |s, bus, items| {
+        let app = s.start(&[]);
+        let name = registered(items).await;
+        fs::create_dir(s.config()).unwrap();
+        for expected in [true, false] {
+            if !expected {
+                fs::remove_dir(s.config()).unwrap();
+            }
+            click(bus, &name, 2).await;
+            app.event("applied");
+            assert_eq!(paused(bus, &name).await, expected);
+            let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+            assert_eq!(log.matches("could not save preferences").count(), 1);
+        }
+    });
+}
+
+#[test]
+fn unsafe_directories_are_refused() {
+    let mut accepted = Vec::new();
+    for dir in ["config/clippy", "data/clippy", "linked"] {
+        desktop(|s| {
+            let path = s.root.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            if dir == "linked" {
+                fs::remove_dir(s.config().parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&path, s.config().parent().unwrap()).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+            } else {
+                if !rustix::process::geteuid().is_root() {
+                    return;
+                }
+                std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+            }
+            let mut child = s.command().stderr(Stdio::piped()).spawn().unwrap();
+            thread::sleep(Duration::from_millis(450));
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            if output.status.code() != Some(1)
+                || !String::from_utf8_lossy(&output.stderr).contains("directory")
+            {
+                accepted.push(dir);
+            }
+        });
+    }
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+#[test]
+fn lost_clipboard_exits_and_restarts() {
+    desktop(|s| {
+        let mut app = if s.wayland {
+            // Give GTK its own direct connection and proxy the data-control
+            // handshake only. No clipboard payloads or FDs cross the proxy.
+            use std::os::{
+                fd::OwnedFd,
+                unix::net::{UnixListener, UnixStream},
+            };
+            let display = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap())
+                .join(env::var_os("WAYLAND_DISPLAY").unwrap());
+            let gtk = UnixStream::connect(&display).unwrap();
+            let alias = s.root.join("proxy");
+            let listener = UnixListener::bind(&alias).unwrap();
+            let (tx, rx) = channel();
+            thread::spawn(move || {
+                let (client, _) = listener.accept().unwrap();
+                let server = UnixStream::connect(display).unwrap();
+                tx.send(client.try_clone().unwrap()).unwrap();
+                let (mut a, mut b) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut a, &mut b);
+                });
+                let _ = std::io::copy(&mut &server, &mut &client);
+            });
+            let app = s.launch(
+                s.command()
+                    .env("WAYLAND_SOCKET", "0")
+                    .env("WAYLAND_DISPLAY", alias)
+                    .stdin(OwnedFd::from(gtk)),
+            );
+            rx.recv_timeout(TIMEOUT)
+                .unwrap()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
+            app
+        } else {
+            use x11rb::protocol::xproto::ConnectionExt;
+            let app = s.start(&[]);
+            s.copy("select");
+            app.event("committed");
+            s.popup(&app);
+            s.enter();
+            app.event("committed");
+            let (x, _) = x11rb::connect(None).unwrap();
+            let atom = x
+                .intern_atom(false, b"CLIPBOARD")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom;
+            let owner = x.get_selection_owner(atom).unwrap().reply().unwrap().owner;
+            assert_ne!(owner, 0);
+            x.kill_client(owner).unwrap().check().unwrap();
+            app
+        };
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            app.child
+                .try_wait()
+                .unwrap()
+                .and_then(|status| status.code()),
+            Some(1)
+        );
+        assert_eq!(
+            fs::read_to_string(s.root.join("stderr"))
+                .unwrap()
+                .matches("clipboard connection lost")
+                .count(),
+            1
+        );
+        let mut app = s.start(&[]);
+        s.copy("recovered");
+        app.event("committed");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
     });
 }

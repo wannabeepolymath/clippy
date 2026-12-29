@@ -468,9 +468,17 @@ fn failed_add_and_trim_roll_back_database_and_list_together() -> Result<()> {
     assert!(h
         .set_settings(Settings {
             size: 0,
+            ignore_events: true,
+            ignore_regexp: vec!["^private".into()],
             ..Settings::default()
         })
         .is_err());
+    assert!(h.settings().ignore_events);
+    assert!(h.add(vec![plain("paused")], None, 3)?.is_none());
+    let mut resumed = h.settings().clone();
+    resumed.ignore_events = false;
+    h.set_settings(resumed)?;
+    assert!(h.add(vec![plain("private")], None, 3)?.is_none());
     assert_eq!(h.settings().size, 2);
     assert_eq!(ids(h.unpinned()), [second, first]);
     assert_eq!(
