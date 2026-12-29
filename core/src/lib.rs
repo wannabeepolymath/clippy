@@ -5,7 +5,6 @@ mod content;
 mod search;
 mod storage;
 
-use regex::Regex;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -117,7 +116,7 @@ impl Default for Settings {
 pub struct History {
     db: Connection,
     settings: Settings,
-    ignore_patterns: Vec<Regex>,
+    ignore_patterns: Vec<content::IgnoreRule>,
     pinned: Vec<Item>,
     unpinned: Vec<Item>,
 }

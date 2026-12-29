@@ -7,9 +7,8 @@
     {"search": "Café", "mode": "exact"},
     {"search": "Café", "mode": "exact"}
   ],
-  "difference": "Mac finds decomposed accents with a precomposed query while core requires the same scalar sequence.",
   "expected": {
-    "mac": {
+    "both": {
       "pinned": [
         {"title": "🦊 Café", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
       ],
@@ -18,18 +17,6 @@
       ],
       "searches": [
         [{"title": "🦊 Café", "ranges": [[2, 7]]}, {"title": "Café Noir", "ranges": [[0, 5]]}],
-        [{"title": "🦊 Café", "ranges": [[2, 7]]}, {"title": "Café Noir", "ranges": [[0, 5]]}]
-      ]
-    },
-    "core": {
-      "pinned": [
-        {"title": "🦊 Café", "count": 1, "first": 1, "last": 1, "kinds": ["text"], "key": "b"}
-      ],
-      "unpinned": [
-        {"title": "Café Noir", "count": 1, "first": 2, "last": 2, "kinds": ["text"]}
-      ],
-      "searches": [
-        [],
         [{"title": "🦊 Café", "ranges": [[2, 7]]}, {"title": "Café Noir", "ranges": [[0, 5]]}]
       ]
     }

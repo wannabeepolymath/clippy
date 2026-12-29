@@ -2,6 +2,8 @@ use crate::{History, Item, PinTo, SearchMode};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use regex::RegexBuilder;
 use std::{borrow::Cow, cmp::Reverse, ops::Range};
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -31,7 +33,11 @@ impl History {
         for group in groups.into_iter().filter(|g| !g.is_empty()) {
             let start = hits.len();
             if matches!(mode, SearchMode::Exact | SearchMode::Mixed) {
-                hits.extend(simple(group, &regex::escape(query), true));
+                hits.extend(simple(
+                    group,
+                    &regex::escape(&query.nfc().collect::<String>()),
+                    true,
+                ));
                 if hits.len() != start || mode == SearchMode::Exact {
                     continue;
                 }
@@ -71,23 +77,47 @@ impl History {
     }
 }
 
-fn simple(group: &[Item], pattern: &str, insensitive: bool) -> Vec<Hit> {
-    let Ok(re) = RegexBuilder::new(pattern)
-        .case_insensitive(insensitive)
-        .build()
-    else {
+fn simple(group: &[Item], pattern: &str, exact: bool) -> Vec<Hit> {
+    let Ok(re) = RegexBuilder::new(pattern).case_insensitive(exact).build() else {
         return vec![];
     };
     group
         .iter()
         .filter_map(|item| {
-            let found = re.find(&item.title)?;
+            let range = if exact {
+                exact_range(&re, &item.title)?
+            } else {
+                re.find(&item.title)?.range()
+            };
             Some(Hit {
                 id: item.id,
-                ranges: vec![found.range()],
+                ranges: vec![range],
             })
         })
         .collect()
+}
+
+fn exact_range(re: &regex::Regex, title: &str) -> Option<Range<usize>> {
+    if title.is_ascii() || is_nfc_quick(title.chars()) == IsNormalized::Yes {
+        return Some(re.find(title)?.range());
+    }
+    let normalized: String = title.nfc().collect();
+    let found = re.find(&normalized)?;
+    // Canonical normalization preserves grapheme boundaries, but their byte
+    // offsets can change both before and inside the first match.
+    let mut start = 0;
+    for ((i, g), (original, text)) in normalized
+        .grapheme_indices(true)
+        .zip(title.grapheme_indices(true))
+    {
+        if i <= found.start() {
+            start = original;
+        }
+        if i + g.len() >= found.end() {
+            return Some(start..original + text.len());
+        }
+    }
+    None
 }
 
 // Keep one scalar per original index. No normalization or full folding (ß/SS).

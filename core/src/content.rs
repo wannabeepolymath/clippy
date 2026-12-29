@@ -39,14 +39,41 @@ fn nonblank(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace() && c != '\u{200b}')
 }
 
-fn ignored(pattern: &Regex, text: &str) -> bool {
-    // Foundation's $ can match just before one final line terminator.
-    pattern.is_match(text)
-        || (pattern.as_str().contains('$')
-            && text
-                .strip_suffix("\r\n")
-                .or_else(|| text.strip_suffix(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']))
-                .is_some_and(|s| pattern.is_match(s)))
+pub(crate) enum IgnoreRule {
+    Regular(Regex),
+    Advanced(Box<fancy_regex::Regex>),
+}
+
+impl IgnoreRule {
+    fn compile(pattern: &str) -> Result<Self, regex::Error> {
+        // Preserve the linear matcher and its diagnostics for ordinary rules.
+        Regex::new(pattern).map(Self::Regular).or_else(|error| {
+            fancy_regex::RegexBuilder::new(pattern)
+                .backtrack_limit(100_000)
+                .build()
+                .map(|re| Self::Advanced(Box::new(re)))
+                .map_err(|_| error)
+        })
+    }
+
+    fn ignored(&self, text: &str) -> bool {
+        let matches = |s: &str| match self {
+            Self::Regular(re) => re.is_match(s),
+            // A runtime error must never expose a potentially private copy.
+            Self::Advanced(re) => re.is_match(s).unwrap_or(true),
+        };
+        let pattern = match self {
+            Self::Regular(re) => re.as_str(),
+            Self::Advanced(re) => re.as_str(),
+        };
+        // Foundation's $ can match just before one final line terminator.
+        matches(text)
+            || (pattern.contains('$')
+                && text
+                    .strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']))
+                    .is_some_and(matches))
+    }
 }
 
 fn matches(kinds: &[String], kind: &str) -> bool {
@@ -65,15 +92,19 @@ impl Settings {
     pub fn invalid_ignore_patterns(&self) -> Vec<(&str, String)> {
         self.ignore_regexp
             .iter()
-            .filter_map(|p| Regex::new(p).err().map(|e| (p.as_str(), e.to_string())))
+            .filter_map(|p| {
+                IgnoreRule::compile(p)
+                    .err()
+                    .map(|e| (p.as_str(), e.to_string()))
+            })
             .collect()
     }
 
-    pub(crate) fn patterns(&self) -> Vec<Regex> {
+    pub(crate) fn patterns(&self) -> Vec<IgnoreRule> {
         self.ignore_regexp
             .iter()
             .filter(|pattern| !pattern.trim().is_empty())
-            .filter_map(|p| Regex::new(p).ok())
+            .filter_map(|p| IgnoreRule::compile(p).ok())
             .collect()
     }
 
@@ -81,7 +112,7 @@ impl Settings {
         &mut self,
         contents: &mut Vec<Content>,
         app: Option<&str>,
-        patterns: &[Regex],
+        patterns: &[IgnoreRule],
     ) -> bool {
         if self.ignore_events {
             if self.ignore_only_next_event {
@@ -105,7 +136,7 @@ impl Settings {
             if patterns.is_empty() {
                 continue;
             }
-            let matches_text = |s: &str| patterns.iter().any(|p| ignored(p, s));
+            let matches_text = |s: &str| patterns.iter().any(|p| p.ignored(s));
             let suppressed = match content.kind.as_str() {
                 TEXT => content
                     .text()
@@ -202,9 +233,76 @@ fn html_text(s: &str) -> (String, bool) {
     (decoded, image)
 }
 
+const MAX_TITLE_BYTES: usize = 16 * 1024;
+
+// Read only the title prefix. RTF Unicode escapes are signed UTF-16 units,
+// so decode them together to retain surrogate pairs across fallback bytes.
+fn rtf_text(data: &[u8]) -> String {
+    use regex::bytes::Regex;
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s-u)\\([a-zA-Z]+)(-?[0-9]+)? ?|\\'[0-9a-fA-F]{2}|\\.|.")
+            .expect("RTF token pattern")
+    });
+    fn ansi(byte: u8) -> u16 {
+        match byte {
+            0x80..=0x9f => "€�‚ƒ„…†‡ˆ‰Š‹Œ�Ž��‘’“”•–—˜™š›œ�žŸ"
+                .encode_utf16()
+                .nth((byte - 0x80) as usize)
+                .expect("Windows-1252 table"),
+            _ => byte.into(),
+        }
+    }
+
+    let mut units = Vec::new();
+    let mut groups = Vec::new();
+    let (mut hidden, mut uc, mut skip) = (false, 1, 0);
+    for token in TOKEN.captures_iter(&data[..data.len().min(MAX_TITLE_BYTES)]) {
+        match &token[0] {
+            b"{" => {
+                groups.push((hidden, uc));
+                skip = 0;
+            }
+            b"}" => {
+                (hidden, uc) = groups.pop().unwrap_or((false, 1));
+                skip = 0;
+            }
+            b"\r" | b"\n" | b"\0" => {}
+            _ if hidden => {}
+            _ if skip > 0 => skip -= 1,
+            br"\*" => hidden = true,
+            br"\{" | br"\}" | br"\\" => units.push(token[0][1].into()),
+            [b'\\', b'\'', hex @ ..] => {
+                if let Ok(byte) = u8::from_str_radix(std::str::from_utf8(hex).unwrap_or(""), 16) {
+                    units.push(ansi(byte));
+                }
+            }
+            [byte] => units.push(ansi(*byte)),
+            _ => {
+                let word = token.get(1).map(|m| m.as_bytes()).unwrap_or_default();
+                let n = token
+                    .get(2)
+                    .and_then(|m| std::str::from_utf8(m.as_bytes()).ok()?.parse::<i32>().ok());
+                match word {
+                    b"fonttbl" | b"colortbl" | b"stylesheet" | b"info" | b"pict" => hidden = true,
+                    b"par" | b"line" => units.push(b'\n'.into()),
+                    b"tab" => units.push(b'\t'.into()),
+                    b"uc" => uc = n.unwrap_or(1).max(0),
+                    b"u" => {
+                        if let Some(unit) = n {
+                            units.push(unit as u16);
+                            skip = uc;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
 fn bounded(s: &str) -> &str {
     // A single grapheme can contain arbitrarily many combining marks.
-    const MAX_TITLE_BYTES: usize = 16 * 1024;
     &s[..s.floor_char_boundary(MAX_TITLE_BYTES)]
 }
 
@@ -238,6 +336,9 @@ pub(crate) fn title_source(contents: &[Content]) -> String {
     }
     if let Some(html) = values(HTML).next() {
         return shortened(&html_text(html).0);
+    }
+    if let Some(rtf) = contents.iter().find(|c| c.kind == RTF) {
+        return shortened(&rtf_text(&rtf.data));
     }
     String::new()
 }

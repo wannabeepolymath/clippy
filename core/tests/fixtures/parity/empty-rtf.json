@@ -3,7 +3,7 @@
   "operations": [
     {"copy": [{"kind": "rtf", "value": "{\\rtf1\\ansi hello}"}], "app": "org.example.Editor", "at": 1}
   ],
-  "difference": "Mac shows the text of an RTF-only copy while core gives it a blank title.",
+  "difference": "macOS supplies extra plain-text formats for RTF. The core keeps only the offered format.",
   "expected": {
     "mac": {
       "pinned": [],
@@ -14,7 +14,7 @@
     "core": {
       "pinned": [],
       "unpinned": [
-        {"title": "", "count": 1, "first": 1, "last": 1, "kinds": ["rtf"]}
+        {"title": "hello", "count": 1, "first": 1, "last": 1, "kinds": ["rtf"]}
       ]
     }
   }
