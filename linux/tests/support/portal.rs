@@ -21,6 +21,7 @@ const XML: &str = r#"<node><interface name="org.freedesktop.portal.RemoteDesktop
   <method name="SelectDevices"><arg type="o"/><arg type="a{sv}"/><arg direction="out" type="o"/></method>
   <method name="Start"><arg type="o"/><arg type="s"/><arg type="a{sv}"/><arg direction="out" type="o"/></method>
   <method name="NotifyKeyboardKeysym"><arg type="o"/><arg type="a{sv}"/><arg type="i"/><arg type="u"/></method>
+  <method name="NotifyKeyboardKeycode"><arg type="o"/><arg type="a{sv}"/><arg type="i"/><arg type="u"/></method>
 </interface></node>"#;
 type Options = HashMap<String, Variant>;
 
@@ -30,6 +31,7 @@ struct Fake {
     fault: &'static str,
     client: String,
     keys: Vec<(i32, u32)>,
+    keycode_calls: Vec<usize>,
     session: String,
     grant: Option<&'static str>,
     restore: Option<String>,
@@ -60,9 +62,12 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
             if method != "CreateSession" {
                 assert_eq!(args.child_value(0).str().unwrap(), f.session);
             }
-            if method == "NotifyKeyboardKeysym" {
+            if matches!(method, "NotifyKeyboardKeysym" | "NotifyKeyboardKeycode") {
                 f.keys.push((args.child_get(2), args.child_get(3)));
                 let n = f.keys.len();
+                if method == "NotifyKeyboardKeycode" {
+                    f.keycode_calls.push(n);
+                }
                 match (f.fault, n) {
                     ("slow", 1) => thread::sleep(Duration::from_millis(600)),
                     ("closed" | "before V", 1) | ("closed at V", 2) => {
@@ -352,6 +357,25 @@ fn permission_and_paste() {
     assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
     p.paste(Keys::CtrlShiftV).unwrap();
     assert_eq!(take(), [ctrl, shift, v, up(v), up(shift), up(ctrl)]);
+    assert!(portal().keycode_calls.is_empty());
+    let paste = |code| {
+        p.paste_until_with_keycode(
+            Keys::CtrlShiftV,
+            Instant::now() + Duration::from_secs(1),
+            Some(code),
+        )
+    };
+    let before = portal().calls;
+    for code in [0, 8, 776, u32::MAX] {
+        assert!(paste(code).is_err());
+    }
+    assert_eq!(portal().calls, before);
+    for (code, evdev) in [(55, 47), (60, 52), (9, 1), (775, 767)] {
+        paste(code).unwrap();
+        let key = (evdev, 1);
+        assert_eq!(take(), [ctrl, shift, key, up(key), up(shift), up(ctrl)]);
+        assert_eq!(std::mem::take(&mut portal().keycode_calls), [3, 4]);
+    }
     let session = portal().session.clone();
     let client = portal().client.clone();
     let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
