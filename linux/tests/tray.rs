@@ -8,6 +8,8 @@ use std::{
     cell::Cell, collections::HashMap, env, fs, path::Path, process::Command, rc::Rc, time::Duration,
 };
 
+const DAEMON: &str = "org.freedesktop.DBus";
+const PATH: &str = "/org/freedesktop/DBus";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const ITEM: &str = "org.kde.StatusNotifierItem";
 const MENU: &str = "com.canonical.dbusmenu";
@@ -65,8 +67,6 @@ async fn call(
 }
 
 async fn own(bus: &gio::DBusConnection, acquire: bool) {
-    const DAEMON: &str = "org.freedesktop.DBus";
-    const PATH: &str = "/org/freedesktop/DBus";
     let reply = if acquire {
         call(bus, DAEMON, PATH, DAEMON, "RequestName", (WATCHER, 4u32)).await
     } else {
@@ -145,11 +145,11 @@ async fn panel() {
         assert!(dir.join("clippy-tray.png").is_file());
     }
     drop(tray);
-    const BUS: &str = "org.freedesktop.DBus";
-    let owner = || call(&bus, BUS, "/org/freedesktop/DBus", BUS, "NameHasOwner", (&name,));
     let mut owned = true;
     for _ in 0..40 {
-        owned = owner().await.child_get::<bool>(0);
+        owned = call(&bus, DAEMON, PATH, DAEMON, "NameHasOwner", (&name,))
+            .await
+            .child_get::<bool>(0);
         if !owned {
             break;
         }
@@ -251,9 +251,10 @@ async fn check_panel(
         let data = image.child_value(2);
         let bytes = data.fixed_array::<u8>().unwrap();
         assert_eq!(bytes.len(), (w * w * 4) as usize);
-        assert!(bytes.chunks_exact(4).any(|p| p[0] == 0));
-        assert!(bytes.chunks_exact(4).any(|p| p[0] > 180 && p[1] > 180));
-        assert!(bytes.chunks_exact(4).any(|p| p[0] > 160 && p[1] < 100));
+        let (pixels, _) = bytes.as_chunks::<4>();
+        assert!(pixels.iter().any(|p| p[0] == 0));
+        assert!(pixels.iter().any(|p| p[0] > 180 && p[1] > 180));
+        assert!(pixels.iter().any(|p| p[0] > 160 && p[1] < 100));
     }
     for key in ["AttentionIconName", "OverlayIconName"] {
         assert_eq!(props[key].str(), Some(""));

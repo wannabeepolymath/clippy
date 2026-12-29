@@ -3,9 +3,9 @@ use clippy_core::Result;
 use gtk::{
     gdk_pixbuf::{InterpType, Pixbuf},
     gio,
-    glib::{prelude::*, variant::ObjectPath, Variant},
+    glib::{self, prelude::*, variant::ObjectPath, Variant},
 };
-use std::{cell::Cell, collections::HashMap, fs, path::PathBuf, rc::Rc};
+use std::{cell::Cell, collections::HashMap, fs, path::PathBuf, rc::Rc, time::Duration};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const ITEM: &str = "org.kde.StatusNotifierItem";
@@ -13,6 +13,7 @@ const MENU: &str = "com.canonical.dbusmenu";
 const MENU_PATH: &str = "/Menu";
 const TITLE: &str = "Clippy";
 const LABELS: [&str; 4] = ["Open Clippy", "Pause recording", "Preferences", "Quit"];
+const OPEN: i32 = 1;
 const PAUSE: i32 = 2;
 const ICON: &[u8] = include_bytes!("../../assets/clippy-tray.png");
 
@@ -27,6 +28,8 @@ pub enum TrayAction {
 pub struct Tray {
     bus: gio::DBusConnection,
     watch: Option<gio::WatcherId>,
+    registration: Rc<Cell<Option<glib::JoinHandle<()>>>>,
+    _click: Rc<dyn Fn(i32)>,
     _theme: Option<Theme>,
     paused: Rc<Cell<bool>>,
 }
@@ -48,8 +51,30 @@ impl Tray {
         )?;
         let name = bus.unique_name().ok_or("No D-Bus unique name")?;
         let info = gio::DBusNodeInfo::for_xml(include_str!("interfaces.xml"))?;
-        let on_action = Rc::new(on_action);
-        let activate = on_action.clone();
+        let paused = Rc::new(Cell::new(false));
+        let current = paused.clone();
+        let click: Rc<dyn Fn(i32)> = Rc::new(move |id| {
+            on_action(match id {
+                OPEN => TrayAction::Toggle,
+                PAUSE => TrayAction::PauseChanged(!current.get()),
+                3 => TrayAction::Preferences,
+                4 => TrayAction::Quit,
+                _ => unreachable!(),
+            });
+        });
+        // Flush the reply before a click can quit the process. The previous
+        // click in a group may have dropped the tray and its callback.
+        let weak = Rc::downgrade(&click);
+        let dispatch = move |bus: gio::DBusConnection, ids: Vec<i32>| {
+            let weak = weak.clone();
+            bus.flush(gio::Cancellable::NONE, move |_| {
+                for id in ids {
+                    let Some(click) = weak.upgrade() else { break };
+                    click(id);
+                }
+            });
+        };
+        let activate = dispatch.clone();
         let pixmaps = icon_pixmaps()?;
         let theme = Theme::create();
         let path = theme
@@ -62,13 +87,18 @@ impl Tray {
             &info.lookup_interface(ITEM).expect("item XML"),
         )
         .property(move |_, _, _, _, key| item_property(key, &pixmaps, &path))
-        .method_call(move |_, _, _, _, _, _, reply| {
+        .method_call(move |bus, _, _, _, method, _, reply| {
             reply.return_value(None);
-            activate(TrayAction::Toggle);
+            // ponytail: Hosts without dbusmenu get the popup. Draw an application
+            // menu instead if Pause is needed there.
+            match method {
+                "Activate" | "SecondaryActivate" | "ContextMenu" => activate(bus, vec![OPEN]),
+                "Scroll" => {}
+                _ => unreachable!(),
+            }
         })
         .build()?;
 
-        let paused = Rc::new(Cell::new(false));
         let state = paused.clone();
         bus.register_object(MENU_PATH, &info.lookup_interface(MENU).expect("menu XML"))
             .property(|_, _, _, _, key| match key {
@@ -78,35 +108,61 @@ impl Tray {
                 "IconThemePath" => Vec::<String>::new().to_variant(),
                 _ => unreachable!(),
             })
-            .method_call(move |_, _, _, _, method, args, reply| {
-                let result = menu_call(method, args, &state, &*on_action);
+            .method_call(move |bus, _, _, _, method, args, reply| {
+                let mut clicks = Vec::new();
+                let result = menu_call(method, args, &state, &mut clicks);
                 reply.return_value(Some(&result));
+                if !clicks.is_empty() {
+                    dispatch(bus, clicks);
+                }
             })
             .build()?;
 
+        let registration = Rc::new(Cell::new(None));
+        let started = registration.clone();
+        let lost = registration.clone();
         let watch = gio::bus_watch_name_on_connection(
             &bus,
             WATCHER,
             gio::BusNameWatcherFlags::NONE,
             move |bus, _, owner| {
-                bus.call(
-                    Some(owner),
-                    "/StatusNotifierWatcher",
-                    WATCHER,
-                    "RegisterStatusNotifierItem",
-                    Some(&(name.as_str(),).to_variant()),
-                    None,
-                    gio::DBusCallFlags::NO_AUTO_START,
-                    5000,
-                    gio::Cancellable::NONE,
-                    |_| {},
-                );
+                let owner = owner.to_owned();
+                let args = (name.as_str(),).to_variant();
+                started.set(Some(glib::spawn_future_local(async move {
+                    // The watcher may own its name before exporting its object.
+                    for delay in [0, 350, 1000] {
+                        if delay != 0 {
+                            glib::timeout_future(Duration::from_millis(delay)).await;
+                        }
+                        let result = bus
+                            .call_future(
+                                Some(&owner),
+                                "/StatusNotifierWatcher",
+                                WATCHER,
+                                "RegisterStatusNotifierItem",
+                                Some(&args),
+                                None,
+                                gio::DBusCallFlags::NO_AUTO_START,
+                                1000,
+                            )
+                            .await;
+                        if result.is_ok() {
+                            break;
+                        }
+                    }
+                })));
             },
-            |_, _| {},
+            move |_, _| {
+                if let Some(task) = lost.take() {
+                    task.abort();
+                }
+            },
         );
         Ok(Self {
             bus,
             watch: Some(watch),
+            registration,
+            _click: click,
             _theme: theme,
             paused,
         })
@@ -135,6 +191,9 @@ impl Drop for Tray {
         if let Some(watch) = self.watch.take() {
             gio::bus_unwatch_name(watch);
         }
+        if let Some(task) = self.registration.take() {
+            task.abort();
+        }
         self.bus.close(gio::Cancellable::NONE, |_| {});
     }
 }
@@ -161,23 +220,17 @@ fn properties(id: i32, paused: bool, keys: &[String]) -> Properties {
     props
 }
 
-fn menu_call(
-    method: &str,
-    args: Variant,
-    paused: &Cell<bool>,
-    action: &dyn Fn(TrayAction),
-) -> Variant {
+fn menu_call(method: &str, args: Variant, paused: &Cell<bool>, clicks: &mut Vec<i32>) -> Variant {
     let ids = 1..=LABELS.len() as i32;
-    let event = |args: &Variant| {
+    // ponytail: Defer full unknown-ID reporting for both grouped methods,
+    // GetProperty and a limit on group size for this static menu.
+    let mut event = |args: &Variant| {
         let id = args.child_get::<i32>(0);
         if args.child_value(1).str() == Some("clicked") {
-            match id {
-                1 => action(TrayAction::Toggle),
-                PAUSE => action(TrayAction::PauseChanged(!paused.get())),
-                3 => action(TrayAction::Preferences),
-                4 => action(TrayAction::Quit),
-                _ => return Some(id),
+            if !(1..=LABELS.len() as i32).contains(&id) {
+                return Some(id);
             }
+            clicks.push(id);
         }
         None
     };
@@ -231,7 +284,7 @@ fn icon_pixmaps() -> Result<Variant> {
         // The embedded PNG is RGBA, so each row is already 4-byte aligned.
         // StatusNotifierItem expects ARGB32 in network byte order.
         let mut bytes = image.read_pixel_bytes().to_vec();
-        for pixel in bytes.chunks_exact_mut(4) {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1);
         }
         images.push(Variant::tuple_from_iter([
@@ -283,6 +336,10 @@ fn item_property(key: &str, pixmaps: &Variant, path: &str) -> Variant {
         "IconName" => "clippy-tray".to_variant(),
         "IconThemePath" => path.to_variant(),
         "IconPixmap" => pixmaps.clone(),
+        "AttentionIconName" | "OverlayIconName" => "".to_variant(),
+        "AttentionIconPixmap" | "OverlayIconPixmap" => {
+            Vec::<(i32, i32, Vec<u8>)>::new().to_variant()
+        }
         "ToolTip" => ("", Vec::<(i32, i32, Vec<u8>)>::new(), TITLE, "").to_variant(),
         "ItemIsMenu" => false.to_variant(),
         "Menu" => ObjectPath::try_from(MENU_PATH)
