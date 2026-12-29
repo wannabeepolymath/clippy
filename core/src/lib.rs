@@ -262,12 +262,14 @@ impl History {
             return Ok(None);
         }
         let raw = content::title_source(&contents);
-        let id = storage::store(&tx, &raw, application, now_ms, &contents, &hashes)?;
-        // As in Swift, free the last existing slot before inserting a new copy.
+        let id = storage::store_item(&tx, &raw, application, now_ms)?;
+        // Reserve seq before eviction, but finish the index changes before large
+        // contents spill to the WAL and revisiting a page forces a checksum rewrite.
         let keep = self.settings.size - 1;
         if self.unpinned.len() > keep {
             storage::delete_tail(&tx, &self.unpinned[keep..])?;
         }
+        storage::store_contents(&tx, id, &contents, &hashes)?;
         tx.commit()?;
         self.unpinned.truncate(keep);
         let item = Item {

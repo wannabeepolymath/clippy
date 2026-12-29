@@ -1052,3 +1052,73 @@ fn canonical_search_highlights_original_bytes_in_both_directions() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn eviction_keeps_pins_and_assigns_sequence_before_deleting_the_tail() -> Result<()> {
+    for (sort_by, expected, evicted) in [
+        (SortBy::FirstCopiedAt, [5, 4, 3], 2),
+        (SortBy::LastCopiedAt, [5, 2, 4], 3),
+        (SortBy::NumberOfCopies, [2, 3, 5], 4),
+    ] {
+        let dir = TempDir::new("eviction");
+        let settings = Settings {
+            size: 3,
+            sort_by,
+            ..Settings::default()
+        };
+        let mut h = History::open(&dir.path(), settings.clone())?;
+        let pin = add(&mut h, "pin", 0);
+        h.toggle_pin(pin)?;
+        add(&mut h, "a", 1);
+        add(&mut h, "b", 2);
+        add(&mut h, "c", 3);
+        assert_eq!(add(&mut h, "a", 4), 2);
+        // A backwards clock puts the highest seq at the tail in last-copy order.
+        assert_eq!(add(&mut h, "b", 0), 3);
+        assert_eq!(add(&mut h, "new", 6), 5);
+        let check = |h: &History| -> Result<()> {
+            assert_eq!(ids(h.pinned()), [pin]);
+            assert_eq!(ids(h.unpinned()), expected);
+            assert!(h.contents(evicted)?.is_empty());
+            Ok(())
+        };
+        check(&h)?;
+        drop(h);
+        check(&History::open(&dir.path(), settings)?)?;
+        let db = Connection::open(dir.path())?;
+        let seq: i64 = db.query_row("SELECT seq FROM items WHERE id=5", [], |r| r.get(0))?;
+        assert_eq!(seq, 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_contents_insert_restores_the_evicted_item() -> Result<()> {
+    let dir = TempDir::new("failed-contents");
+    let settings = Settings {
+        size: 1,
+        ..Settings::default()
+    };
+    let mut h = History::open(&dir.path(), settings.clone())?;
+    let old = add(&mut h, "old", 1);
+    let before = h.unpinned().to_vec();
+    let db = Connection::open(dir.path())?;
+    db.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON contents
+         WHEN NEW.position=1 AND NOT EXISTS (SELECT 1 FROM items WHERE id=1)
+         BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+    )?;
+    let offer = vec![plain("new"), part(HTML, "<b>new</b>")];
+    assert!(h.add(offer.clone(), None, 2).is_err());
+    assert_eq!(h.unpinned(), before);
+    assert_eq!(h.contents(old)?, [plain("old")]);
+    drop(h);
+    let mut h = History::open(&dir.path(), settings)?;
+    assert_eq!(h.unpinned(), before);
+    assert_eq!(h.contents(old)?, [plain("old")]);
+    db.execute_batch("DROP TRIGGER fail")?;
+    assert_eq!(h.add(offer.clone(), None, 2)?, Some(old + 1));
+    assert_eq!(h.contents(old + 1)?, offer);
+    assert!(h.contents(old)?.is_empty());
+    Ok(())
+}

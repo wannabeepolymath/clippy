@@ -155,20 +155,26 @@ pub fn candidates(
     Ok(candidates)
 }
 
-pub fn store(
+pub fn store_item(
     tx: &Transaction,
     title: &str,
     application: Option<&str>,
     now: i64,
-    contents: &[Content],
-    hashes: &[blake3::Hash],
 ) -> Result<i64> {
     tx.prepare_cached(
         "INSERT INTO items(title, application, first_ms, last_ms, copies, seq)
          VALUES (?1, ?2, ?3, ?3, 1, (SELECT coalesce(max(seq),0)+1 FROM items))",
     )?
     .execute(params![title, application, now])?;
-    let id = tx.last_insert_rowid();
+    Ok(tx.last_insert_rowid())
+}
+
+pub fn store_contents(
+    tx: &Transaction,
+    id: i64,
+    contents: &[Content],
+    hashes: &[blake3::Hash],
+) -> Result<()> {
     let mut stmt = tx.prepare_cached(
         "INSERT INTO contents(item_id, position, kind, digest, data) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
@@ -181,7 +187,7 @@ pub fn store(
             content.data
         ])?;
     }
-    Ok(id)
+    Ok(())
 }
 
 pub fn delete_tail(tx: &Transaction, items: &[Item]) -> Result<()> {
