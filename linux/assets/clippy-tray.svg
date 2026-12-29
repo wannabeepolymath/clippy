@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- The clip from website/assets/clip.svg with a dark edge for light panels. -->
+  <g transform="rotate(24 32 33)" fill="none" stroke-linecap="round">
+    <path id="clip" d="M47 24v19a15.5 15.5 0 0 1-31 0V18a10.5 10.5 0 0 1 21 0v24a5 5 0 0 1-10 0V25" stroke="#17130f" stroke-width="11"/>
+    <path d="M47 24v19a15.5 15.5 0 0 1-31 0V18a10.5 10.5 0 0 1 21 0v24a5 5 0 0 1-10 0V25" stroke="white" stroke-width="6"/>
+  </g>
+</svg>
