@@ -316,33 +316,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_within_the_limit_is_kept_whole() {
-        let full = "é".repeat(MAX_PARAGRAPH_BYTES / 2);
-        for line_break in [
-            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
-        ] {
-            let text = format!("{full}{line_break}{line_break}{full}{line_break}end");
-            assert_eq!(display_text(&text), text, "{line_break:?}");
-        }
-        assert_eq!(display_text(""), "");
+    fn bounded_previews_keep_ordinary_paragraphs() {
+        let prose = "After the rain the footpath was clear and the flowers opened. ".repeat(40);
+        assert_eq!(display_text(&prose[..2000]), &prose[..2000]);
         assert_eq!(display_text("a\0b\tc"), "a b\tc");
-    }
-
-    #[test]
-    fn text_stops_inside_the_first_overlong_paragraph() {
-        let most = "x".repeat(MAX_PARAGRAPH_BYTES - 1);
-        for (text, shown) in [
-            (format!("{most}yz\nlater"), format!("{most}y")),
-            (format!("one\r\n{most}yz"), format!("one\r\n{most}y")),
-            // The limit falls inside a character.
-            (
-                format!("one\u{2028}{most}é\nlater"),
-                format!("one\u{2028}{most}"),
-            ),
-            (format!("{most}🦀"), most.clone()),
-            (format!("{most}\0\0"), format!("{most} ")),
+        assert_eq!(display_text(&"step\r\n".repeat(96)), "step\r\n".repeat(96));
+        assert_eq!(
+            display_text(&"é".repeat(257)),
+            format!("{}…", "é".repeat(256))
+        );
+        for sep in LINE_BREAKS {
+            let normal = format!("{}{}{}", "é".repeat(50), sep, "é".repeat(50));
+            assert_eq!(display_text(&normal), normal);
+            let cut = display_text(&format!("ok{sep}").repeat(500));
+            assert!(cut.ends_with('…') && cut.matches("ok").count() == 96);
+        }
+        for clip in [
+            "ab".repeat(5000),
+            "x".repeat(1_048_576),
+            "The first day of the summer was beautiful\n".repeat(100_000),
+            prose.repeat(5),
         ] {
-            assert_eq!(display_text(&text), shown);
+            let shown = display_text(&clip);
+            assert!(shown.ends_with('…') && shown.chars().count() <= 2049);
+            assert!(clip.starts_with(shown.trim_end_matches('…').trim_end()));
         }
     }
 }
