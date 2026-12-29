@@ -19,6 +19,7 @@ const TARGETS: &str = "TARGETS";
 const CHUNK: usize = 128 * 1024;
 
 pub(super) struct X11 {
+    pub(super) changes: super::Changes,
     conn: RustConnection,
     root: Window,
     owner: Window,
@@ -106,6 +107,7 @@ impl X11 {
         )?
         .check()?;
         Ok(Self {
+            changes: super::Changes::default(),
             conn,
             root,
             owner,
@@ -247,21 +249,25 @@ impl X11 {
                 let atom = self.atoms[name];
                 targets.contains(&atom.to_ne_bytes()).then_some(atom)
             };
-            // MIME spelling is case sensitive to the X server. Preserve the
-            // offered atom, bounding name lookups for oversized TARGETS lists.
+            // Resolve the original names too. Never publish a partial list if
+            // an oversized offer exhausts the transfer deadline.
             let mut variant = lookup(TEXT[0]);
-            if variant.is_none() {
-                for atom in targets.iter().take(256).copied().map(Atom::from_ne_bytes) {
-                    if self.atoms.values().any(|&known| known == atom) {
-                        continue;
-                    }
-                    if let Ok(reply) = self.conn.get_atom_name(atom)?.reply() {
-                        if super::utf8_mime(&String::from_utf8_lossy(&reply.name)) {
-                            variant = Some(atom);
-                            break;
-                        }
-                    }
+            for atom in targets.iter().copied().map(Atom::from_ne_bytes) {
+                if Instant::now() >= r.deadline {
+                    return self.next();
                 }
+                let name = if let Some((&name, _)) = self.atoms.iter().find(|(_, a)| **a == atom) {
+                    name.to_owned()
+                } else {
+                    let Ok(reply) = self.conn.get_atom_name(atom)?.reply() else {
+                        return self.next();
+                    };
+                    String::from_utf8_lossy(&reply.name).into_owned()
+                };
+                if variant.is_none() && super::utf8_mime(&name) {
+                    variant = Some(atom);
+                }
+                self.snapshot.offered.push(name);
             }
             let native = |s: &str| if s == TEXT[0] { variant } else { lookup(s) };
             self.pending = self.snapshot.select(native);
@@ -390,8 +396,17 @@ impl X11 {
             // Ignore owner notifications queued before our most recent set.
             // They must not clear the bytes we just promised to requestors.
             Event::XfixesSelectionNotify(e) if sequence >= self.set_sequence => {
+                // Only our SetSelectionOwner(None) has this request sequence.
+                let own_clear =
+                    e.owner == NONE && sequence == self.set_sequence && self.data.is_empty();
+                if e.owner != self.owner && !own_clear {
+                    self.changes.advance();
+                }
                 self.cancel_read()?;
-                self.snapshot = Snapshot::default();
+                self.snapshot = Snapshot {
+                    change: self.changes.current(),
+                    ..Snapshot::default()
+                };
                 self.pending.clear();
                 self.timestamp = e.selection_timestamp;
                 if e.owner != self.owner {
@@ -463,7 +478,7 @@ impl X11 {
                     return Ok(());
                 };
                 let result = self.set(command.data).map_err(std::io::Error::other);
-                let _ = command.reply.send(result);
+                let _ = command.reply.send(result.map(|()| self.changes.current()));
             }
         }
     }

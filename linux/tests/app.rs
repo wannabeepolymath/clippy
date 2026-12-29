@@ -1634,10 +1634,10 @@ fn ignored_offers() {
 #[test]
 fn unknown_application() {
     desktop(|s| {
-        for allowlist in [true, false] {
+        for (allowlist, apps) in [(true, "[]"), (true, "['Other']"), (false, "['Other']")] {
             fs::write(
                 s.config(),
-                format!("ignored_apps = ['Other']\nignore_all_apps_except_listed = {allowlist}"),
+                format!("ignored_apps = {apps}\nignore_all_apps_except_listed = {allowlist}"),
             )
             .unwrap();
             let mut app = s.start(&[]);
@@ -1651,6 +1651,9 @@ fn unknown_application() {
             }
             s.invoke(&["quit"]);
             finish(&mut app.child);
+            let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+            assert_eq!(log.matches("cannot identify source apps").count(), 1);
+            assert!(!log.contains("Other") && !log.contains("ordinary"));
         }
     });
 }

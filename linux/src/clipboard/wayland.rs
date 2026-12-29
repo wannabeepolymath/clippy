@@ -36,6 +36,9 @@ pub(super) struct Wayland {
 #[derive(Default)]
 struct State {
     watching: bool,
+    changes: super::Changes,
+    own_tag: Option<String>,
+    clearing: bool,
     finished: bool,
     names: Vec<String>,
     snapshot: Snapshot,
@@ -109,12 +112,22 @@ impl State {
         if !self.watching {
             return;
         }
+        // A different Clippy connection also advertises the public marker.
+        if self
+            .own_tag
+            .take_if(|tag| self.names.contains(tag))
+            .is_none()
+        {
+            self.changes.advance();
+        }
+        self.snapshot.change = self.changes.current();
         let groups = self.snapshot.select(|s| {
             self.names
                 .iter()
                 .find(|n| *n == s || (s == super::TEXT[0] && super::utf8_mime(n)))
                 .cloned()
         });
+        self.snapshot.offered = std::mem::take(&mut self.names);
         self.reads.extend(
             groups
                 .into_iter()
@@ -177,6 +190,10 @@ impl State {
 }
 
 impl Wayland {
+    pub(super) fn changes(&self) -> super::Changes {
+        self.state.changes.clone()
+    }
+
     pub(super) fn connect() -> Result<Self> {
         let connection = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
@@ -223,7 +240,7 @@ impl Wayland {
         callback: &mut dyn FnMut(Snapshot),
     ) -> Result<()> {
         let s = &mut self.state;
-        let mut ack: Option<std::sync::mpsc::Sender<std::io::Result<()>>> = None;
+        let tag = format!("{}-{}", super::MARKER, gtk::glib::uuid_string_random());
         loop {
             self.queue.dispatch_pending(s)?;
             if s.finished {
@@ -236,11 +253,7 @@ impl Wayland {
             let mut display = PollFlags::IN;
             let mut wake = PollFlags::IN;
             match self.queue.flush() {
-                Ok(()) => {
-                    if let Some(reply) = ack.take() {
-                        let _ = reply.send(Ok(()));
-                    }
-                }
+                Ok(()) => {}
                 Err(wayland_client::backend::WaylandError::Io(e))
                     if e.kind() == std::io::ErrorKind::WouldBlock =>
                 {
@@ -271,11 +284,23 @@ impl Wayland {
                 drop(guard);
             }
             if !fds[1].revents().is_empty() {
-                let Some(command) = commands.next() else {
+                let Some(mut command) = commands.next() else {
                     return Ok(());
                 };
+                self.queue.dispatch_pending(s)?;
+                let change = s.changes.current();
+                s.clearing = command.data.is_empty();
+                if !s.clearing {
+                    command.data.insert(tag.clone(), Arc::default());
+                    s.own_tag = Some(tag.clone());
+                }
                 (self.set)(command.data);
-                ack = Some(command.reply);
+                // Scope the expected echo to this request, especially for clears
+                // which carry no source or type names in data-control.
+                self.queue.roundtrip(s)?;
+                s.own_tag = None;
+                s.clearing = false;
+                let _ = command.reply.send(Ok(change));
             }
         }
     }
@@ -311,6 +336,9 @@ macro_rules! dispatch {
                         s.selection(move |name, fd| proxy.receive(name, fd),move || offer.destroy());
                     }
                     $dev::Event::Selection { id: None } => {
+                        if s.watching && !std::mem::take(&mut s.clearing) {
+                            s.changes.advance();
+                        }
                         s.reads.clear();
                         s.snapshot = Snapshot::default();
                     }

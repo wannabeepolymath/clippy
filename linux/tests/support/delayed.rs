@@ -113,20 +113,9 @@ fn x11(names: &[&str], ready: mpsc::Sender<()>) {
     let window = conn.generate_id().unwrap();
     let root = conn.setup().roots[screen].root;
     let aux = CreateWindowAux::new();
-    conn.create_window(
-        0,
-        window,
-        root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &aux,
-    )
-    .unwrap();
+    let class = WindowClass::INPUT_ONLY;
+    conn.create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &aux)
+        .unwrap();
     let atom = |name: &str| {
         conn.intern_atom(false, name.as_bytes())
             .unwrap()
