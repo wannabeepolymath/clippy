@@ -2,9 +2,11 @@
 # Inside the dev container: run a command in a headless desktop session.
 #   headless wayland <cmd>   sway with no outputs attached to hardware (data-control, layer-shell, grim)
 #   headless x11 <cmd>       Xvfb
+#   CLIPPY_LINUX_IMAGE=clippy-linux-desktops linux/dev/run linux/dev/headless gnome <cmd>
 set -e
 kind=$1; shift
-export XDG_RUNTIME_DIR=$(mktemp -d) HOME=${HOME:-/root}
+XDG_RUNTIME_DIR=$(mktemp -d)
+export XDG_RUNTIME_DIR HOME="${HOME:-/root}"
 case $kind in
   wayland)
     export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
@@ -18,5 +20,16 @@ case $kind in
       "$@"' sh "$@" ;;
   x11)
     exec dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" "$@" ;;
-  *) echo "usage: headless wayland|x11 <command>" >&2; exit 2 ;;
+  gnome|gnome-noxwayland|kde)
+    unset DISPLAY XAUTHORITY
+    export LANG=C.UTF-8 XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-0
+    trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+    case $kind in
+      kde) export XDG_CURRENT_DESKTOP=KDE ;;
+      *) export XDG_CURRENT_DESKTOP=GNOME ;;
+    esac
+    # Keep bus activation messages separate from the command's stderr.
+    dbus-run-session -- "$(dirname "$0")/desktop" "$kind" "$@" \
+      3>&2 2>"$XDG_RUNTIME_DIR/bus.log" ;;
+  *) echo "usage: headless wayland|x11|gnome|gnome-noxwayland|kde <command>" >&2; exit 2 ;;
 esac

@@ -1,0 +1,11 @@
+# docker build -t clippy-linux-desktops -f linux/dev/Dockerfile.desktops linux/dev
+FROM clippy-linux-dev
+# KWin ships with CAP_SYS_NICE, outside Docker's default capability set.
+# GNOME Shell checks for the seats directory to decide whether logind runs.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gnome-shell gnome-screenshot kwin-wayland kwin-common qt6-wayland xwayland \
+      xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-kde \
+      pipewire wireplumber wayland-utils x11-utils libei-dev \
+      python3-gi python3-dbus gir1.2-gtk-4.0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && setcap -r /usr/bin/kwin_wayland && rmdir /run/systemd/seats
