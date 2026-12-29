@@ -27,6 +27,8 @@ type Options = HashMap<String, Variant>;
 #[derive(Default)]
 struct Fake {
     calls: usize,
+    fault: &'static str,
+    client: String,
     keys: Vec<(i32, u32)>,
     session: String,
     grant: Option<&'static str>,
@@ -53,13 +55,27 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
             if f.hang {
                 return;
             }
+            f.client = sender.unwrap().into();
             let sender_id = sender.unwrap()[1..].replace('.', "_");
             if method != "CreateSession" {
                 assert_eq!(args.child_value(0).str().unwrap(), f.session);
             }
             if method == "NotifyKeyboardKeysym" {
                 f.keys.push((args.child_get(2), args.child_get(3)));
-                if Some(f.keys.len()) == f.fail {
+                let n = f.keys.len();
+                match (f.fault, n) {
+                    ("slow", 1) => thread::sleep(Duration::from_millis(600)),
+                    ("closed", 1) => closed(&bus, sender.unwrap(), &f.session),
+                    ("boolean", 1) => {
+                        let msg = reply.message().new_method_reply();
+                        msg.set_body(&(true,).to_variant());
+                        bus.send_message(&msg, gio::DBusSendMessageFlags::NONE)
+                            .unwrap();
+                        return;
+                    }
+                    _ => {}
+                }
+                if Some(n) == f.fail || (f.fault == "stuck" && n >= 4) {
                     reply
                         .return_dbus_error("org.freedesktop.DBus.Error.Failed", "injected failure");
                 } else {
@@ -92,7 +108,12 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 "Start" => {
                     if let Some(grant) = f.grant {
                         data.insert("devices".into(), u32::from(!f.no_keyboard).to_variant());
-                        data.insert("restore_token".into(), grant.to_variant());
+                        if f.fault != "no token" {
+                            data.insert("restore_token".into(), grant.to_variant());
+                        }
+                        if f.fault == "denied" {
+                            code = 1;
+                        }
                     } else {
                         code = 1;
                     }
@@ -100,12 +121,18 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 _ => unreachable!(),
             }
             reply.return_value(Some(&(&path,).to_variant()));
-            if method == "Start" && f.pending {
+            if (method == "Start" && f.pending)
+                || (method == "SelectDevices" && f.fault == "silent")
+            {
                 return;
             }
             bus.emit_signal(
                 sender,
-                &path,
+                if f.fault == "wrong path" {
+                    "/another"
+                } else {
+                    &path
+                },
                 "org.freedesktop.portal.Request",
                 "Response",
                 Some(&(code, data).to_variant()),
@@ -129,25 +156,80 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
     bus
 }
 
+fn closed(bus: &gio::DBusConnection, to: &str, path: &str) {
+    let data = (Options::new(),).to_variant();
+    bus.emit_signal(
+        Some(to),
+        path,
+        "org.freedesktop.portal.Session",
+        "Closed",
+        Some(&data),
+    )
+    .unwrap();
+}
+
+fn disconnected(bus: &gio::DBusConnection, name: String) {
+    let dbus = "org.freedesktop.DBus";
+    wait("private client disconnected", || {
+        !bus.call_sync(
+            Some(dbus),
+            "/org/freedesktop/DBus",
+            dbus,
+            "NameHasOwner",
+            Some(&(&name,).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            2000,
+            gio::Cancellable::NONE,
+        )
+        .unwrap()
+        .child_get::<bool>(0)
+    });
+}
+
 #[test]
 fn permission_and_paste() {
     if env::var_os("CLIPPY_PRIVATE_PORTAL").is_none() {
-        assert!(Command::new("timeout")
-            .args(["20", "dbus-run-session", "--"])
+        // Empty registry: a live compositor without a virtual keyboard.
+        use std::{io::Read, os::unix::net::UnixListener};
+        let socket = env::temp_dir().join(glib::uuid_string_random().as_str());
+        let listener = UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                // wl_display.get_registry followed by sync. Return wl_callback.done.
+                let mut buf = [0; 24];
+                client.read_exact(&mut buf).unwrap();
+                client.write_all(&buf[20..]).unwrap();
+                client.write_all(&(12u32 << 16).to_ne_bytes()).unwrap();
+                client.write_all(&0u32.to_ne_bytes()).unwrap();
+                let _ = client.read(&mut buf);
+            }
+        });
+        let status = Command::new("timeout")
+            .args([
+                "35",
+                "dbus-run-session",
+                "--",
+                "sh",
+                "-c",
+                r#"trap "" XFSZ; exec "$@""#,
+                "sh",
+            ])
             .arg(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "portal::permission_and_paste",
                 "--nocapture",
-                "--test-threads=1"
+                "--test-threads=1",
             ])
             .env("CLIPPY_PRIVATE_PORTAL", "1")
             .env_remove("WAYLAND_SOCKET")
-            .env("WAYLAND_DISPLAY", "/nonexistent/wayland")
+            .env("WAYLAND_DISPLAY", &socket)
             .env("XDG_CURRENT_DESKTOP", "KDE")
             .status()
-            .unwrap()
-            .success());
+            .unwrap();
+        fs::remove_file(socket).unwrap();
+        assert!(status.success());
         return;
     }
     let fake = Arc::new(Mutex::new(Fake::default()));
@@ -168,6 +250,16 @@ fn permission_and_paste() {
     let ctx = MainContext::new();
     assert!(Paster::connect().is_err());
     portal().available = true;
+    if env::var("XAUTHORITY").is_ok_and(|x| x.contains("/xvfb-run.")) {
+        assert!(Command::new(env::current_exe().unwrap())
+            .args(["--exact", "focused_entry", "--test-threads=1"])
+            .env("WAYLAND_DISPLAY", "/nonexistent/stale")
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("XDG_CURRENT_DESKTOP", "XFCE")
+            .status()
+            .unwrap()
+            .success());
+    }
     let mut p = Paster::connect().unwrap();
     assert_eq!(p.backend(), Backend::RemoteDesktop);
     assert!(p.needs_authorization());
@@ -185,6 +277,15 @@ fn permission_and_paste() {
     assert!(ctx.block_on(p.authorize(&dir)).is_err());
     assert!(p.paste(Keys::CtrlV).is_err());
     portal().no_keyboard = false;
+    for fault in ["denied", "wrong path", "silent"] {
+        portal().fault = fault;
+        let result = ctx.block_on(glib::future_with_timeout(
+            Duration::from_secs(5),
+            p.authorize(&dir),
+        ));
+        assert!(result.unwrap().is_err(), "{fault}");
+    }
+    portal().fault = "";
     let grant = |token| {
         portal().grant = Some(token);
         let mut p = Paster::connect().unwrap();
@@ -214,14 +315,21 @@ fn permission_and_paste() {
     p.paste(Keys::CtrlShiftV).unwrap();
     assert_eq!(take(), [ctrl, shift, v, up(v), up(shift), up(ctrl)]);
     let session = portal().session.clone();
-    bus.emit_signal(
+    let client = portal().client.clone();
+    let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+        | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION;
+    let other = gio::DBusConnection::for_address_sync(
+        &env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(),
+        flags,
         None,
-        &session,
-        "org.freedesktop.portal.Session",
-        "Closed",
-        Some(&(Options::new(),).to_variant()),
+        gio::Cancellable::NONE,
     )
     .unwrap();
+    closed(&other, &client, &session);
+    closed(&bus, &client, "/different");
+    thread::sleep(Duration::from_millis(50));
+    assert!(!p.needs_authorization());
+    closed(&bus, &client, &session);
     wait("closed session", || p.needs_authorization());
     let before = portal().calls;
     assert!(p.paste(Keys::CtrlV).is_err());
@@ -240,6 +348,30 @@ fn permission_and_paste() {
     drop(p);
     let mut p = Paster::connect().unwrap();
     portal().fail = None;
+    for fault in ["slow", "closed", "boolean", "stuck", "last"] {
+        let p = grant(first);
+        portal().fault = fault;
+        if fault == "last" {
+            portal().fail = Some(4);
+        }
+        let keys = if fault == "closed" {
+            Keys::CtrlShiftV
+        } else {
+            Keys::CtrlV
+        };
+        let result = p.paste_until(keys, Instant::now() + Duration::from_millis(350));
+        let sent = take();
+        assert!(result.is_err(), "{fault} {sent:?}");
+        if matches!(fault, "slow" | "closed" | "boolean") {
+            assert_eq!(sent, [ctrl, up(ctrl)]);
+        }
+        if fault == "stuck" {
+            assert!(p.needs_authorization());
+            disconnected(&bus, portal().client.clone());
+        }
+        portal().fail = None;
+        portal().fault = "";
+    }
     portal().hang = true;
     let start = Instant::now();
     assert!(ctx.block_on(p.authorize(&dir)).is_err());
@@ -253,7 +385,47 @@ fn permission_and_paste() {
         .is_err());
     assert_eq!(portal().calls, before + 3);
     assert!(p.paste(Keys::CtrlV).is_err());
+    disconnected(&bus, portal().client.clone());
     portal().pending = false;
+
+    use rustix::process::{getrlimit, setrlimit, umask, Resource, Rlimit};
+    let file = dir.join("paste-restore-token");
+    let authorize = |path: &std::path::Path| {
+        let mut p = Paster::connect().unwrap();
+        ctx.block_on(p.authorize(path)).unwrap();
+        assert!(!p.needs_authorization());
+        take();
+    };
+    authorize(&dir.join("missing"));
+    let limit = getrlimit(Resource::Fsize);
+    portal().grant = Some(next);
+    for old in [Some(first), None] {
+        if old.is_none() {
+            fs::remove_file(&file).unwrap();
+        }
+        setrlimit(
+            Resource::Fsize,
+            Rlimit {
+                current: Some(12),
+                ..limit
+            },
+        )
+        .unwrap();
+        authorize(&dir);
+        setrlimit(Resource::Fsize, limit).unwrap();
+        assert_eq!(fs::read_to_string(&file).ok().as_deref(), old);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            usize::from(old.is_some())
+        );
+    }
+    let mask = umask(rustix::fs::Mode::from_raw_mode(0o777));
+    drop(grant(first));
+    umask(mask);
+    portal().fault = "no token";
+    authorize(&dir);
+    assert!(!file.exists());
+    portal().fault = "";
     let p = grant(next);
     bus.close_sync(gio::Cancellable::NONE).unwrap();
     wait("portal restart", || p.needs_authorization());

@@ -180,7 +180,10 @@ fn focused_entry() {
     });
 
     let saw = |key, state| events.borrow().contains(&(true, key, state));
-    paster.paste(Keys::CtrlV).unwrap();
+    assert!(paster.paste_until(Keys::CtrlV, Instant::now()).is_err());
+    paster
+        .paste_until(Keys::CtrlV, Instant::now() + Duration::from_secs(1))
+        .unwrap();
     wait("Ctrl+V", || entry.text() == "ok");
     assert!(saw(Key::v, Mods::CONTROL_MASK));
     paster.paste(Keys::CtrlShiftV).unwrap();
