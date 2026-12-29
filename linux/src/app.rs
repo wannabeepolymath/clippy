@@ -210,6 +210,10 @@ impl App {
             return Ok(());
         }
         let mut history = self.history.borrow_mut();
+        // A one-copy pause belongs to the next external clipboard change.
+        if snapshot.from_clippy && history.settings().ignore_events {
+            return Ok(());
+        }
         if snapshot
             .offered
             .iter()

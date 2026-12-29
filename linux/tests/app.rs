@@ -1703,9 +1703,9 @@ fn selecting_history_preserves_one_copy_pause() {
         s.copy("First draft");
         app.event("applied");
         let settings = fs::read_to_string(s.config()).unwrap();
-        let config = toml::from_str::<clippy::settings::Config>(&settings)
-            .ok()
-            .expect("invalid settings after resuming");
+        let Ok(config) = toml::from_str::<clippy::settings::Config>(&settings) else {
+            panic!("invalid settings after resuming");
+        };
         assert!(!config.history.ignore_events && !config.history.ignore_only_next_event);
         s.copy("Second draft");
         app.event("committed");
