@@ -3,9 +3,9 @@ set -eu
 cd "$(dirname "$0")/../.."
 platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
 case ${1-} in
-  deb|rpm) ;;
+  deb|noble|rpm) ;;
   arch) platform=linux/amd64 ;;
-  *) echo "Usage: $0 deb|rpm|arch" >&2; exit 2 ;;
+  *) echo "Usage: $0 deb|noble|rpm|arch" >&2; exit 2 ;;
 esac
 image=clippy-pkg-$1
 target=$image-$(printf %s "$PWD" | cksum | cut -d' ' -f1)
@@ -24,7 +24,13 @@ if [ "$1" = arch ]; then
   exit
 fi
 
-cargo build --locked --release -p clippy
+revision=1
+if [ "$1" = noble ]; then
+  revision=1~ubuntu24.04.1
+  cargo build --locked --release -p clippy --no-default-features
+else
+  cargo build --locked --release -p clippy
+fi
 version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
 if [ "$1" = rpm ]; then
   rpmbuild -bb --define "app_version $version" linux/packaging/clippy.spec
@@ -39,7 +45,7 @@ touch debian/control
 deps=$(dpkg-shlibdeps -O pkg/usr/bin/clippy)
 cat >pkg/DEBIAN/control <<CONTROL
 Package: clippy-clipboard
-Version: $version-1
+Version: $version-$revision
 Architecture: $(dpkg --print-architecture)
 Maintainer: Clippy contributors <noreply@github.com>
 Depends: ${deps#shlibs:Depends=}

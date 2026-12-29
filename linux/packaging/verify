@@ -9,9 +9,10 @@ image=${2-}
 cd target/packages
 case $format in
   deb) image=${image:-debian:13}; set -- "${name}_$version-1_"*.deb ;;
+  noble) image=${image:-ubuntu:24.04}; set -- "${name}_$version-1~ubuntu24.04.1_"*.deb ;;
   rpm) image=${image:-fedora:45}; set -- "$name-$version-1."*.rpm ;;
   arch) image=${image:-archlinux:latest}; platform=linux/amd64; set -- "$name-$version-1-x86_64.pkg.tar.zst" ;;
-  *) echo "Usage: $0 deb|rpm|arch [image]" >&2; exit 2 ;;
+  *) echo "Usage: $0 deb|noble|rpm|arch [image]" >&2; exit 2 ;;
 esac
 [ "$#" = 1 ] && [ -f "$1" ] || { echo "Expected one $format package for $name $version" >&2; exit 1; }
 exec docker run --rm -i --init --platform "$platform" -v "$PWD/$1:/tmp/$1:ro" \
@@ -19,7 +20,7 @@ exec docker run --rm -i --init --platform "$platform" -v "$PWD/$1:/tmp/$1:ro" \
 export DEBIAN_FRONTEND=noninteractive
 license=/usr/share/licenses/$4/LICENSE
 case $1 in
-  deb)
+  deb|noble)
     license=/usr/share/doc/$4/copyright
     apt-get update -qq
     apt-get install -y --no-install-recommends "$2"
@@ -46,29 +47,44 @@ for file in $files; do
   [ -s "$file" ] || { echo "Missing or empty: $file" >&2; exit 1; }
 done
 stat -c '%n %s bytes' /usr/bin/clippy
-ldd /usr/bin/clippy
+libraries=$(ldd /usr/bin/clippy)
+echo "$libraries"
+case $1 in
+  deb|noble)
+    depends=$(dpkg-deb -f "$2" Depends)
+    echo "Depends: $depends"
+    for list in "$depends" "$libraries"; do
+      case $list in
+        *libgtk4-layer-shell*) expected=deb ;;
+        *) expected=noble ;;
+      esac
+      [ "$1" = "$expected" ] || { echo "Unexpected layer-shell dependency for $1: $list" >&2; exit 1; }
+    done
+    ;;
+esac
 actual=$(clippy --version)
 echo "$actual"
 [ "$actual" = "Clippy $3" ] || { echo "Expected Clippy $3" >&2; exit 1; }
 
 case $1 in
-  deb) apt-get install -y --no-install-recommends desktop-file-utils dbus-daemon libglib2.0-bin xvfb xauth fonts-dejavu-core ;;
+  deb|noble) apt-get install -y --no-install-recommends desktop-file-utils dbus-daemon libglib2.0-bin xvfb xauth fonts-dejavu-core ;;
   rpm) dnf install -y --setopt=install_weak_deps=False desktop-file-utils dbus-daemon dbus-tools xorg-x11-server-Xvfb xorg-x11-xauth dejavu-sans-fonts ;;
   arch) pacman --disable-sandbox -S --noconfirm --needed desktop-file-utils dbus xorg-server-xvfb xorg-xauth ttf-dejavu ;;
 esac
 desktop-file-validate "$desktop"
 export GSK_RENDERER=cairo GDK_BACKEND=x11 GTK_A11Y=none
 timeout 30 dbus-run-session -- xvfb-run -a sh -ec '
-  clippy &
+  clippy --background &
   pid=$!
   gdbus wait --session --timeout 10 io.github.wannabeepolymath.Clippy
   clippy toggle
+  clippy
   kill -0 "$pid"
   clippy quit
   wait "$pid"
 '
 case $1 in
-  deb) apt-get purge -y "$4" ;;
+  deb|noble) apt-get purge -y "$4" ;;
   rpm) dnf remove -y --no-autoremove "$4" ;;
   arch) pacman -R --noconfirm "$4" ;;
 esac
