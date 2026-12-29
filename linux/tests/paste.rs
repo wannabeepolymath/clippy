@@ -30,19 +30,23 @@ fn backend_selection() {
             } else {
                 command
                     .env("WAYLAND_DISPLAY", "/nonexistent/wayland")
+                    .env("XDG_SESSION_TYPE", "x11")
                     .env("XDG_CURRENT_DESKTOP", scenario);
             }
             assert!(command.status().unwrap().success(), "{scenario}");
         };
         check("no display");
         if env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
-            check("fallback");
+            // A stale Wayland socket must not disable XTEST on X11. The
+            // live KDE case is covered by portal::permission_and_paste.
+            check("XFCE");
             check("KDE");
+            check("Plasma");
             check("ubuntu:GNOME");
         }
         return;
     };
-    if scenario == "fallback" {
+    if scenario != "no display" {
         assert_eq!(Paster::connect().unwrap().backend(), Backend::X11Test);
         return;
     }
