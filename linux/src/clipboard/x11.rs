@@ -624,6 +624,84 @@ mod tests {
         Ok(())
     }
 
+    fn private_rich(observer: bool, kind: &str, data: Option<&[u8]>) -> Result<X11> {
+        let mut x = X11::connect()?;
+        x.observer = observer;
+        x.privacy.checking = true;
+        x.request(TARGETS, x.atoms[TARGETS])?;
+        let r = x.read.as_ref().unwrap();
+        x.conn.change_property32(
+            PropMode::REPLACE,
+            r.window,
+            r.target,
+            AtomEnum::ATOM,
+            &[x.atoms[HINT], x.atoms["UTF8_STRING"], x.atoms[kind]],
+        )?;
+        x.receive()?;
+        for bytes in [b"secret".as_slice(), b"sample"].into_iter().chain(data) {
+            let r = x.read.as_ref().unwrap();
+            x.conn
+                .change_property8(PropMode::REPLACE, r.window, r.target, r.target, bytes)?;
+            x.receive()?;
+        }
+        if observer {
+            assert!(x.snapshot.contents.is_empty());
+        }
+        Ok(x)
+    }
+
+    #[test]
+    fn privacy_rtf_aliases() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        for (kind, alias) in [(RTF[0], RTF[1]), (RTF[1], RTF[0])] {
+            let mut x = private_rich(false, kind, Some(br"{\rtf1 sample}"))?;
+            for (name, hidden) in [("text/html", false), (alias, true)] {
+                let mut s = Snapshot::default();
+                s.offered.push(name.into());
+                s.add(name, b"other".to_vec());
+                let now = Instant::now();
+                x.privacy.classify(&mut s, now, now);
+                assert_eq!(s.concealed, hidden, "{kind} to {name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_mixed_reoffers() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        for observer in [false, true] {
+            for (kind, alias, bytes) in [
+                ("text/html", "text/html", b"<b>sample</b>".as_slice()),
+                (RTF[1], RTF[0], br"{\rtf1 sample}"),
+                (RTF[0], RTF[1], br"{\rtf1 sample}"),
+            ] {
+                for readable in [true, false] {
+                    let mut x = private_rich(observer, kind, readable.then_some(bytes))?;
+                    let now = Instant::now();
+                    x.privacy.replace(now);
+                    for (name, data, hidden) in [
+                        ("image/png", bytes, false),
+                        (alias, b"different", !readable),
+                        (alias, bytes, true),
+                    ] {
+                        let mut s = Snapshot::default();
+                        s.offered.extend(["text/plain".into(), name.into()]);
+                        s.add("text/plain", b"ordinary".to_vec());
+                        s.add(name, data.to_vec());
+                        x.privacy.classify(&mut s, now, now);
+                        assert_eq!(s.concealed, hidden, "{observer} {kind} {readable} {name}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn privacy_unreadable_text() -> Result<()> {
         if !xvfb() {
@@ -665,6 +743,7 @@ mod tests {
         }
         let mut x = X11::observer().unwrap();
         for hint in [None, Some(b"public".as_slice()), Some(b"secret")] {
+            x.snapshot = Snapshot::default();
             x.privacy.checking = true;
             x.request(TARGETS, x.atoms[TARGETS])?;
             let mut targets = vec![
@@ -674,6 +753,9 @@ mod tests {
             ];
             if hint.is_some() {
                 targets.push(x.atoms[HINT]);
+            }
+            if hint != Some(b"secret") {
+                targets.push(x.atoms["text/html"]);
             }
             let r = x.read.as_ref().unwrap();
             x.conn.change_property32(

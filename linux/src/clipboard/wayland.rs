@@ -489,6 +489,58 @@ mod tests {
     }
 
     #[test]
+    fn privacy_across_observer_loss() -> Result<()> {
+        if !std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+            return Ok(());
+        }
+        let _peer = x11rb::connect(None)?; // Keep Xvfb alive across reconnect.
+        let mut observer = X11::observer();
+        let x = observer.as_mut().unwrap();
+        let start = Instant::now();
+        for text in [b"previous".as_slice(), b"current"] {
+            x.privacy.replace(start - Duration::from_secs(55));
+            x.privacy.live = Some(super::super::Private {
+                text: Some(blake3::hash(text)),
+                ..Default::default()
+            });
+        }
+        let socket = UnixStream::from(x.poll_fd().as_fd().try_clone_to_owned()?);
+        socket.shutdown(std::net::Shutdown::Both)?;
+        let mut state = State::default();
+        let mut retry = start;
+        X11::observe(&mut observer, &mut state.snapshot, None, &mut retry);
+        assert!(observer.is_none());
+        state.snapshot = Snapshot::default();
+        let mut seen = Vec::new();
+        for (seconds, text) in [
+            (1, "ordinary"),
+            (1, "previous"),
+            (1, "current"),
+            (7, "previous"),
+            (7, "current"),
+            (61, "current"),
+        ] {
+            let at = start + Duration::from_secs(seconds);
+            state.selected = Some(at);
+            state.snapshot.add("text/plain", text.as_bytes().to_vec());
+            X11::observe(
+                &mut observer,
+                &mut state.snapshot,
+                state.selected,
+                &mut retry,
+            );
+            assert_eq!(observer.is_some(), seconds >= 7);
+            state.publish(
+                observer.as_mut().map(|x| &mut x.privacy),
+                at + HOLD,
+                &mut |s| seen.push(s.concealed),
+            );
+        }
+        assert_eq!(seen, [false, true, true, false, true, false]);
+        Ok(())
+    }
+
+    #[test]
     fn privacy_bypass() {
         let start = Instant::now();
         let mut seen = Vec::new();
