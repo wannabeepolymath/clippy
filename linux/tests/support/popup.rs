@@ -148,6 +148,10 @@ fn focus_target() {
 #[gtk::test]
 #[ignore = "isolated desktop"]
 fn reopening_cancels_paste() {
+    // On headless sway the first virtual keyboard can give the target focus
+    // too late for its first paste. Keep the seat populated as on a desktop.
+    let _seat = (std::env::var("WLR_BACKENDS").as_deref() == Ok("headless"))
+        .then(|| Paster::connect().unwrap());
     let app = start();
     let (window, entry) = paste_target();
     app.record(Snapshot {
