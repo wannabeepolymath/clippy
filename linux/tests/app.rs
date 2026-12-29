@@ -1,7 +1,13 @@
 //! Run under linux/dev/headless. All residents share the same session bus.
 use clippy::clipboard::Clipboard;
 use clippy_core::{Content, History, Settings, TEXT};
-use gtk::glib::monotonic_time;
+use gtk::{
+    gio,
+    glib::{self, monotonic_time, prelude::ToVariant},
+};
+#[path = "support/panel.rs"]
+mod panel;
+use panel::*;
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
@@ -520,7 +526,11 @@ fn no_bus_cannot_start_another_recorder_or_fake_quit() {
         };
         let mut start = s.command();
         offline(&mut start);
-        let mut app = s.launch(&mut start);
+        let mut app = s.launch(start.arg("toggle"));
+        app.event("paint");
+        s.focus();
+        s.key("Escape");
+        app.event("closed");
         for action in ["toggle", "quit"] {
             let mut cmd = Command::new("timeout");
             offline(&mut cmd);
@@ -533,6 +543,13 @@ fn no_bus_cannot_start_another_recorder_or_fake_quit() {
         run("kill", &["-TERM", &app.child.id().to_string()]);
         finish(&mut app.child);
         assert_eq!(s.history().unpinned()[0].number_of_copies, 1);
+        let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|l| *l == "Clippy: tray icon unavailable")
+                .count(),
+            1
+        );
         let mut restarted = s.start(&["toggle"]);
         restarted.event("paint");
         s.invoke(&["quit"]);
@@ -1057,6 +1074,10 @@ fn bottom_pins_on_startup() {
 fn preferences(s: &Session, app: &Resident) {
     s.popup(app);
     s.key("ctrl+comma");
+    focus_preferences(s, app);
+}
+
+fn focus_preferences(s: &Session, app: &Resident) {
     app.event("preferences");
     if s.wayland {
         let start = Instant::now();
@@ -1120,18 +1141,21 @@ fn live_preferences_survive_restart() {
 
 #[test]
 fn one_copy_pause_is_consumed() {
-    desktop(|s| {
+    with_panel(async |s, bus, items| {
         fs::write(
             s.config(),
             "ignore_events = true\nignore_only_next_event = true",
         )
         .unwrap();
         let app = s.start(&[]);
+        let name = registered(items).await;
+        assert!(!paused(bus, &name).await);
         s.popup(&app);
         s.key("ctrl+comma");
         app.event("preferences");
         s.copy("skip this");
         app.event("applied");
+        assert!(!paused(bus, &name).await);
         let config: clippy::settings::Config =
             toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
         assert!(!config.history.ignore_events && !config.history.ignore_only_next_event);
@@ -1274,9 +1298,12 @@ fn unrelated_edit_keeps_unbounded_history() {
 
 #[test]
 fn pause_recording_takes_effect_immediately() {
-    desktop(|s| {
+    with_panel(async |s, bus, items| {
         let app = s.start(&[]);
-        preferences(s, &app);
+        let name = registered(items).await;
+        assert!(!paused(bus, &name).await);
+        click(bus, &name, 3).await;
+        focus_preferences(s, &app);
         s.key("ctrl+Page_Up");
         thread::sleep(Duration::from_millis(400));
         s.key(if s.wayland {
@@ -1286,14 +1313,24 @@ fn pause_recording_takes_effect_immediately() {
         });
         s.key("space");
         app.event("applied");
+        assert!(paused(bus, &name).await);
         s.copy("skip");
         thread::sleep(Duration::from_millis(200));
         assert!(s.titles().is_empty());
         s.key("space");
         app.event("applied");
+        assert!(!paused(bus, &name).await);
         s.copy("keep");
         app.event("committed");
         assert_eq!(s.titles(), ["keep"]);
+
+        // The open switch must also reflect the menu: Space should resume.
+        click(bus, &name, 2).await;
+        app.event("applied");
+        assert!(paused(bus, &name).await);
+        s.key("space");
+        app.event("applied");
+        assert!(!paused(bus, &name).await);
     });
 }
 
@@ -1379,5 +1416,156 @@ fn benchmark_blob_reads() {
             }
             report(&format!("{kind} {bytes} bytes"), times);
         }
+    });
+}
+
+type Items = async_channel::Receiver<String>;
+
+fn with_panel(test: impl AsyncFnOnce(&Session, &gio::DBusConnection, &Items)) {
+    desktop(|s| {
+        glib::MainContext::new().block_on(async {
+            let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
+            let (tx, items) = async_channel::unbounded();
+            let watcher = watch(&bus, tx, Default::default());
+            own(&bus, true).await;
+            test(s, &bus, &items).await;
+            own(&bus, false).await;
+            bus.unregister_object(watcher).unwrap();
+        });
+    });
+}
+
+async fn registered(items: &Items) -> String {
+    glib::future_with_timeout(Duration::from_secs(3), items.recv())
+        .await
+        .expect("no tray registration")
+        .unwrap()
+}
+
+async fn click(bus: &gio::DBusConnection, name: &str, id: i32) {
+    call(
+        bus,
+        name,
+        "/Menu",
+        MENU,
+        "Event",
+        (id, "clicked", 0.to_variant(), 0u32),
+    )
+    .await;
+}
+
+async fn paused(bus: &gio::DBusConnection, name: &str) -> bool {
+    let states = call(
+        bus,
+        name,
+        "/Menu",
+        MENU,
+        "GetGroupProperties",
+        (vec![2], vec!["toggle-state"]),
+    )
+    .await
+    .child_get::<Vec<(i32, Properties)>>(0);
+    states[0].1["toggle-state"] == 1.to_variant()
+}
+
+#[test]
+fn tray_pause_and_resume() {
+    with_panel(async |s, bus, items| {
+        let app = s.start(&[]);
+        let name = registered(items).await;
+        for expected in [true, false] {
+            click(bus, &name, 2).await;
+            app.event("applied");
+            assert_eq!(paused(bus, &name).await, expected);
+            let config: clippy::settings::Config =
+                toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
+            assert_eq!(config.history.ignore_events, expected);
+            if expected {
+                s.copy("skipped");
+                thread::sleep(Duration::from_millis(200));
+                assert!(s.titles().is_empty());
+            } else {
+                s.copy("recorded");
+                app.event("committed");
+                assert_eq!(s.titles(), ["recorded"]);
+            }
+        }
+    });
+}
+
+#[test]
+fn tray_activate_and_quit() {
+    with_panel(async |s, bus, items| {
+        let mut app = s.start(&[]);
+        let name = registered(items).await;
+        for event in ["paint", "closed"] {
+            call(bus, &name, "/StatusNotifierItem", ITEM, "Activate", (0, 0)).await;
+            app.event(event);
+        }
+        click(bus, &name, 4).await;
+        finish(&mut app.child);
+        fs::File::open(s.database().parent().unwrap())
+            .unwrap()
+            .try_lock()
+            .unwrap();
+    });
+}
+
+#[test]
+fn tray_visibility_changes_live() {
+    with_panel(async |s, bus, items| {
+        fs::write(s.config(), "show_tray_icon = false\n").unwrap();
+        let app = s.start(&[]);
+        preferences(s, &app);
+        glib::timeout_future(Duration::from_millis(200)).await;
+        assert!(items.is_empty());
+        // From search mode through formatting to the tray switch.
+        s.key("Tab");
+        s.key("Tab");
+        s.key("space");
+        app.event("applied");
+        let name = registered(items).await;
+        glib::timeout_future(Duration::from_millis(400)).await;
+        assert!(items.is_empty());
+        s.key("space");
+        app.event("applied");
+        let start = Instant::now();
+        while call(bus, DAEMON, PATH, DAEMON, "NameHasOwner", (&name,))
+            .await
+            .child_get::<bool>(0)
+        {
+            assert!(start.elapsed() < TIMEOUT);
+            glib::timeout_future(Duration::from_millis(25)).await;
+        }
+        assert!(items.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires /target/release/clippy and a headless session"]
+fn benchmark_tray_idle() {
+    with_panel(async |s, bus, items| {
+        let mut app = s.launch(
+            Command::new("/target/release/clippy")
+                .env("XDG_DATA_HOME", s.root.join("data"))
+                .env("XDG_CONFIG_HOME", s.root.join("config")),
+        );
+        let name = registered(items).await;
+        assert!(!paused(bus, &name).await);
+        for label in ["panel", "no panel"] {
+            glib::timeout_future(Duration::from_secs(2)).await;
+            let before = cpu_ticks(app.child.id());
+            glib::timeout_future(Duration::from_secs(10)).await;
+            eprintln!(
+                "{label}: {} CPU ticks over 10s",
+                cpu_ticks(app.child.id()) - before
+            );
+            if label == "panel" {
+                own(bus, false).await;
+            }
+        }
+        own(bus, true).await;
+        click(bus, &name, 4).await;
+        finish(&mut app.child);
     });
 }

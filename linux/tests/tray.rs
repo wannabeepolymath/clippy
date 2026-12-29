@@ -8,12 +8,9 @@ use std::{
     cell::Cell, collections::HashMap, env, fs, path::Path, process::Command, rc::Rc, time::Duration,
 };
 
-const DAEMON: &str = "org.freedesktop.DBus";
-const PATH: &str = "/org/freedesktop/DBus";
-const WATCHER: &str = "org.kde.StatusNotifierWatcher";
-const ITEM: &str = "org.kde.StatusNotifierItem";
-const MENU: &str = "com.canonical.dbusmenu";
-type Properties = HashMap<String, Variant>;
+#[path = "support/panel.rs"]
+mod panel;
+use panel::*;
 type Layout = (i32, Properties, Vec<Variant>);
 
 #[test]
@@ -44,37 +41,6 @@ fn tray() {
     }
 }
 
-async fn call(
-    bus: &gio::DBusConnection,
-    to: &str,
-    path: &str,
-    interface: &str,
-    method: &str,
-    args: impl ToVariant,
-) -> Variant {
-    bus.call_future(
-        Some(to),
-        path,
-        interface,
-        method,
-        Some(&args.to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        3000,
-    )
-    .await
-    .unwrap_or_else(|e| panic!("{method}: {e}"))
-}
-
-async fn own(bus: &gio::DBusConnection, acquire: bool) {
-    let reply = if acquire {
-        call(bus, DAEMON, PATH, DAEMON, "RequestName", (WATCHER, 4u32)).await
-    } else {
-        call(bus, DAEMON, PATH, DAEMON, "ReleaseName", (WATCHER,)).await
-    };
-    assert_eq!(reply.child_get::<u32>(0), 1);
-}
-
 // Fields 14 and 15 are process-wide user and system time (100 ticks/s here).
 fn cpu_ticks() -> u64 {
     fs::read_to_string("/proc/self/stat")
@@ -99,12 +65,6 @@ async fn idle(label: &str) {
 
 async fn panel() {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
-    let info = gio::DBusNodeInfo::for_xml(
-        r#"<node><interface name="org.kde.StatusNotifierWatcher">
-      <method name="RegisterStatusNotifierItem"><arg type="s"/></method>
-    </interface></node>"#,
-    )
-    .unwrap();
     let (tx, registrations) = async_channel::unbounded();
     let (events, actions) = async_channel::unbounded();
     let tray = Tray::new(move |a| events.try_send(a).unwrap()).unwrap();
@@ -114,23 +74,7 @@ async fn panel() {
     glib::timeout_future(Duration::from_millis(200)).await;
 
     let silent = Rc::new(Cell::new(false));
-    let muted = silent.clone();
-    let watcher = bus
-        .register_object(
-            "/StatusNotifierWatcher",
-            &info.lookup_interface(WATCHER).unwrap(),
-        )
-        .method_call(move |_, sender, _, _, _, args, reply| {
-            let name = args.child_get::<String>(0);
-            assert_eq!(Some(name.as_str()), sender);
-            tx.try_send(name).unwrap();
-            if !muted.get() {
-                reply.return_value(None);
-            }
-        })
-        .build()
-        .unwrap();
-
+    let watcher = watch(&bus, tx, silent.clone());
     glib::timeout_future(Duration::from_millis(1500)).await;
     assert_eq!(registrations.len(), 1, "watcher exported its object late");
     let name = registrations.recv().await.unwrap();
