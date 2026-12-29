@@ -104,8 +104,10 @@ final class ModelStore {
     slots[slot] = new
   }
 
-  func read() throws -> [Copy] {
-    let copies = try context.fetch(FetchDescriptor<Entry>()).map(\.copy)
+  func read(prefetch: Bool = false) throws -> [Copy] {
+    var descriptor = FetchDescriptor<Entry>()
+    if prefetch { descriptor.relationshipKeyPathsForPrefetching = [\.contents] }
+    let copies = try context.fetch(descriptor).map(\.copy)
     let count = try context.fetchCount(FetchDescriptor<Part>())
     precondition(count == copies.reduce(0) { $0 + $1.contents.count })
     return copies
@@ -390,6 +392,10 @@ func verify(_ paths: [URL], _ expected: [Copy]) throws {
   print("Verified all three stores after reopening")
 }
 
+#if CORE_BENCH
+try runStorageTrial()
+#else
 try compare(capacity: 200, large: false)
 try compare(capacity: 999, large: false)
 try compare(capacity: 200, large: true)
+#endif
