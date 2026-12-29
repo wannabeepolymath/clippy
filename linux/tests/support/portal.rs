@@ -127,9 +127,21 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                     assert_eq!(opts["types"], 1u32.to_variant());
                     assert_eq!(opts["persist_mode"], 2u32.to_variant());
                     f.restore = opts.get("restore_token").map(|t| t.get().unwrap());
+                    if f.fault == "cancel select" {
+                        code = 1;
+                    }
                 }
                 "Start" => {
-                    if let Some(grant) = f.grant {
+                    if f.fault == "bus error" {
+                        reply.return_dbus_error("org.freedesktop.DBus.Error.Failed", "failed");
+                        return;
+                    }
+                    if f.fault == "closed during start" {
+                        closed(&bus, sender.unwrap(), &f.session);
+                    }
+                    if f.fault == "failed start" {
+                        code = 2;
+                    } else if let Some(grant) = f.grant {
                         data.insert("devices".into(), u32::from(!f.no_keyboard).to_variant());
                         if f.fault != "no token" {
                             data.insert("restore_token".into(), grant.to_variant());
@@ -187,7 +199,7 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
             };
             bus.emit_signal(
                 sender,
-                if f.fault == "wrong path" {
+                if f.fault == "wrong path" || (method == "Start" && f.fault == "other request") {
                     "/another"
                 } else {
                     &path
@@ -197,6 +209,9 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 body.as_ref(),
             )
             .unwrap();
+            if method == "Start" && f.fault == "decline" {
+                closed(&bus, sender.unwrap(), &f.session);
+            }
         })
         .build()
         .unwrap();
@@ -410,6 +425,27 @@ fn permission_and_paste() {
         assert!(!Paster::saved_permission(&dir));
     }
     assert_eq!(portal().calls, before);
+    portal().grant = None;
+    assert!(ctx.block_on(p.authorize(&dir)).is_err());
+    assert!(file.exists()); // No restore token was offered.
+    fs::write(&file, first).unwrap();
+    for fault in [
+        "failed start",
+        "closed during start",
+        "bus error",
+        "trailing",
+        "cancel select",
+        "other request",
+    ] {
+        portal().fault = fault;
+        assert!(ctx.block_on(p.authorize(&dir)).is_err(), "{fault}");
+        assert!(fs::read_to_string(&file).unwrap() == first, "{fault}");
+    }
+    portal().fault = "decline";
+    assert!(ctx.block_on(p.authorize(&dir)).is_err());
+    assert!(portal().restore.as_deref() == Some(first));
+    assert!(!file.exists());
+    portal().fault = "";
     drop(grant(first));
     assert!(Paster::saved_permission(&dir));
     assert!(portal().restore.is_none());
@@ -794,6 +830,21 @@ fn application_portal(checked: bool) {
             assert_eq!(state().calls, 0);
         }
         let token = "04fa1a52-0862-48f6-a612-63caeb5fa9e1";
+        fs::write(&file, token).unwrap();
+        let app = start();
+        wait("restore declined", || state().calls == 3);
+        preferences();
+        ui("see", "Keyboard access not allowed");
+        ui("see", "Allow");
+        quit(app);
+        assert!(state().restore.as_deref() == Some(token));
+        let app = start();
+        preferences();
+        ui("see", "Keyboard access not allowed");
+        quit(app);
+        assert_eq!(state().calls, 3, "declined restore prompted again");
+        assert!(!file.exists());
+
         state().grant = Some(token);
         fs::write(&file, token).unwrap();
         fs::write(
