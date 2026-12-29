@@ -81,7 +81,8 @@ window.clippy-popup {
   font-variant-numeric: tabular-nums;
 }
 
-.clippy-popup .preview .name {
+.clippy-popup .preview .name,
+.clippy-popup .preview .unavailable {
   opacity: 0.72;
 }
 
