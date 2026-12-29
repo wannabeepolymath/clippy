@@ -1,4 +1,4 @@
-//! Run in an isolated Xvfb session with GTK_A11Y=test. xdotool drives the
+//! Run with linux/dev/widget-tests. xdotool drives the
 //! real capture controller, GtkText input method and pointer controllers.
 use super::*;
 use std::{cell::RefCell, process::Command, time::Duration};
@@ -96,7 +96,7 @@ fn selected(id: i64) -> Action {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn query_scrolls_to_visible_first_match() {
     check(|popup, log| {
         keys("End Return");
@@ -113,7 +113,7 @@ fn query_scrolls_to_visible_first_match() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn refresh_keeps_id_or_nearest_position() {
     check(|popup, log| {
         keys("End alt+Delete");
@@ -140,7 +140,7 @@ fn refresh_keeps_id_or_nearest_position() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn footer_requires_explicit_tab_and_plain_enter() {
     check(|popup, log| {
         keys("End Down Return");
@@ -161,7 +161,7 @@ fn footer_requires_explicit_tab_and_plain_enter() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn hover_does_not_arm_clear_all() {
     check(|popup, log| {
         let button = &popup.0.buttons[1];
@@ -179,7 +179,7 @@ fn hover_does_not_arm_clear_all() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb, GTK_A11Y=test"]
+#[ignore = "linux/dev/widget-tests"]
 fn tab_exposes_footer_to_accessibility() {
     check(|popup, log| {
         let current = || {
@@ -199,7 +199,7 @@ fn tab_exposes_footer_to_accessibility() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn input_method_commits_and_cancels() {
     check(|popup, log| {
         keys("ctrl+shift+u 2 6 0 3 Return");
@@ -216,7 +216,7 @@ fn input_method_commits_and_cancels() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn number_row_on_shifted_layout() {
     check(|_, log| {
         keys("alt+1 alt+shift+1");
@@ -235,7 +235,7 @@ fn number_row_on_shifted_layout() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn home_end_edit_search() {
     check(|popup, log| {
         keys("g i t Home x End y");
@@ -248,7 +248,7 @@ fn home_end_edit_search() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn pinned_images_keep_both_icons() {
     check(|popup, _| {
         let image = Row {
@@ -312,7 +312,7 @@ fn thumbnail_batch_stops_on_hide_or_replacement() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn pins_fit_their_rows_and_scroll_after_four() {
     check(|popup, _| {
         for n in [1, 2, 4, 8, 1] {
@@ -332,7 +332,7 @@ fn pins_fit_their_rows_and_scroll_after_four() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn bottom_pins_follow_visual_order_and_keep_shortcuts() {
     check(|popup, log| {
         let pins = || {
@@ -427,7 +427,7 @@ fn descendant<T: IsA<gtk::Widget>>(widget: &impl IsA<gtk::Widget>) -> Option<T> 
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb, GTK_A11Y=test"]
+#[ignore = "linux/dev/widget-tests"]
 fn preview_follows_selection_and_drops_stale_replies() {
     check(|popup, _| {
         let requests = Rc::new(RefCell::new(vec![]));
@@ -508,7 +508,7 @@ fn preview_follows_selection_and_drops_stale_replies() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn preview_waits_for_rest_and_respects_manual_close() {
     check(|popup, _| {
         let requests = Rc::new(RefCell::new(vec![]));
@@ -549,9 +549,55 @@ fn preview_waits_for_rest_and_respects_manual_close() {
     });
 }
 
+// Headless sway starts without input devices. Hold a keyboard so ephemeral
+// wtype keyboards coming and going don't take focus from the popup.
+fn keyboard() -> Option<crate::paste::Paster> {
+    (std::env::var("WLR_BACKENDS").as_deref() == Ok("headless"))
+        .then(|| crate::paste::Paster::connect().unwrap())
+}
+
+fn wayland_pointer() -> impl Fn(u32) {
+    use wayland_client::{
+        delegate_noop,
+        globals::{registry_queue_init, GlobalListContents},
+        protocol::wl_registry,
+        Connection, Dispatch, QueueHandle,
+    };
+    use wayland_protocols_wlr::virtual_pointer::v1::client::{
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1 as Manager,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1 as Pointer,
+    };
+    struct State;
+    delegate_noop!(State: Manager);
+    delegate_noop!(State: Pointer);
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    let conn = Connection::connect_to_env().unwrap();
+    let (globals, queue) = registry_queue_init::<State>(&conn).unwrap();
+    let handle = queue.handle();
+    let manager: Manager = globals.bind(&handle, 1..=1, ()).unwrap();
+    let pointer = manager.create_virtual_pointer(None, &handle, ());
+    move |x| {
+        pointer.motion_absolute((glib::monotonic_time() / 1000) as u32, x, 360, 1280, 720);
+        pointer.frame();
+        conn.roundtrip().unwrap();
+        settle();
+    }
+}
+
 #[gtk::test]
-#[ignore = "isolated Xvfb or headless sway with a pointer at 1280x720"]
+#[ignore = "linux/dev/widget-tests"]
 fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
+    let _keyboard = keyboard();
     let app = application();
     let actions = Log::default();
     let log = actions.clone();
@@ -564,13 +610,16 @@ fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
     popup.on_preview_request(move |_, id| received.borrow_mut().push(id));
     popup.set_rows(vec![], (1..=5).map(row).collect());
     // The third row is in the middle of a five-row popup.
-    if x11 {
+    let pointer = if x11 {
         assert!(std::env::var("XAUTHORITY").unwrap().contains("/xvfb-run."));
         run("xdotool mousemove 100 150");
+        None
     } else {
         assert_eq!(std::env::var("WLR_BACKENDS").unwrap(), "headless");
-        run("swaymsg seat seat0 cursor set 640 360");
-    }
+        let pointer = wayland_pointer();
+        pointer(520);
+        Some(pointer)
+    };
     popup.show();
     settle();
     if x11 {
@@ -591,10 +640,10 @@ fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
         );
     };
     check(1);
-    if x11 {
-        run("xdotool mousemove 101 150");
+    if let Some(pointer) = pointer.as_ref() {
+        pointer(521);
     } else {
-        run("swaymsg seat seat0 cursor move 1 0");
+        run("xdotool mousemove 101 150");
     }
     check(3);
     if x11 {
@@ -610,8 +659,9 @@ fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb or headless sway"]
+#[ignore = "linux/dev/widget-tests"]
 fn preview_fits_display() {
+    let _keyboard = keyboard();
     let app = application();
     let popup = Popup::new(&app, |_| {});
     let ui = &popup.0;
@@ -725,7 +775,7 @@ fn preview_fits_display() {
 }
 
 #[gtk::test]
-#[ignore = "isolated Xvfb"]
+#[ignore = "linux/dev/widget-tests"]
 fn unanswered_preview_has_a_message_and_accepts_a_reply() {
     check(|popup, _| {
         popup.on_preview_request(|_, _| {});
