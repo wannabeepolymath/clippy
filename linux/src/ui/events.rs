@@ -642,5 +642,17 @@ fn unanswered_preview_has_a_message_and_accepts_a_reply() {
         popup.set_preview(1, preview("Fresh clip"));
         settle();
         assert!(descendant::<gtk::Grid>(&pane).is_some());
+        popup.set_preview(
+            1,
+            Preview {
+                content: PreviewContent::Unavailable,
+                ..preview("")
+            },
+        );
+        assert_eq!(
+            descendant::<gtk::Label>(&pane).unwrap().text(),
+            "Preview unavailable"
+        );
+        assert!(descendant::<gtk::Grid>(&pane).is_none());
     });
 }
