@@ -571,6 +571,10 @@ fn preview_fits_display() {
     popup.set_preview_options(false, Duration::ZERO);
     popup.on_preview_request(|popup, id| popup.set_preview(id, preview(&format!("Clip {id}"))));
     popup.set_rows(vec![], (1..=20).map(row).collect());
+    if x11 {
+        // On small Xvfb displays the pointer starts over a row.
+        run("xdotool mousemove 0 0");
+    }
     popup.show();
     settle();
     let screen = display
@@ -606,7 +610,12 @@ fn preview_fits_display() {
         assert!(!value.layout().is_ellipsized(), "{}", value.text());
         label = value.next_sibling();
     }
-    if centered < 206 && x != 0 {
+    let room = if x11 {
+        screen.width() - x - 450
+    } else {
+        centered
+    };
+    if room < 206 {
         assert_eq!((px, surface.width()), (x, 450));
         let search = ui.search.compute_bounds(&ui.window).unwrap();
         assert!(py >= y + (search.y() + search.height()) as i32);
@@ -620,7 +629,7 @@ fn preview_fits_display() {
         send("F4");
         assert!(descendant::<gtk::Popover>(&ui.window).is_none());
     } else {
-        assert_eq!(surface.width(), (screen.width() - x - 456).min(400));
+        assert_eq!(surface.width(), (room - 6).min(400));
         assert!(px >= x + 450 || px + surface.width() <= x);
     }
     popup.hide();
