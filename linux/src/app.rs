@@ -1043,6 +1043,71 @@ mod delayed_copy {
         check_pause(false);
     }
 
+    fn check_paused_clear(pending: u64) {
+        assert!(std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")));
+        let app = start();
+        app.preferences();
+        let at = app.clipboard.changes.current();
+        gtk::Window::list_toplevels()
+            .iter()
+            .find_map(next_copy_switch)
+            .unwrap()
+            .set_active(true);
+
+        // Advance the real announcement count without pumping GTK. Deliver
+        // the ignored offer and any ordinary selections by hand after clear.
+        let owner = Clipboard::connect(|_| {}).unwrap();
+        let through = at + 1 + pending;
+        for n in at + 1..=through {
+            owner.set(external(n, "pending").contents).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.clipboard.changes.current() < through {
+            assert!(Instant::now() < deadline, "missing X11 announcement");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.clear(false, Clipboard::clear).unwrap();
+        app.record(external(at, "before pause")).unwrap();
+        app.record(Snapshot {
+            from_clippy: true,
+            ..external(at + 1, "own")
+        })
+        .unwrap();
+        app.record(Snapshot {
+            offered: vec!["org.nspasteboard.ConcealedType".into()],
+            ..external(at + 1, "ignored")
+        })
+        .unwrap();
+        assert!(app.history.borrow().settings().ignore_only_next_event);
+        for n in at + 2..=through {
+            app.record(external(n, "pending")).unwrap();
+            assert!(!app.history.borrow().settings().ignore_events);
+        }
+        assert!(app.history.borrow().unpinned().is_empty());
+        app.record(external(through + 1, "fresh")).unwrap();
+        assert_eq!(recorded(&app, "fresh"), pending > 0);
+        app.record(external(through + 2, "public")).unwrap();
+        assert!(recorded(&app, "public"));
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn pending_copy_consumes_pause_across_clear() {
+        check_paused_clear(1);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn later_pending_copies_stay_cleared_after_pause() {
+        check_paused_clear(2);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn clear_without_eligible_copy_keeps_pause_armed() {
+        check_paused_clear(0);
+    }
+
     fn check_clear(delayed: bool) {
         let app = start();
         assert!(!app.config.borrow().linux.clear_system_clipboard);
