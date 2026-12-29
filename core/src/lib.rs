@@ -121,6 +121,12 @@ pub struct History {
     unpinned: Vec<Item>,
 }
 
+impl Drop for History {
+    fn drop(&mut self) {
+        let _ = self.checkpoint();
+    }
+}
+
 impl History {
     pub fn open(path: &Path, settings: Settings) -> Result<Self> {
         Self::init(storage::open(path)?, settings)
@@ -135,13 +141,27 @@ impl History {
         let tx = db.transaction()?;
         let (pinned, unpinned) = storage::load(&tx, &settings)?;
         tx.commit()?;
-        Ok(Self {
+        let mut history = Self {
             db,
             pinned,
             unpinned,
             ignore_patterns: settings.patterns(),
             settings,
-        })
+        };
+        history.checkpoint()?;
+        Ok(history)
+    }
+
+    /// Copy committed WAL pages into the database without waiting for readers.
+    /// Call when idle. Commits are durable before this runs.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        let busy: i32 = self
+            .db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err("History checkpoint busy".into());
+        }
+        Ok(())
     }
 
     pub fn settings(&self) -> &Settings {
@@ -262,12 +282,14 @@ impl History {
             return Ok(None);
         }
         let raw = content::title_source(&contents);
-        let id = storage::store(&tx, &raw, application, now_ms, &contents, &hashes)?;
-        // As in Swift, free the last existing slot before inserting a new copy.
+        let id = storage::store_item(&tx, &raw, application, now_ms)?;
+        // Reserve seq before eviction, but finish the index changes before large
+        // contents spill to the WAL and revisiting a page forces a checksum rewrite.
         let keep = self.settings.size - 1;
         if self.unpinned.len() > keep {
             storage::delete_tail(&tx, &self.unpinned[keep..])?;
         }
+        storage::store_contents(&tx, id, &contents, &hashes)?;
         tx.commit()?;
         self.unpinned.truncate(keep);
         let item = Item {

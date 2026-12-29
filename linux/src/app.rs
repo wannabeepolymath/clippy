@@ -49,6 +49,7 @@ enum Paste {
 pub struct App {
     pub disconnected: Cell<bool>,
     history: RefCell<History>,
+    checkpoint_timer: Cell<Option<glib::SourceId>>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
     resumed_at: Cell<Option<u64>>,
@@ -120,6 +121,7 @@ impl App {
             Self {
                 disconnected: Cell::new(false),
                 history: history.into(),
+                checkpoint_timer: Cell::default(),
                 clipboard,
                 generation,
                 resumed_at: Cell::default(),
@@ -145,6 +147,15 @@ impl App {
                     .find(|w| w.is::<gtk::ApplicationWindow>())
                     .expect("popup window"),
                 _resident_lock: lock,
+            }
+        });
+        let weak = Rc::downgrade(&app);
+        application.connect_shutdown(move |_| {
+            if let Some(app) = weak.upgrade() {
+                if let Some(timer) = app.checkpoint_timer.take() {
+                    timer.remove();
+                }
+                app.checkpoint();
             }
         });
         app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
@@ -200,7 +211,13 @@ impl App {
         self.history.borrow().contents(id)
     }
 
-    fn record(&self, snapshot: Snapshot) -> Result<()> {
+    fn checkpoint(&self) {
+        if self.history.borrow_mut().checkpoint().is_err() {
+            eprintln!("Clippy: could not checkpoint clipboard history");
+        }
+    }
+
+    fn record(self: &Rc<Self>, snapshot: Snapshot) -> Result<()> {
         if !snapshot.from_clippy
             && self
                 .resumed_at
@@ -247,6 +264,17 @@ impl App {
         }
         if let Some(id) = added {
             mark("committed");
+            if let Some(timer) = self.checkpoint_timer.take() {
+                timer.remove();
+            }
+            let weak = Rc::downgrade(self);
+            let timer = glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                if let Some(app) = weak.upgrade() {
+                    app.checkpoint_timer.take();
+                    app.checkpoint();
+                }
+            });
+            self.checkpoint_timer.set(Some(timer));
             if self.popup.preview_id() == Some(id) {
                 self.request_preview(id);
             }

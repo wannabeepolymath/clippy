@@ -1052,3 +1052,153 @@ fn canonical_search_highlights_original_bytes_in_both_directions() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn eviction_keeps_pins_and_assigns_sequence_before_deleting_the_tail() -> Result<()> {
+    for (sort_by, expected, evicted) in [
+        (SortBy::FirstCopiedAt, [5, 4, 3], 2),
+        (SortBy::LastCopiedAt, [5, 2, 4], 3),
+        (SortBy::NumberOfCopies, [2, 3, 5], 4),
+    ] {
+        let dir = TempDir::new("eviction");
+        let settings = Settings {
+            size: 3,
+            sort_by,
+            ..Settings::default()
+        };
+        let mut h = History::open(&dir.path(), settings.clone())?;
+        let pin = add(&mut h, "pin", 0);
+        h.toggle_pin(pin)?;
+        add(&mut h, "a", 1);
+        add(&mut h, "b", 2);
+        add(&mut h, "c", 3);
+        assert_eq!(add(&mut h, "a", 4), 2);
+        // A backwards clock puts the highest seq at the tail in last-copy order.
+        assert_eq!(add(&mut h, "b", 0), 3);
+        assert_eq!(add(&mut h, "new", 6), 5);
+        let check = |h: &History| -> Result<()> {
+            assert_eq!(ids(h.pinned()), [pin]);
+            assert_eq!(ids(h.unpinned()), expected);
+            assert!(h.contents(evicted)?.is_empty());
+            Ok(())
+        };
+        check(&h)?;
+        drop(h);
+        check(&History::open(&dir.path(), settings)?)?;
+        let db = Connection::open(dir.path())?;
+        let seq: i64 = db.query_row("SELECT seq FROM items WHERE id=5", [], |r| r.get(0))?;
+        assert_eq!(seq, 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_contents_insert_restores_the_evicted_item() -> Result<()> {
+    let dir = TempDir::new("failed-contents");
+    let settings = Settings {
+        size: 1,
+        ..Settings::default()
+    };
+    let mut h = History::open(&dir.path(), settings.clone())?;
+    let old = add(&mut h, "old", 1);
+    let before = h.unpinned().to_vec();
+    let db = Connection::open(dir.path())?;
+    db.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON contents
+         WHEN NEW.position=1 AND NOT EXISTS (SELECT 1 FROM items WHERE id=1)
+         BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+    )?;
+    let offer = vec![plain("new"), part(HTML, "<b>new</b>")];
+    assert!(h.add(offer.clone(), None, 2).is_err());
+    assert_eq!(h.unpinned(), before);
+    assert_eq!(h.contents(old)?, [plain("old")]);
+    drop(h);
+    let mut h = History::open(&dir.path(), settings)?;
+    assert_eq!(h.unpinned(), before);
+    assert_eq!(h.contents(old)?, [plain("old")]);
+    db.execute_batch("DROP TRIGGER fail")?;
+    assert_eq!(h.add(offer.clone(), None, 2)?, Some(old + 1));
+    assert_eq!(h.contents(old + 1)?, offer);
+    assert!(h.contents(old)?.is_empty());
+    Ok(())
+}
+
+fn image(mib: usize, byte: u8) -> Content {
+    Content {
+        kind: "image/png".into(),
+        data: vec![byte; mib << 20],
+    }
+}
+
+#[test]
+fn committed_copies_survive_exit_before_checkpoint() -> Result<()> {
+    const CHILD_DB: &str = "CLIPPY_TEST_CRASH_DB";
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let mut h = History::open(path.as_ref(), Settings::default())?;
+        let pin = add(&mut h, "pin", 1);
+        h.toggle_pin(pin)?;
+        h.add(vec![image(6, 42)], None, 2)?;
+        // Exit with the connection open, bypassing History and SQLite destructors.
+        std::process::exit(0);
+    }
+
+    let dir = TempDir::new("crash");
+    let path = dir.path();
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "committed_copies_survive_exit_before_checkpoint"])
+        .env(CHILD_DB, &path)
+        .status()?;
+    assert!(status.success());
+    assert!(path.metadata()?.len() < 6 << 20);
+    assert!(path.with_extension("sqlite-wal").metadata()?.len() > 6 << 20);
+    let h = History::open(&path, Settings::default())?;
+    assert!(path.metadata()?.len() > 6 << 20);
+    assert_eq!(ids(h.pinned()), [1]);
+    assert_eq!(ids(h.unpinned()), [2]);
+    assert_eq!(h.contents(1)?, [plain("pin")]);
+    assert!(h.contents(2)? == [image(6, 42)]);
+    Ok(())
+}
+
+#[test]
+fn idle_and_close_checkpoint_without_new_writes() -> Result<()> {
+    memory().checkpoint()?;
+    let dir = TempDir::new("idle");
+    let path = dir.path();
+    let mut h = History::open(&path, Settings::default())?;
+    h.checkpoint()?;
+    // Keep another connection open to rule out SQLite's last-close checkpoint.
+    let db = Connection::open(&path)?;
+    db.execute_batch("SELECT count(*) FROM items")?;
+    let start = path.metadata()?.len();
+    h.add(vec![image(6, 1)], None, 1)?;
+    assert_eq!(path.metadata()?.len(), start);
+    h.checkpoint()?;
+    let flushed = path.metadata()?.len();
+    assert!(flushed > start);
+    h.checkpoint()?;
+    assert_eq!(path.metadata()?.len(), flushed);
+    h.add(vec![image(6, 2)], None, 2)?;
+    assert_eq!(path.metadata()?.len(), flushed);
+    drop(h);
+    assert!(path.metadata()?.len() > flushed);
+    Ok(())
+}
+
+#[test]
+fn continuous_writes_checkpoint_only_over_the_wal_limit() -> Result<()> {
+    let dir = TempDir::new("wal-limit");
+    let path = dir.path();
+    let mut h = History::open(&path, Settings::default())?;
+    let start = path.metadata()?.len();
+    for i in 1..=8 {
+        assert_eq!(path.metadata()?.len(), start);
+        h.add(vec![image(16, i)], None, i.into())?;
+    }
+    assert!(path.metadata()?.len() > 128 << 20);
+    assert_eq!(path.with_extension("sqlite-wal").metadata()?.len(), 0);
+    add(&mut h, "next", 9);
+    assert_eq!(h.unpinned().len(), 9);
+    assert!(h.contents(8)? == [image(16, 8)]);
+    Ok(())
+}
