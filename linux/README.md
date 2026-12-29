@@ -57,16 +57,21 @@ linux/packaging/build deb
 linux/packaging/verify deb debian:13
 linux/packaging/verify deb ubuntu:26.04
 linux/packaging/verify deb ubuntu:26.10
+linux/packaging/build noble
+linux/packaging/verify noble ubuntu:24.04
 linux/packaging/build rpm
 linux/packaging/verify rpm fedora:45
 linux/packaging/build arch
 linux/packaging/verify arch archlinux:latest
 ```
 
-The Debian 13 and Fedora 45 builds use Docker’s native architecture. Run the
+The Debian, Ubuntu and Fedora builds use Docker’s native architecture. Run the
 same commands on an x86_64 machine for x86_64 packages. Arch’s official image
-is x86_64 only, so Docker needs amd64 emulation on ARM. Ubuntu 24.04 lacks
-GTK 4 layer-shell in its archive and is unsupported by this package.
+is x86_64 only, so Docker needs amd64 emulation on ARM.
+
+Use the `~ubuntu24.04.1` package on Ubuntu 24.04 (Noble). Its archive lacks
+GTK 4 layer-shell, so this build opens history in a normal window on wlroots
+desktops. Use the standard Debian package on Debian 13 and Ubuntu 26.04 or 26.10.
 
 Packages in `target/packages/` install `/usr/bin/clippy`, the desktop entry,
 AppStream metadata and five icons under `/usr/share/{applications,metainfo,icons/hicolor}`,
