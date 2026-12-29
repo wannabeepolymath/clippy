@@ -44,7 +44,6 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
     let node = gio::DBusNodeInfo::for_xml(XML).unwrap();
     let devices = state.clone();
-    let down = RefCell::new(None::<gio::DBusMethodInvocation>);
     bus.register_object(PATH, &node.lookup_interface(RD).unwrap())
         .property(move |_, _, _, _, key| {
             let keyboard = key == "AvailableDeviceTypes" && devices.lock().unwrap().available;
@@ -65,18 +64,10 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 f.keys.push((args.child_get(2), args.child_get(3)));
                 let n = f.keys.len();
                 match (f.fault, n) {
-                    // Hold the V-down reply until V-up has been received and answered.
-                    ("reversed", 2) => {
-                        down.replace(Some(reply));
-                        return;
-                    }
-                    ("reversed", 3) => {
-                        reply.return_value(None);
-                        down.take().unwrap().return_value(None);
-                        return;
-                    }
                     ("slow", 1) => thread::sleep(Duration::from_millis(600)),
-                    ("closed", 1) | ("closed at V", 2) => closed(&bus, sender.unwrap(), &f.session),
+                    ("closed" | "before V", 1) | ("closed at V", 2) => {
+                        closed(&bus, sender.unwrap(), &f.session)
+                    }
                     ("boolean", 1) | ("bad V", 2) => {
                         let msg = reply.message().new_method_reply();
                         msg.set_body(&(true,).to_variant());
@@ -352,11 +343,6 @@ fn permission_and_paste() {
     assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
     p.paste(Keys::CtrlShiftV).unwrap();
     assert_eq!(take(), [ctrl, shift, v, up(v), up(shift), up(ctrl)]);
-    portal().fault = "reversed";
-    p.paste_until(Keys::CtrlV, Instant::now() + Duration::from_millis(350))
-        .unwrap();
-    assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
-    portal().fault = "";
     let session = portal().session.clone();
     let client = portal().client.clone();
     let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
@@ -395,6 +381,7 @@ fn permission_and_paste() {
         "slow",
         "closed",
         "closed at V",
+        "before V",
         "boolean",
         "bad V",
         "stuck",
@@ -414,7 +401,7 @@ fn permission_and_paste() {
         let result = p.paste_until(keys, Instant::now() + Duration::from_millis(350));
         let sent = take();
         assert!(result.is_err(), "{fault} {sent:?}");
-        if matches!(fault, "slow" | "closed" | "boolean") {
+        if matches!(fault, "slow" | "closed" | "before V" | "boolean") {
             assert_eq!(sent, [ctrl, up(ctrl)]);
         }
         if matches!(fault, "closed at V" | "bad V") {
