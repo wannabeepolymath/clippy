@@ -108,6 +108,12 @@ impl Popup {
         self.0.schedule_preview();
     }
 
+    /// The clip currently shown or loading, if the preview pane is open.
+    pub fn preview_id(&self) -> Option<i64> {
+        self.0.preview.shown()?;
+        self.0.preview.selected.get()
+    }
+
     /// Late replies for a clip that is no longer highlighted are ignored. The
     /// owner must deliver replies for the same id in order, as the last one wins.
     pub fn set_preview(&self, id: i64, preview: Preview) {

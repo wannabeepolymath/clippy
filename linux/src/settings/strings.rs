@@ -16,7 +16,6 @@ pub const FORMATTING: &str = "Remove formatting by default";
 pub const APPEARANCE: &str = "Appearance";
 pub const SYMBOLS: &str = "Show special symbols";
 pub const SYMBOL_HINT: &str = "Mark spaces, line breaks and tabs in titles.";
-pub const HEIGHT: &str = "Thumbnail height (px)";
 pub const PASTE: &str = "Paste";
 pub const PASTE_DEFAULT: &str = "Paste by default";
 pub const PASTE_KEYS: &str = "Paste shortcut";

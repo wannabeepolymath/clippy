@@ -570,7 +570,7 @@ fn invalid_key_preserves_valid_settings() {
     desktop(|s| {
         settings_recovery(
             s,
-            "size = 300\nignore_regexp = ['skip']\nthumbnail_height = 'oops'",
+            "size = 300\nignore_regexp = ['skip']\npreview_delay_ms = 'oops'",
             206,
         )
     });
@@ -618,7 +618,7 @@ fn settings_recovery(s: &Session, text: &str, count: usize) {
     if count == 206 {
         assert!(fs::read_to_string(s.root.join("stderr"))
             .unwrap()
-            .contains("thumbnail_height"));
+            .contains("preview_delay_ms"));
     }
 }
 
@@ -1969,14 +1969,18 @@ fn closed_previews_stop_work() {
             app.event("preview-request");
             s.key("F4");
         }
-        let quiet = || {
+        let quiet = |since: i64| {
             thread::sleep(Duration::from_millis(500));
-            assert!(!app.events.try_iter().any(|line| line.contains(" preview-")));
+            for line in app.events.try_iter() {
+                let (time, event) = line.split_once(' ').unwrap();
+                if time.parse::<i64>().unwrap() >= since {
+                    assert!(!event.starts_with("preview-"), "{line}");
+                }
+            }
         };
-        quiet();
+        quiet(monotonic_time());
         copy();
-        app.event("committed");
-        quiet();
+        quiet(app.event("committed"));
         s.key("F4");
         app.event("preview-copies 2");
         copy();

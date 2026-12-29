@@ -325,11 +325,6 @@ impl Editor {
             ),
             |c, value| c.history.show_special_symbols = value,
         );
-        let editor = self.clone();
-        let height = spin(initial.linux.thumbnail_height.into(), 512., move |n| {
-            editor.change(|c| c.linux.thumbnail_height = n as u16)
-        });
-        row(&rows, HEIGHT, "", &height);
 
         let rows = group(page, PASTE);
         let settings = &initial.linux;
@@ -584,13 +579,13 @@ mod tests {
             .unwrap();
         assert!(banner.is_visible() && banner.text().contains(SAVE_ERROR));
         fs::remove_file(&dir).unwrap();
-        let height = widgets::<gtk::SpinButton>(&general).remove(0);
-        height.set_text("99999");
-        height.update();
-        assert_eq!(height.value_as_int(), 56);
-        height.set_text("80");
-        height.update();
-        assert_eq!(config::read().linux.thumbnail_height, 80);
+        let delay = widgets::<gtk::SpinButton>(&general).remove(0);
+        delay.set_text("99999");
+        delay.update();
+        assert_eq!(delay.value_as_int(), 1500);
+        delay.set_text("80");
+        delay.update();
+        assert_eq!(config::read().linux.preview_delay_ms, 80);
 
         stack.set_visible_child_name(PAGES[1]);
         let history = stack.visible_child().unwrap();

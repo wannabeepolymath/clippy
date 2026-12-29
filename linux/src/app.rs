@@ -37,11 +37,11 @@ pub struct App {
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
     paste: OnceCell<std::sync::mpsc::Sender<(usize, u64, Instant, Keys)>>,
-    preview: Cell<Option<i64>>,
     popup: Popup,
     query: RefCell<String>,
     stale: Cell<bool>,
-    images: async_channel::Sender<(i64, bool)>,
+    images: async_channel::Sender<(i64, Option<u64>)>,
+    preview_request: Cell<u64>,
     window: gtk::Window,
     _resident_lock: std::fs::File,
 }
@@ -100,11 +100,11 @@ impl App {
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
                 paste: OnceCell::new(),
-                preview: Cell::default(),
                 popup,
                 query: RefCell::default(),
                 stale: Cell::new(true),
                 images,
+                preview_request: Cell::default(),
                 window: application
                     .windows()
                     .into_iter()
@@ -118,9 +118,7 @@ impl App {
         let weak = Rc::downgrade(&app);
         app.popup.on_preview_request(move |_, id| {
             if let Some(app) = weak.upgrade() {
-                mark("preview-request");
-                app.preview.set(Some(id));
-                let _ = app.images.try_send((id, true));
+                app.request_preview(id);
             }
         });
         let weak = Rc::downgrade(&app);
@@ -205,8 +203,8 @@ impl App {
         }
         if let Some(id) = added {
             mark("committed");
-            if self.preview.get() == Some(id) {
-                self.images.try_send((id, true))?;
+            if self.popup.preview_id() == Some(id) {
+                self.request_preview(id);
             }
         }
         Ok(())
@@ -217,9 +215,7 @@ impl App {
         if let Some(dialog) = gtk::Window::list_toplevels()
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Window>().ok())
-            .find(|w| {
-                w.is_modal() && w.is_visible() && w.transient_for().as_ref() == Some(&self.window)
-            })
+            .find(|w| w.is_modal() && w.transient_for().as_ref() == Some(&self.window))
         {
             dialog.present();
             mark("confirmation");
@@ -313,7 +309,7 @@ impl App {
                     } else {
                         Keys::CtrlV
                     };
-                    self.paste(ticket, change, start, keys);
+                    self.paste(ticket, change, start, keys, Paster::connect);
                 }
             }
             Action::Delete(id) => {
@@ -344,11 +340,8 @@ impl App {
                     app.quit();
                 }
             }
-            Action::Closed => {
-                self.preview.set(None);
-                mark("closed");
-            }
-            Action::NeedThumbnail(id) => self.images.try_send((id, false))?,
+            Action::Closed => mark("closed"),
+            Action::NeedThumbnail(id) => self.images.try_send((id, None))?,
         }
         Ok(())
     }
@@ -444,7 +437,14 @@ impl App {
         );
     }
 
-    fn paste(&self, ticket: usize, change: u64, start: Instant, keys: Keys) {
+    fn paste(
+        &self,
+        ticket: usize,
+        change: u64,
+        start: Instant,
+        keys: Keys,
+        connect: impl Fn() -> std::io::Result<Paster> + Send + 'static,
+    ) {
         // Give the compositor time to restore keyboard focus.
         const FOCUS_DELAY: Duration = Duration::from_millis(80);
         // Allow another 270 ms for the blob read and keyboard connection,
@@ -469,7 +469,7 @@ impl App {
                             continue;
                         }
                         if keyboard.is_none() {
-                            keyboard = Paster::connect().ok();
+                            keyboard = connect().ok();
                         }
                         let Some(paster) = &keyboard else {
                             if !warned {
@@ -539,14 +539,26 @@ impl App {
         Ok(())
     }
 
-    fn load_images(self: &Rc<Self>, requests: async_channel::Receiver<(i64, bool)>) {
+    // Reopening the same clip must not revive work from the previous pane.
+    fn request_preview(&self, id: i64) {
+        mark("preview-request");
+        let request = self.preview_request.get().wrapping_add(1);
+        self.preview_request.set(request);
+        let _ = self.images.try_send((id, Some(request)));
+    }
+
+    fn load_images(self: &Rc<Self>, requests: async_channel::Receiver<(i64, Option<u64>)>) {
         let weak = Rc::downgrade(self);
         // Queue IDs only. Previews and thumbnails share one serial decoder.
         glib::spawn_future_local(async move {
             let mut cache = VecDeque::<((i64, i32), gdk::Texture)>::new();
-            while let Ok((id, preview)) = requests.recv().await {
+            while let Ok((id, request)) = requests.recv().await {
                 let Some(app) = weak.upgrade() else { break };
-                if preview && app.preview.get() != Some(id) {
+                let preview = request.is_some();
+                let stale = || {
+                    app.popup.preview_id() != Some(id) || request != Some(app.preview_request.get())
+                };
+                if preview && stale() {
                     continue;
                 }
                 if !app.popup.is_visible() {
@@ -557,7 +569,7 @@ impl App {
                 let height = if preview {
                     1024
                 } else {
-                    i32::from(app.config.borrow().linux.thumbnail_height.clamp(1, 512))
+                    clippy::ui::THUMBNAIL_SIZE * app.window.scale_factor()
                 };
                 if let Some((_, texture)) = cache.iter().find(|(key, _)| *key == (id, height)) {
                     app.popup.set_thumbnail(id, texture);
@@ -566,6 +578,9 @@ impl App {
                 let data = app.contents(id).unwrap_or_default();
                 let content =
                     if let Some(image) = data.iter().position(|c| c.kind.starts_with("image/")) {
+                        if preview {
+                            mark("preview-decoding");
+                        }
                         decode(data.into_iter().nth(image).unwrap(), height)
                             .await
                             .map(PreviewContent::Image)
@@ -578,7 +593,7 @@ impl App {
                             .map(PreviewContent::Text)
                     };
                 if preview {
-                    if app.preview.get() != Some(id) {
+                    if stale() {
                         continue;
                     }
                     let history = app.history.borrow();

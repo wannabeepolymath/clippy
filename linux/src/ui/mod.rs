@@ -14,6 +14,7 @@ use clippy_core::PinTo;
 use gtk::{accessible::Property, gdk, glib, prelude::*};
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use list::Section;
+pub use list::THUMBNAIL_SIZE;
 pub use preview::{Preview, PreviewContent};
 use std::{cell::Cell, ops::Range, rc::Rc};
 

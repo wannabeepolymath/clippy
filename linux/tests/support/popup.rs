@@ -57,6 +57,7 @@ fn displayed_images() {
             .paintable()
             .and_downcast::<gdk::Texture>()
             .expect("row thumbnail");
+        eprintln!("thumbnail scale {}", row.scale_factor());
         assert_eq!(texture.height(), row.pixel_size() * row.scale_factor());
         (row, texture)
     };
@@ -74,6 +75,23 @@ fn displayed_images() {
         .find(|g| g.has_css_class("details"))
         .unwrap();
     assert_eq!(widgets::<gtk::Label>(&details).last().unwrap().text(), "2");
+    // Re-copy while the previous decode is in flight. Only the latest
+    // result should replace the visible details grid.
+    let children = details.parent().unwrap().observe_children();
+    let updates = Rc::new(Cell::new(0));
+    let seen = updates.clone();
+    children.connect_items_changed(move |list, index, _, added| {
+        if added > 0 && list.item(index).unwrap().is::<gtk::Grid>() {
+            seen.set(seen.get() + 1);
+        }
+    });
+    copy();
+    while !app.images.is_empty() {
+        glib::MainContext::default().iteration(true);
+    }
+    copy();
+    settle();
+    assert_eq!(updates.get(), 1);
     app.popup.hide();
 }
 
@@ -95,4 +113,56 @@ fn pending_confirmation_is_presented() {
     settle();
     assert!(dialog.is_mapped() && !app.popup.is_visible());
     dialog.close();
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn paste_cancelled_during_connection() {
+    let app = start();
+    let entry = gtk::Entry::new();
+    let window = gtk::Window::builder()
+        .title("PasteTarget")
+        .child(&entry)
+        .build();
+    window.present();
+    entry.grab_focus();
+    settle();
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        assert!(std::process::Command::new("xdotool")
+            .args([
+                "search",
+                "--onlyvisible",
+                "--name",
+                "PasteTarget",
+                "windowfocus",
+                "--sync"
+            ])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let change = app
+        .clipboard
+        .set_and_track(vec![(clippy_core::TEXT.into(), b"sample".to_vec())])
+        .unwrap();
+    let current = app.generation.clone();
+    let ticket = current.load(Ordering::SeqCst);
+    app.paste(ticket, change, Instant::now(), Keys::CtrlV, move || {
+        let keyboard = Paster::connect()?;
+        current.fetch_add(1, Ordering::SeqCst);
+        Ok(keyboard)
+    });
+    settle();
+    assert_eq!(app.generation.load(Ordering::SeqCst), ticket + 1);
+    assert!(entry.text().is_empty());
+    app.paste(
+        ticket + 1,
+        change,
+        Instant::now(),
+        Keys::CtrlV,
+        Paster::connect,
+    );
+    settle();
+    assert_eq!(entry.text(), "sample");
+    window.close();
 }
