@@ -1,0 +1,19 @@
+[package]
+name = "corebridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+clippy-core = { path = "../../core" }
+rusqlite = "0.37"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
