@@ -698,6 +698,7 @@ fn application_portal(checked: bool) {
     let start = || {
         use std::io::{BufRead, BufReader};
         let mut app = Command::new(bin)
+            .arg("--background")
             // Avoid llvmpipe contending with the desktop for every CPU under Xvfb.
             .env("GSK_RENDERER", "cairo")
             .env("CLIPPY_TIMING", "1")

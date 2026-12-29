@@ -39,7 +39,7 @@ fn sync(file: &Path, executable: &Path, desired: Option<bool>) -> Result<bool> {
         .replace('$', "\\$")
         .replace('`', "\\`")
         .replace('%', "%%");
-    let command = format!("\"{path}\"");
+    let command = format!("\"{path}\" --background");
     if active
         && entry.string(GROUP, "Icon").as_deref() == Ok(ICON)
         && entry.string(GROUP, "Name").as_deref() == Ok("Clippy")
@@ -99,7 +99,7 @@ pub(super) fn switch(error: gtk::Label) -> gtk::Switch {
 }
 
 #[test]
-fn autostart_quotes_a_single_argument_and_can_be_removed() {
+fn autostart_starts_hidden_upgrades_old_entries_and_can_be_removed() {
     let dir = env::temp_dir().join(glib::uuid_string_random().as_str());
     let file = dir.join("autostart/clippy.desktop");
     let exe = Path::new("/home/test/My Apps/clippy");
@@ -122,7 +122,14 @@ fn autostart_quotes_a_single_argument_and_can_be_removed() {
         );
     }
     let command = entry.string("Desktop Entry", "Exec").unwrap();
-    assert_eq!(glib::shell_parse_argv(command).unwrap(), [exe.as_os_str()]);
+    assert_eq!(
+        glib::shell_parse_argv(command).unwrap(),
+        [exe.as_os_str(), "--background".as_ref()]
+    );
+    let current = fs::read_to_string(&file).unwrap();
+    fs::write(&file, current.replace(" --background", "")).unwrap();
+    assert!(sync(&file, exe, None).unwrap());
+    assert_eq!(fs::read_to_string(&file).unwrap(), current);
     sync(&file, exe, Some(false)).unwrap();
     assert!(!file.exists());
     fs::remove_dir_all(dir).unwrap();

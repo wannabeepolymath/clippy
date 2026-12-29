@@ -72,7 +72,7 @@ fn startup_windows() {
         assert!(escape.unwrap().wait().unwrap().success());
         assert_eq!(code, glib::ExitCode::FAILURE);
     } else {
-        assert_eq!(count, 0);
+        assert_eq!(count, 1);
         assert_eq!(code, glib::ExitCode::SUCCESS);
     }
 }
