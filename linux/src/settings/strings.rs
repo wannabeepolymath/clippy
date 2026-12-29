@@ -11,6 +11,13 @@ pub const MODES: [(SearchMode, &str); 4] = [
     (SearchMode::Regexp, "Regular expression"),
     (SearchMode::Mixed, "Mixed"),
 ];
+pub const GLOBAL_SHORTCUT: &str = "Global shortcut";
+pub const SHORTCUT_OFF: &str = "Show clipboard history from any app.";
+pub const SHORTCUT_WAITING: &str = "Waiting for the desktop…";
+pub const SHORTCUT_CHANGE: &str = "Change it in your desktop’s keyboard settings.";
+pub const SHORTCUT_REFUSED: &str = "The desktop didn’t add the shortcut. Install Clippy with its application menu entry and try again.";
+pub const SHORTCUT_LOST: &str =
+    "The desktop no longer has this shortcut. Switch it off and on to add it again.";
 pub const SHOW_TRAY_ICON: &str = "Show tray icon";
 pub const FORMATTING: &str = "Remove formatting by default";
 pub const APPEARANCE: &str = "Appearance";

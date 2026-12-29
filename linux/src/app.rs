@@ -2,6 +2,7 @@ use clippy::{
     clipboard::{Clipboard, Snapshot},
     paste::{Backend, Keys, Paster},
     settings::{config, Access, Config, SettingsWindow},
+    shortcut,
     tray::{Tray, TrayAction},
     ui::{Action, Popup, Preview, PreviewContent, Row, SelectMode},
 };
@@ -54,6 +55,8 @@ pub struct App {
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
+    shortcut: RefCell<Option<shortcut::Shortcut>>,
+    shortcut_state: RefCell<Option<shortcut::State>>,
     paste: OnceCell<std::sync::mpsc::Sender<Paste>>,
     directory: std::path::PathBuf,
     access: Cell<Access>,
@@ -121,6 +124,8 @@ impl App {
                 config: config.into(),
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
+                shortcut: RefCell::default(),
+                shortcut_state: RefCell::default(),
                 paste: OnceCell::new(),
                 directory: database.parent().unwrap().to_owned(),
                 access: Cell::new(Access::Native),
@@ -179,6 +184,9 @@ impl App {
             }
         });
         app.load_images(requests);
+        if app.config.borrow().linux.global_shortcut {
+            app.set_shortcut(true);
+        }
         Ok(app)
     }
 
@@ -402,6 +410,9 @@ impl App {
                     }
                     drop(history);
                     let previous = app.config.replace(config.clone());
+                    if previous.linux.global_shortcut != config.linux.global_shortcut {
+                        app.set_shortcut(config.linux.global_shortcut);
+                    }
                     if previous.linux.show_tray_icon != config.linux.show_tray_icon {
                         app.set_tray_visible(config.linux.show_tray_icon);
                     }
@@ -424,6 +435,7 @@ impl App {
                 }
             });
             window.paste_access(self.access.get());
+            window.shortcut_state(self.shortcut_state.borrow().as_ref());
             self.history_notice(&window, false);
             window
         })
@@ -438,6 +450,51 @@ impl App {
             window.protected_history();
             mark("history-protected");
         }
+    }
+
+    fn set_shortcut(self: &Rc<Self>, enabled: bool) {
+        self.shortcut.take();
+        self.shortcut_state.take();
+        if let Some(window) = self.preferences.get() {
+            window.shortcut_state(None);
+        }
+        if enabled {
+            let weak = Rc::downgrade(self);
+            let target = weak.clone();
+            self.shortcut.replace(Some(shortcut::bind(
+                move |state| {
+                    if let Some(app) = weak.upgrade() {
+                        app.shortcut_changed(state);
+                    }
+                },
+                move |token| {
+                    if let Some(app) = target.upgrade() {
+                        if let Some(token) = token.filter(|_| !app.popup.is_visible()) {
+                            app.window.set_startup_id(&token);
+                        }
+                        app.show(true);
+                    }
+                },
+            )));
+        }
+    }
+
+    fn shortcut_changed(&self, state: shortcut::State) {
+        if matches!(state, shortcut::State::Refused) {
+            if let Some(window) = self.preferences.get() {
+                window.disable_shortcut();
+            } else {
+                let mut config = self.config.borrow_mut();
+                config.linux.global_shortcut = false;
+                if config::save(&config).is_err() {
+                    eprintln!("Clippy: could not save preferences");
+                }
+            }
+        }
+        if let Some(window) = self.preferences.get() {
+            window.shortcut_state(Some(&state));
+        }
+        self.shortcut_state.replace(Some(state));
     }
 
     fn set_tray_visible(self: &Rc<Self>, visible: bool) {

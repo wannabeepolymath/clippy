@@ -21,6 +21,7 @@ pub struct Config {
 #[serde(default)]
 pub struct Linux {
     pub show_tray_icon: bool,
+    pub global_shortcut: bool,
     pub remove_formatting_by_default: bool,
     pub clear_system_clipboard: bool,
     pub paste_by_default: bool,
@@ -33,6 +34,7 @@ impl Default for Linux {
     fn default() -> Self {
         Self {
             show_tray_icon: true,
+            global_shortcut: false,
             remove_formatting_by_default: false,
             clear_system_clipboard: false,
             paste_by_default: false,

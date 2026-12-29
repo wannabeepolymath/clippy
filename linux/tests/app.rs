@@ -2048,3 +2048,22 @@ fn shortcuts_do_not_show_startup_errors() {
         assert!(!output.stderr.is_empty());
     }
 }
+
+#[test]
+fn global_shortcut_without_portal() {
+    desktop(|s| {
+        fs::write(s.config(), "global_shortcut = true").unwrap();
+        let mut app = s.start(&[]);
+        preferences(s, &app);
+        s.key("Escape");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        assert_eq!(
+            fs::read_to_string(s.config()).unwrap(),
+            "global_shortcut = true"
+        );
+        assert!(!fs::read_to_string(s.root.join("stderr"))
+            .unwrap()
+            .contains("shortcut"));
+    });
+}

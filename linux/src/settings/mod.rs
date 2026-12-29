@@ -27,6 +27,8 @@ struct Editor {
     notice: gtk::Label,
     access: gtk::Box,
     allow: gtk::Button,
+    shortcut: gtk::Switch,
+    shortcut_hint: gtk::Label,
 }
 
 impl Editor {
@@ -96,6 +98,10 @@ impl SettingsWindow {
             notice,
             access: gtk::Box::new(Vertical, 0),
             allow: gtk::Button::with_label("Allow"),
+            shortcut: gtk::Switch::builder()
+                .active(initial.linux.global_shortcut)
+                .build(),
+            shortcut_hint: hint(SHORTCUT_OFF),
         });
 
         let stack = gtk::Stack::new();
@@ -181,6 +187,33 @@ impl SettingsWindow {
         config.history.ignore_only_next_event = false;
         drop(config);
         self.2.set_active(false);
+    }
+
+    pub fn disable_shortcut(&self) {
+        self.3.shortcut.set_active(false);
+    }
+
+    pub fn shortcut_state(&self, state: Option<&crate::shortcut::State>) {
+        use crate::shortcut::State;
+        let switch = &self.3.shortcut;
+        let waiting = state.is_none() && switch.is_active();
+        switch.set_sensitive(!waiting);
+        let text = match state {
+            Some(State::Bound(Some(key))) => {
+                let label = key
+                    .strip_prefix("Press ")
+                    .and_then(gtk::accelerator_parse)
+                    .map(|(key, mods)| gtk::accelerator_get_label(key, mods));
+                format!("{} · {SHORTCUT_CHANGE}", label.as_deref().unwrap_or(key))
+            }
+            Some(State::Bound(None)) => format!("Shortcut added. {SHORTCUT_CHANGE}"),
+            Some(State::Refused) => SHORTCUT_REFUSED.into(),
+            Some(State::Lost | State::Unavailable) => SHORTCUT_LOST.into(),
+            None if waiting => SHORTCUT_WAITING.into(),
+            None => SHORTCUT_OFF.into(),
+        };
+        self.3.shortcut_hint.set_label(&text);
+        switch.update_property(&[Property::Description(&text)]);
     }
 
     pub fn protected_history(&self) {
@@ -286,7 +319,12 @@ fn hint(text: &str) -> gtk::Label {
         .build()
 }
 
-fn row(group: &gtk::Box, name: &str, detail: &str, control: &impl IsA<gtk::Widget>) {
+fn row(
+    group: &gtk::Box,
+    name: &str,
+    detail: &str,
+    control: &impl IsA<gtk::Widget>,
+) -> (gtk::Box, gtk::Box) {
     let control = control.as_ref();
     let row = gtk::Box::new(Horizontal, 12);
     row.add_css_class("preference");
@@ -309,6 +347,7 @@ fn row(group: &gtk::Box, name: &str, detail: &str, control: &impl IsA<gtk::Widge
     row.append(&labels);
     row.append(control);
     group.append(&row);
+    (row, labels)
 }
 
 fn toggle(group: &gtk::Box, name: &str, detail: &str, active: bool) -> gtk::Switch {
@@ -372,6 +411,22 @@ impl Editor {
             &toggle(&rows, SHOW_TRAY_ICON, "", initial.linux.show_tray_icon),
             |c, value| c.linux.show_tray_icon = value,
         );
+
+        let (shortcut, labels) = row(&rows, GLOBAL_SHORTCUT, "", &self.shortcut);
+        labels.append(&self.shortcut_hint);
+        shortcut.set_visible(false);
+        page.connect_map(move |_| {
+            let row = shortcut.clone();
+            glib::spawn_future_local(async move {
+                row.set_visible(crate::shortcut::available().await);
+            });
+        });
+        let weak = Rc::downgrade(self);
+        self.shortcut.connect_active_notify(move |button| {
+            if let Some(editor) = weak.upgrade() {
+                editor.change(|c| c.linux.global_shortcut = button.is_active());
+            }
+        });
 
         let rows = group(page, APPEARANCE);
         self.bind(
