@@ -10,7 +10,7 @@ use gtk::{accessible::Property, gdk, glib, prelude::*, Orientation::*};
 use std::{cell::RefCell, rc::Rc};
 use strings::*;
 
-pub struct SettingsWindow(gtk::ApplicationWindow, gtk::Switch, gtk::Switch);
+pub struct SettingsWindow(gtk::ApplicationWindow, gtk::Switch, gtk::Switch, Rc<Editor>);
 
 struct Editor {
     config: RefCell<Config>,
@@ -25,6 +25,7 @@ impl Editor {
         match config::save(&config) {
             Ok(()) => self.notice.set_visible(false),
             Err(e) => {
+                eprintln!("Clippy: could not save preferences");
                 self.notice.set_label(&format!("{SAVE_ERROR} — {e}"));
                 self.notice.set_visible(true);
             }
@@ -152,7 +153,7 @@ impl SettingsWindow {
             glib::Propagation::Stop
         });
         window.add_controller(keys);
-        Self(window, pause, next)
+        Self(window, pause, next, editor)
     }
 
     /// A tray click is the same edit as toggling Pause recording here.
@@ -160,9 +161,28 @@ impl SettingsWindow {
         self.1.set_active(paused);
     }
 
-    /// The engine consumed the one-copy pause. Persist it like a manual edit.
+    /// The engine already reset both flags on disk. Mirror it without saving.
     pub fn resume_recording(&self) {
+        let mut config = self.3.config.borrow_mut();
+        config.history.ignore_events = false;
+        config.history.ignore_only_next_event = false;
+        drop(config);
         self.2.set_active(false);
+    }
+
+    pub fn protected_history(&self) {
+        let notice = &self.3.notice;
+        if notice.is_visible() {
+            notice.set_label(&format!("{}\n{PROTECTED}", notice.text()));
+        } else {
+            notice.set_label(PROTECTED);
+        }
+        notice.set_visible(true);
+    }
+
+    pub fn history_error(&self) {
+        self.3.notice.set_label(HISTORY_ERROR);
+        self.3.notice.set_visible(true);
     }
 
     pub fn present(&self) {
@@ -411,7 +431,7 @@ impl Editor {
             button.connect_active_notify(move |button| {
                 let Some(other) = other.upgrade() else { return };
                 let active = button.is_active();
-                if !active && other.is_active() {
+                if !active && (other.is_active() || !editor.config.borrow().history.ignore_events) {
                     return;
                 }
                 other.set_active(false);
@@ -542,6 +562,10 @@ mod tests {
         window.present();
         window.present();
         assert_eq!(app.windows().len(), 1);
+        window.protected_history();
+        assert!(window.3.notice.is_visible() && window.3.notice.text().contains(PROTECTED));
+        window.history_error();
+        assert!(window.3.notice.is_visible() && window.3.notice.text().contains(HISTORY_ERROR));
         let stack = widgets::<gtk::Stack>(&window.0).remove(0);
         let general = stack.visible_child().unwrap();
         let switches = widgets::<gtk::Switch>(&general);

@@ -226,8 +226,8 @@ impl Clipboard {
                     match wayland::Wayland::connect() {
                         Ok(wl) => {
                             let _ = ready.send(Ok((Backend::WaylandDataControl, wl.changes())));
-                            if let Err(e) = wl.run(commands, &mut on_change) {
-                                eprintln!("Wayland clipboard stopped: {e}");
+                            if wl.run(commands, &mut on_change).is_err() {
+                                eprintln!("Clippy: clipboard connection lost");
                             }
                             return;
                         }
@@ -238,8 +238,8 @@ impl Clipboard {
                     match x11::X11::connect() {
                         Ok(x) => {
                             let _ = ready.send(Ok((Backend::X11, x.changes.clone())));
-                            if let Err(e) = x.run(commands, &mut on_change) {
-                                eprintln!("X11 clipboard stopped: {e}");
+                            if x.run(commands, &mut on_change).is_err() {
+                                eprintln!("Clippy: clipboard connection lost");
                             }
                             return;
                         }

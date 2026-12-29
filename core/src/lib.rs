@@ -149,7 +149,21 @@ impl History {
         &self.settings
     }
 
-    pub fn set_settings(&mut self, settings: Settings) -> Result<()> {
+    pub fn set_settings(&mut self, mut settings: Settings) -> Result<()> {
+        let result = self.update_rows(&settings);
+        if result.is_err() {
+            // Only the row changes rolled back. Recording filters must take
+            // effect even when SQLite cannot trim or reorder the list.
+            settings.size = self.settings.size;
+            settings.sort_by = self.settings.sort_by;
+            settings.show_special_symbols = self.settings.show_special_symbols;
+        }
+        self.ignore_patterns = settings.patterns();
+        self.settings = settings;
+        result
+    }
+
+    fn update_rows(&mut self, settings: &Settings) -> Result<()> {
         let resort = self.settings.sort_by != settings.sort_by;
         if resort || self.settings.show_special_symbols != settings.show_special_symbols {
             let tx = self.db.transaction()?;
@@ -157,7 +171,7 @@ impl History {
                 // Preserve the previous display order as the tie breaker for the new key.
                 storage::save_order(&tx, &self.unpinned)?;
             }
-            let rows = storage::load(&tx, &settings)?;
+            let rows = storage::load(&tx, settings)?;
             tx.commit()?;
             (self.pinned, self.unpinned) = rows;
         } else if self.unpinned.len() > settings.size {
@@ -166,8 +180,6 @@ impl History {
             tx.commit()?;
             self.unpinned.truncate(settings.size);
         }
-        self.ignore_patterns = settings.patterns();
-        self.settings = settings;
         Ok(())
     }
 

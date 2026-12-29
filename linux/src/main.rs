@@ -3,7 +3,7 @@ mod app;
 use app::App;
 use gtk::{gio, glib, prelude::*};
 use rustix::process::Signal;
-use std::cell::OnceCell;
+use std::{cell::OnceCell, rc::Rc};
 
 const HELP: &str = "Usage: clippy [toggle|quit]
 
@@ -35,7 +35,8 @@ fn run() -> glib::ExitCode {
         Some("io.github.wannabeepolymath.Clippy"),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
     );
-    let resident = OnceCell::new();
+    let resident = Rc::new(OnceCell::new());
+    let state = resident.clone();
     let handler = application.connect_command_line(move |application, command| {
         let args = command.arguments();
         let action = args.get(1).and_then(|s| s.to_str());
@@ -65,6 +66,9 @@ fn run() -> glib::ExitCode {
     let status = application.run();
     // Release the history and clipboard even if GTK still holds the window.
     application.disconnect(handler);
+    if matches!(state.get(), Some(Ok(app)) if app.disconnected.get()) {
+        return glib::ExitCode::FAILURE;
+    }
     status
 }
 

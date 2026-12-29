@@ -1308,6 +1308,7 @@ fn unrelated_edit_keeps_unbounded_history() {
         // From search mode to the formatting switch.
         s.key("Tab");
         s.key("space");
+        app.event("history-protected");
         app.event("applied");
         assert_eq!(s.titles().len(), 206);
         s.invoke(&["quit"]);
@@ -1781,9 +1782,11 @@ sqlite3.connect(sys.argv[1]).execute("CREATE TRIGGER fail BEFORE DELETE ON items
         s.key("ctrl+a");
         s.type_text("1");
         s.enter();
-        thread::sleep(Duration::from_millis(200));
+        app.event("history-error");
+        app.event("applied");
         click(bus, &name, 2).await;
-        thread::sleep(Duration::from_millis(200));
+        app.event("history-error");
+        app.event("applied");
         let config: clippy::settings::Config =
             toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
         assert!(config.history.ignore_events && config.history.size == 1);
@@ -1819,21 +1822,25 @@ fn tray_save_failure_is_reported() {
 #[test]
 fn unsafe_directories_are_refused() {
     let mut accepted = Vec::new();
-    for dir in ["config/clippy", "data/clippy", "linked"] {
+    for (dir, mode) in [
+        ("config/clippy", 0o755),
+        ("data/clippy", 0o755),
+        ("data/clippy", 0o777),
+        ("linked", 0o775),
+    ] {
         desktop(|s| {
             let path = s.root.join(dir);
             fs::create_dir_all(&path).unwrap();
             if dir == "linked" {
                 fs::remove_dir(s.config().parent().unwrap()).unwrap();
                 std::os::unix::fs::symlink(&path, s.config().parent().unwrap()).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
             } else {
                 if !rustix::process::geteuid().is_root() {
                     return;
                 }
                 std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
             }
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
             let mut child = s.command().stderr(Stdio::piped()).spawn().unwrap();
             thread::sleep(Duration::from_millis(450));
             if child.try_wait().unwrap().is_none() {

@@ -28,6 +28,7 @@ fn mark(event: &str) {
 }
 
 pub struct App {
+    pub disconnected: Cell<bool>,
     history: RefCell<History>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
@@ -53,14 +54,17 @@ impl App {
         lock.try_lock().map_err(|e| {
             format!("Cannot contact the resident over D-Bus or lock its data directory: {e}")
         })?;
-        let mut config = config::read();
+        let mut config = config::startup()?;
         if config.history.ignore_all_apps_except_listed || !config.history.ignored_apps.is_empty() {
             eprintln!("Clippy: Linux cannot identify source apps. App exclusions cannot match and allowlist mode blocks all recording.");
         }
-        let history = History::open(&database, config.history.clone())?;
-        // The no-eviction limit on a failed read is only for the engine.
+        let mut history = History::open(&database, config.history.clone())?;
+        // Load without eviction until we know if an implicit default is safe.
         if config.history.size == usize::MAX {
             config.history.size = Config::default().history.size;
+            if history.unpinned().len() <= config.history.size {
+                history.set_settings(config.history.clone())?;
+            }
         }
         const MAX_PENDING_COPIES: usize = 4;
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -87,6 +91,7 @@ impl App {
                 }
             });
             Self {
+                disconnected: Cell::new(false),
                 history: history.into(),
                 clipboard,
                 generation,
@@ -140,6 +145,12 @@ impl App {
                     glib::timeout_future(std::time::Duration::ZERO).await;
                 }
             }
+            // Only the clipboard worker holds a sender. Losing it while still
+            // resident means we can no longer record or serve selections.
+            if let Some(app) = weak.upgrade() {
+                app.disconnected.set(true);
+                app.window.application().unwrap().quit();
+            }
         });
         app.load_images(requests);
         Ok(app)
@@ -179,17 +190,18 @@ impl App {
         if once && !history.settings().ignore_only_next_event {
             // The one-shot pause ends at this offer, even if another is queued.
             self.resumed_at.set(Some(snapshot.change));
-            drop(history); // Resetting the switch calls set_settings synchronously.
+            drop(history);
+            let mut config = self.config.borrow_mut();
+            config.history.ignore_events = false;
+            config.history.ignore_only_next_event = false;
+            drop(config);
+            if config::reset_pause().is_err() {
+                eprintln!("Clippy: could not reset recording pause");
+            }
             if let Some(window) = self.preferences.get() {
                 window.resume_recording();
-            } else {
-                let mut config = self.config.borrow_mut();
-                config.history.ignore_events = false;
-                config.history.ignore_only_next_event = false;
-                if config::reset_pause().is_err() {
-                    eprintln!("Clippy: could not reset recording pause");
-                }
             }
+            mark("applied");
         }
         if let Some(id) = added {
             mark("committed");
@@ -345,7 +357,7 @@ impl App {
         self.preferences.get_or_init(|| {
             let weak = Rc::downgrade(self);
             let (_, reason) = config::read_with_reason();
-            SettingsWindow::new(
+            let window = SettingsWindow::new(
                 &self.window.application().unwrap(),
                 self.config.borrow().clone(),
                 reason,
@@ -358,9 +370,9 @@ impl App {
                         settings.size = history.settings().size;
                     }
                     let resuming = history.settings().ignore_events && !settings.ignore_events;
-                    if history.set_settings(settings).is_err() {
+                    let failed = history.set_settings(settings).is_err();
+                    if failed {
                         eprintln!("Clippy: could not update clipboard history settings");
-                        return;
                     }
                     if resuming {
                         app.resumed_at.set(Some(app.clipboard.changes.current()));
@@ -370,12 +382,28 @@ impl App {
                     if previous.linux.show_tray_icon != config.linux.show_tray_icon {
                         app.set_tray_visible(config.linux.show_tray_icon);
                     }
+                    if let Some(window) = app.preferences.get() {
+                        app.history_notice(window, failed);
+                    }
                     app.configure();
                     app.changed();
                     mark("applied");
                 },
-            )
+            );
+            self.history_notice(&window, false);
+            window
         })
+    }
+
+    fn history_notice(&self, window: &SettingsWindow, failed: bool) {
+        let size = self.history.borrow().settings().size;
+        if failed || (size != usize::MAX && size != self.config.borrow().history.size) {
+            window.history_error();
+            mark("history-error");
+        } else if size == usize::MAX {
+            window.protected_history();
+            mark("history-protected");
+        }
     }
 
     fn set_tray_visible(self: &Rc<Self>, visible: bool) {
