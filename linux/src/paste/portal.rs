@@ -1,9 +1,16 @@
 use super::{Keys, Result};
 use gtk::{
-    gio::{self, prelude::*, DBusCallFlags, DBusConnection, FileCreateFlags as Create},
+    gio::{self, prelude::*, DBusCallFlags, DBusConnection},
     glib::{self, variant::ObjectPath, Variant},
 };
-use std::{collections::HashMap, env, fs, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
@@ -33,6 +40,13 @@ fn call(
     } else {
         ROOT
     };
+    let reply = match method {
+        "Get" => "(v)",
+        "GetNameOwner" => "(s)",
+        "AddMatch" | "NotifyKeyboardKeysym" => "()",
+        "CreateSession" | "SelectDevices" | "Start" => "(o)",
+        _ => unreachable!(),
+    };
     // Remote error text can include request arguments, including restore tokens.
     bus.call_sync(
         Some(dest),
@@ -40,7 +54,7 @@ fn call(
         interface,
         method,
         Some(&args.to_variant()),
-        None,
+        Some(glib::VariantTy::new(reply)?),
         DBusCallFlags::NONE,
         WAIT.as_millis() as i32,
         gio::Cancellable::NONE,
@@ -57,6 +71,31 @@ pub(super) fn available() -> Result<()> {
         return Err("Keyboard unavailable".into());
     }
     Ok(())
+}
+
+fn store(path: &Path, token: Option<&str>) -> io::Result<()> {
+    let Some(token) = token else {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    };
+    let tmp = path.with_extension(glib::uuid_string_random().as_str());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 pub(super) struct Session {
@@ -149,16 +188,8 @@ impl Session {
         if data.get("devices").and_then(Variant::get::<u32>) != Some(1) || s.closed() {
             return Err("Keyboard access was not granted".into());
         }
-        if let Some(token) = data.get("restore_token").and_then(Variant::str) {
-            // Replace the inode too, so a pre-existing loose mode isn't inherited.
-            let flags = Create::PRIVATE | Create::REPLACE_DESTINATION;
-            gio::File::for_path(file).replace_contents(
-                token.as_bytes(),
-                None,
-                false,
-                flags,
-                gio::Cancellable::NONE,
-            )?;
+        if store(&file, data.get("restore_token").and_then(Variant::str)).is_err() {
+            eprintln!("Could not update automatic paste permission on disk");
         }
         // Plasma 6.3 loads the compositor keymap on the first keysym call.
         // Release NoSymbol now so the first shortcut won't use its US fallback.
@@ -201,30 +232,39 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn paste(&self, keys: Keys) -> Result<()> {
+    pub(super) fn paste(&self, keys: Keys, deadline: Option<Instant>) -> Result<()> {
         // Lowercase v lets the compositor resolve the physical key on this layout.
         let chord: &[i32] = match keys {
             Keys::CtrlV => &[0xffe3, 118],
             Keys::CtrlShiftV => &[0xffe3, 0xffe1, 118],
         };
-        let mut result = Ok(());
         let mut attempted = 0;
-        for &key in chord {
-            attempted += 1;
-            result = self.key(key, 1);
-            if result.is_err() {
-                break;
+        let mut result = chord.iter().try_for_each(|&key| {
+            super::check_deadline(deadline)?;
+            if self.closed() {
+                return Err("Portal session closed".into());
             }
-        }
+            attempted += 1;
+            self.key(key, 1)
+        });
         // A timed-out press may have taken effect. Attempt all releases even
         // if the portal fails partway through the chord.
+        let mut stuck = false;
         for &key in chord[..attempted].iter().rev() {
             let release = self.key(key, 0);
             if release.is_err() {
-                let _ = self.key(key, 0);
+                stuck |= self.key(key, 0).is_err();
             }
             result = result.and(release);
         }
-        result
+        if stuck {
+            self.responses.close();
+            let _ = self.bus.close_sync(gio::Cancellable::NONE);
+        }
+        result?;
+        if self.closed() {
+            return Err("Portal session closed".into());
+        }
+        super::check_deadline(deadline)
     }
 }

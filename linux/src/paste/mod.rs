@@ -5,9 +5,16 @@ mod portal;
 mod wayland;
 mod x11;
 
-use std::{env, io, path::Path};
+use std::{env, io, path::Path, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "Paste deadline passed").into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Keys {
@@ -41,12 +48,12 @@ impl Paster {
         let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
         if wayland {
             match wayland::Wayland::connect() {
-                Ok(w) => return Ok(Self(Connection::Wayland(w))),
+                Ok(Some(w)) => return Ok(Self(Connection::Wayland(w))),
+                Ok(None) => match portal::available() {
+                    Ok(()) => return Ok(Self(Connection::Portal(None))),
+                    Err(e) => reasons.push(format!("RemoteDesktop: {e}")),
+                },
                 Err(e) => reasons.push(format!("Wayland virtual keyboard: {e}")),
-            }
-            match portal::available() {
-                Ok(()) => return Ok(Self(Connection::Portal(None))),
-                Err(e) => reasons.push(format!("RemoteDesktop: {e}")),
             }
         }
         // Xwayland may advertise XTEST even when it cannot type into the
@@ -87,7 +94,9 @@ impl Paster {
 
     /// Run on a worker GLib main context when enabling automatic paste or
     /// starting with it enabled. Only this call can prompt. Drop the future
-    /// to cancel. Pass the history database directory for the restore token.
+    /// to cancel pending consent. An in-flight D-Bus call cannot be interrupted
+    /// until it replies or times out (up to three seconds). Pass the history
+    /// database directory for the restore token.
     pub async fn authorize(&mut self, directory: &Path) -> io::Result<()> {
         if self.needs_authorization() {
             let session = portal::Session::start(directory)
@@ -101,11 +110,24 @@ impl Paster {
     /// Send off the UI thread, without prompting or running a main context.
     /// The target may not have read the clipboard yet when this returns.
     pub fn paste(&self, keys: Keys) -> io::Result<()> {
+        self.send(keys, None)
+    }
+
+    /// As for paste, but stop initiating presses at the deadline and release
+    /// attempted keys. A press already accepted by the portal can still arrive
+    /// later, even if the reply is outstanding. Cleanup may outlive the deadline.
+    pub fn paste_until(&self, keys: Keys, deadline: Instant) -> io::Result<()> {
+        // Reject stale work before taking or invalidating the live keyboard.
+        check_deadline(Some(deadline)).map_err(io::Error::other)?;
+        self.send(keys, Some(deadline))
+    }
+
+    fn send(&self, keys: Keys, deadline: Option<Instant>) -> io::Result<()> {
         match &self.0 {
-            Connection::Wayland(w) => w.paste(keys),
-            Connection::Portal(Some(s)) if !s.closed() => s.paste(keys),
+            Connection::Wayland(w) => w.paste(keys, deadline),
+            Connection::Portal(Some(s)) if !s.closed() => s.paste(keys, deadline),
             Connection::Portal(_) => Err("Automatic paste requires keyboard access".into()),
-            Connection::X11(x) => x.paste(keys),
+            Connection::X11(x) => x.paste(keys, deadline),
         }
         .map_err(io::Error::other)
     }

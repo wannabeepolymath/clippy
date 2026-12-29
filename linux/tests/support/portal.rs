@@ -65,7 +65,7 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 let n = f.keys.len();
                 match (f.fault, n) {
                     ("slow", 1) => thread::sleep(Duration::from_millis(600)),
-                    ("closed", 1) => closed(&bus, sender.unwrap(), &f.session),
+                    ("closed", 1) | ("closed at V", 2) => closed(&bus, sender.unwrap(), &f.session),
                     ("boolean", 1) => {
                         let msg = reply.message().new_method_reply();
                         msg.set_body(&(true,).to_variant());
@@ -348,7 +348,7 @@ fn permission_and_paste() {
     drop(p);
     let mut p = Paster::connect().unwrap();
     portal().fail = None;
-    for fault in ["slow", "closed", "boolean", "stuck", "last"] {
+    for fault in ["slow", "closed", "closed at V", "boolean", "stuck", "last"] {
         let p = grant(first);
         portal().fault = fault;
         if fault == "last" {
@@ -364,6 +364,9 @@ fn permission_and_paste() {
         assert!(result.is_err(), "{fault} {sent:?}");
         if matches!(fault, "slow" | "closed" | "boolean") {
             assert_eq!(sent, [ctrl, up(ctrl)]);
+        }
+        if fault == "closed at V" {
+            assert_eq!(sent, [ctrl, v, up(v), up(ctrl)]);
         }
         if fault == "stuck" {
             assert!(p.needs_authorization());
