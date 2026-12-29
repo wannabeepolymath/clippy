@@ -1,0 +1,23 @@
+# Local checkout. For a release, add the source tarball and checksum here.
+_root=${CLIPPY_SRC:-"$startdir/../.."}
+pkgname=clippy-clipboard
+pkgver=$(awk -F '"' '/^version =/ {print $2; exit}' "$_root/linux/Cargo.toml")
+pkgrel=1
+pkgdesc='Clipboard manager with searchable local history'
+arch=(x86_64)
+url=https://clippy-olive.vercel.app
+license=(MIT)
+depends=('gtk4>=4.12' gtk4-layer-shell libxkbcommon glib2 pango graphene gdk-pixbuf2 glibc libgcc)
+makedepends=(rust)
+options=(!debug !lto)
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$srcdir/target"}
+
+build() {
+  cd "$_root"
+  cargo build --locked --release -p clippy
+}
+
+package() {
+  cd "$_root"
+  sh linux/packaging/install "$pkgdir" "licenses/$pkgname/LICENSE"
+}

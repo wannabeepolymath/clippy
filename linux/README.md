@@ -41,6 +41,32 @@ Include `$HOME/.local/bin` in your desktop session’s `PATH`. Start Clippy from
 applications menu or run `clippy`. It records in the background. Run `clippy quit`
 to stop it.
 
+## Packages
+
+With Docker running, run these commands from the repository root. The packages
+are named `clippy-clipboard` because Fedora uses `clippy` for the Rust linter.
+
+```sh
+linux/packaging/build deb
+linux/packaging/verify deb debian:13
+linux/packaging/verify deb ubuntu:26.04
+linux/packaging/verify deb ubuntu:26.10
+linux/packaging/build rpm
+linux/packaging/verify rpm fedora:45
+linux/packaging/build arch
+linux/packaging/verify arch archlinux:latest
+```
+
+The Debian 13 and Fedora 45 builds use Docker’s native architecture. Run the
+same commands on an x86_64 machine for x86_64 packages. Arch’s official image
+is x86_64 only, so Docker needs amd64 emulation on ARM. Ubuntu 24.04 lacks
+GTK 4 layer-shell in its archive and is unsupported by this package.
+
+Packages in `target/packages/` install `/usr/bin/clippy`, the desktop entry,
+AppStream metadata and five icons under `/usr/share/{applications,metainfo,icons/hicolor}`,
+and the licence under `/usr/share/doc/clippy-clipboard/` (Debian and Ubuntu)
+or `/usr/share/licenses/clippy-clipboard/` (Fedora and Arch).
+
 ## Keyboard shortcut
 
 On GNOME and KDE Plasma, turn on **Global shortcut** in Preferences → General.
