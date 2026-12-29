@@ -410,7 +410,7 @@ impl App {
         dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
             if let (Ok(1), Some(app)) = (result, weak.upgrade()) {
                 glib::spawn_future_local(async move {
-                    if app.clear(all).await.is_err() {
+                    if app.clear(all, Clipboard::clear).await.is_err() {
                         eprintln!("Clippy: cannot clear history");
                     }
                 });
@@ -418,7 +418,11 @@ impl App {
         });
     }
 
-    async fn clear(&self, all: bool) -> Result<()> {
+    async fn clear(
+        &self,
+        all: bool,
+        clear_system: fn(&Clipboard) -> std::io::Result<()>,
+    ) -> Result<()> {
         let clipboard = self.clipboard.clone();
         let clear = self.config.borrow().linux.clear_system_clipboard;
         self.db(move |h| -> Result<()> {
@@ -428,7 +432,7 @@ impl App {
                 h.clear()?;
             }
             if clear {
-                clipboard.clear()?;
+                clear_system(&clipboard)?;
             }
             Ok(())
         })
@@ -481,7 +485,7 @@ impl App {
                             .find(|c| {
                                 matches!(c.kind.as_str(), clippy_core::TEXT | clippy_core::URI_LIST)
                             })
-                            .and_then(|c| String::from_utf8(c.data).ok())
+                            .and_then(|c| preview_text(c.data))
                             .map(PreviewContent::Text)
                     };
                 if preview {
@@ -591,4 +595,34 @@ fn rows(history: &History, query: &str) -> (Vec<Row>, Vec<Row>) {
         .into_iter()
         .map(|hit| row(items[&hit.id], hit.ranges))
         .partition(|item| item.pin.is_some())
+}
+
+#[cfg(test)]
+#[gtk::test]
+#[ignore = "headless desktop and fresh XDG directories"]
+fn failed_clipboard_clear_invalidates_rows() {
+    assert!(glib::user_data_dir().starts_with(std::env::temp_dir()));
+    let gtk = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+    gtk.register(gio::Cancellable::NONE).unwrap();
+    let app = App::start(&gtk).unwrap();
+    app.config.borrow_mut().linux.clear_system_clipboard = true;
+    app.stale.set(false);
+    let result = glib::MainContext::default()
+        .block_on(app.clear(false, |_| Err(std::io::Error::other("injected failure"))));
+    assert!(result.is_err());
+    assert!(app.stale.get());
+}
+
+fn preview_text(data: Vec<u8>) -> Option<String> {
+    String::from_utf8(data).ok()
+}
+
+#[test]
+fn text_preview_stops_before_a_split_character() {
+    let prefix = "a".repeat(1024 * 1024 - 1);
+    assert_eq!(
+        preview_text(format!("{prefix}🚲").into_bytes()),
+        Some(prefix)
+    );
+    assert_eq!(preview_text("hello 🚲".into()), Some("hello 🚲".into()));
 }

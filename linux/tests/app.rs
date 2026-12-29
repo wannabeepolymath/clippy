@@ -66,7 +66,14 @@ impl Session {
     }
 
     fn history(&self) -> History {
-        History::open(&self.database(), Settings::default()).unwrap()
+        History::open(
+            &self.database(),
+            Settings {
+                size: 300,
+                ..Settings::default()
+            },
+        )
+        .unwrap()
     }
 
     fn titles(&self) -> Vec<String> {
@@ -550,19 +557,9 @@ fn invalid_syntax_does_not_trim_history() {
     desktop(|s| settings_recovery(s, "size = [", 207));
 }
 
-fn settings_recovery(s: &Session, text: &str, count: usize) {
+fn seed_205(s: &Session) {
     fs::create_dir_all(s.database().parent().unwrap()).unwrap();
-    let open = || {
-        History::open(
-            &s.database(),
-            Settings {
-                size: 300,
-                ..Settings::default()
-            },
-        )
-        .unwrap()
-    };
-    let mut db = open();
+    let mut db = s.history();
     for i in 0..205 {
         db.add(
             vec![Content {
@@ -574,7 +571,10 @@ fn settings_recovery(s: &Session, text: &str, count: usize) {
         )
         .unwrap();
     }
-    drop(db);
+}
+
+fn settings_recovery(s: &Session, text: &str, count: usize) {
+    seed_205(s);
     fs::write(s.config(), text).unwrap();
     let mut app = s.start(&[]);
     s.copy("skip");
@@ -588,7 +588,7 @@ fn settings_recovery(s: &Session, text: &str, count: usize) {
     s.invoke(&["quit"]);
     finish(&mut app.child);
     assert_eq!(fs::read_to_string(s.config()).unwrap(), text);
-    let db = open();
+    let db = s.history();
     assert_eq!(db.unpinned().len(), count);
     assert_eq!(db.unpinned()[0].title, "keep");
     if count == 206 {
@@ -862,9 +862,15 @@ fn paste_to_focused_field() {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let received = std::rc::Rc::new(std::cell::Cell::new(None));
         let log = received.clone();
+        let text = entry.delegate().and_downcast::<gtk::Text>().unwrap();
         keys.connect_key_pressed(move |_, key, _, mods| {
             if key.to_lower() == Key::v {
                 log.set(Some(mods));
+                // Model a terminal's paste binding as well as GTK's Ctrl+V.
+                if mods.contains(Mods::SHIFT_MASK | Mods::CONTROL_MASK) {
+                    text.emit_by_name::<()>("paste-clipboard", &[]);
+                    return glib::Propagation::Stop;
+                }
             }
             glib::Propagation::Proceed
         });
@@ -883,7 +889,51 @@ fn paste_to_focused_field() {
         wait(&|| target.is_mapped());
         s.focus_target("PasteTarget");
         wait(&|| target.is_active());
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let mut app = s.start(&[]);
+        s.copy("selected text");
+        app.event("committed");
+        for interrupt in ["reopen", "foreign", "concealed", "expired"] {
+            s.popup(&app);
+            s.key("alt+Return");
+            app.event("closed");
+            s.focus_target("PasteTarget"); // Xvfb has no window manager.
+            match interrupt {
+                "reopen" => s.invoke(&["toggle"]),
+                "foreign" => s.copy("another clip"),
+                "concealed" => source
+                    .set(vec![
+                        (TEXT.into(), b"private sample".to_vec()),
+                        ("x-kde-passwordManagerHint".into(), b"secret".to_vec()),
+                    ])
+                    .unwrap(),
+                _ => {
+                    let pid = app.child.id().to_string();
+                    run("kill", &["-STOP", &pid]);
+                    thread::sleep(Duration::from_millis(500));
+                    run("kill", &["-CONT", &pid]);
+                }
+            }
+            thread::sleep(Duration::from_millis(400));
+            while glib::MainContext::default().iteration(false) {}
+            assert!(
+                !app.events.try_iter().any(|line| line.ends_with(" pasted")),
+                "{interrupt}"
+            );
+            assert!(
+                received.get().is_none() && entry.text().is_empty(),
+                "{interrupt}"
+            );
+            if interrupt == "reopen" {
+                s.invoke(&["toggle"]);
+                app.event("closed");
+            }
+        }
+        assert_eq!(s.titles(), ["another clip", "selected text"]);
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
         for (key, shift) in [("alt+Return", false), ("Return", true)] {
+            entry.set_text("");
             fs::write(
                 s.config(),
                 format!("paste_by_default = {shift}\npaste_with_shift = {shift}"),
@@ -904,9 +954,7 @@ fn paste_to_focused_field() {
             let mods = received.take().unwrap();
             assert!(mods.contains(Mods::CONTROL_MASK));
             assert_eq!(mods.contains(Mods::SHIFT_MASK), shift);
-            if !shift {
-                wait(&|| entry.text() == "selected text");
-            }
+            wait(&|| entry.text() == "selected text");
             s.invoke(&["quit"]);
             finish(&mut app.child);
         }
@@ -920,20 +968,21 @@ fn unavailable_paste_still_copies() {
         // Disconnect only the lazy keyboard connection, after GTK and the
         // clipboard have opened their own connections to this display.
         let alias = s.root.join("keyboard");
-        if s.wayland {
-            let socket = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap())
-                .join(env::var_os("WAYLAND_DISPLAY").unwrap());
-            std::os::unix::fs::symlink(socket, &alias).unwrap();
-        }
-        let app = s.launch(
-            s.command()
-                .env("WAYLAND_DISPLAY", &alias)
-                .env("XDG_CURRENT_DESKTOP", "KDE")
-                .env("GDK_BACKEND", if s.wayland { "wayland" } else { "x11" }),
-        );
-        if s.wayland {
-            fs::remove_file(alias).unwrap();
-        }
+        let (var, path) = if s.wayland {
+            (
+                "WAYLAND_DISPLAY",
+                PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap())
+                    .join(env::var_os("WAYLAND_DISPLAY").unwrap()),
+            )
+        } else {
+            (
+                "XAUTHORITY",
+                PathBuf::from(env::var_os("XAUTHORITY").unwrap()),
+            )
+        };
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let app = s.launch(s.command().env(var, &alias));
+        fs::remove_file(&alias).unwrap();
         for text in ["first sample", "second sample"] {
             s.copy(text);
             app.event("committed");
@@ -945,7 +994,13 @@ fn unavailable_paste_still_copies() {
             app.event("closed");
             app.event("committed");
             assert_eq!(s.paste(), text);
+            thread::sleep(Duration::from_millis(250));
+            assert!(!app.events.try_iter().any(|line| line.ends_with(" pasted")));
         }
+        std::os::unix::fs::symlink(path, alias).unwrap();
+        s.popup(&app);
+        s.key("alt+Return");
+        app.event("pasted");
         s.copy("still running");
         app.event("committed");
         let log = fs::read_to_string(s.root.join("stderr")).unwrap();
@@ -994,39 +1049,47 @@ fn bottom_pins_on_startup() {
     });
 }
 
+fn preferences(s: &Session, app: &Resident) {
+    s.popup(app);
+    s.key("ctrl+comma");
+    app.event("preferences");
+    if s.wayland {
+        let start = Instant::now();
+        while !String::from_utf8_lossy(
+            &Command::new("swaymsg")
+                .args(["-t", "get_tree"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .contains("Clippy Preferences")
+        {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    s.focus_target("Clippy Preferences");
+}
+
+fn history_size(s: &Session) {
+    s.key("ctrl+Page_Down");
+    // Let the stack finish moving focus to the sort dropdown.
+    thread::sleep(Duration::from_millis(400));
+    s.key(if s.wayland {
+        "shift+ISO_Left_Tab"
+    } else {
+        "shift+Tab"
+    });
+}
+
 #[test]
 fn live_preferences_survive_restart() {
     desktop(|s| {
         pin_fixture(s);
         fs::write(s.config(), "size = 2").unwrap();
         let mut app = s.start(&[]);
-        s.popup(&app);
-        s.key("ctrl+comma");
-        app.event("preferences");
-        if s.wayland {
-            let start = Instant::now();
-            while !String::from_utf8_lossy(
-                &Command::new("swaymsg")
-                    .args(["-t", "get_tree"])
-                    .output()
-                    .unwrap()
-                    .stdout,
-            )
-            .contains("Clippy Preferences")
-            {
-                assert!(start.elapsed() < TIMEOUT);
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-        s.focus_target("Clippy Preferences");
-        s.key("ctrl+Page_Down");
-        // Let the stack finish moving focus to the sort dropdown.
-        thread::sleep(Duration::from_millis(400));
-        s.key(if s.wayland {
-            "shift+ISO_Left_Tab"
-        } else {
-            "shift+Tab"
-        });
+        preferences(s, &app);
+        history_size(s);
         s.key("Down");
         app.event("applied");
         assert_eq!(s.titles(), ["new"]);
@@ -1097,10 +1160,12 @@ fn text_and_image_previews() {
         app.event("committed");
         s.popup(&app);
         app.event("preview-text");
+        app.event("preview-copies 1");
         app.event("preview-painted");
         s.copy("preview this");
         app.event("committed");
         app.event("preview-text");
+        app.event("preview-copies 2");
         s.key("Down");
         app.event("preview-image");
         app.event("preview-painted");
@@ -1146,4 +1211,153 @@ fn benchmark_actions(s: &Session, app: &Resident) {
         times.push(app.event("pasted") - start);
     }
     report("paste", times);
+}
+
+#[test]
+fn immediate_selection_and_double_toggle() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        for clip in ["zebra", "otter"] {
+            s.copy(clip);
+            app.event("committed");
+        }
+        let mut first = s.command().arg("toggle").spawn().unwrap();
+        s.invoke(&["toggle"]);
+        finish(&mut first);
+        app.event("closed");
+        s.popup(&app);
+        if s.wayland {
+            run("wtype", &["-k", "z", "-k", "Return"]);
+        } else {
+            run("xdotool", &["key", "--delay", "0", "z", "Return"]);
+        }
+        app.event("closed");
+        assert_eq!(s.paste(), "zebra");
+    });
+}
+
+#[test]
+fn unrelated_edit_keeps_unbounded_history() {
+    desktop(|s| {
+        seed_205(s);
+        fs::write(s.config(), "size = [").unwrap();
+        let app = s.start(&[]);
+        preferences(s, &app);
+        // From search mode to the formatting switch.
+        s.key("Tab");
+        s.key("space");
+        app.event("applied");
+        assert_eq!(s.titles().len(), 205);
+        history_size(s);
+        s.key("ctrl+a");
+        s.type_text("100");
+        s.enter();
+        app.event("applied");
+        assert_eq!(s.titles().len(), 100);
+    });
+}
+
+#[test]
+fn pause_recording_takes_effect_immediately() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        preferences(s, &app);
+        s.key("ctrl+Page_Up");
+        thread::sleep(Duration::from_millis(400));
+        s.key(if s.wayland {
+            "shift+ISO_Left_Tab"
+        } else {
+            "shift+Tab"
+        });
+        s.key("space");
+        app.event("applied");
+        s.copy("skip");
+        thread::sleep(Duration::from_millis(200));
+        assert!(s.titles().is_empty());
+        s.key("space");
+        app.event("applied");
+        s.copy("keep");
+        app.event("committed");
+        assert_eq!(s.titles(), ["keep"]);
+    });
+}
+
+#[test]
+fn consuming_pause_preserves_current_file() {
+    for malformed in [false, true] {
+        desktop(|s| {
+            let pause = "ignore_events = true\nignore_only_next_event = true\n";
+            fs::write(s.config(), pause).unwrap();
+            let app = s.start(&[]);
+            let edited = if malformed {
+                "size = [".to_owned()
+            } else {
+                format!("# personal settings\nsize = 350\n{pause}[future]\nlabel = 'unchanged'\n")
+            };
+            fs::write(s.config(), &edited).unwrap();
+            s.copy("skip");
+            thread::sleep(Duration::from_millis(200));
+            s.copy("keep");
+            app.event("committed");
+            assert_eq!(s.titles(), ["keep"]);
+            assert_eq!(
+                fs::read_to_string(s.config()).unwrap(),
+                edited.replace("true", "false")
+            );
+            let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+            assert_eq!(log.contains("could not reset recording pause"), malformed);
+            assert!(!log.contains("cannot save clipboard entry"));
+        });
+    }
+}
+
+#[test]
+fn queued_thumbnails_survive_reopening() {
+    desktop(|s| {
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let app = s.start(&[]);
+        for width in 4000..4004 {
+            image_copy(&source, width, 3000);
+            app.event("committed");
+        }
+        s.popup(&app);
+        s.invoke(&["toggle"]);
+        // Count the first decode even if it completes before the hide.
+        thread::sleep(Duration::from_millis(650));
+        s.invoke(&["toggle"]);
+        for _ in 0..4 {
+            app.event("thumbnail");
+        }
+    });
+}
+
+#[test]
+#[ignore = "run this harness in release mode"]
+fn benchmark_blob_reads() {
+    desktop(|s| {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        fs::create_dir_all(s.database().parent().unwrap()).unwrap();
+        let mut history = s.history();
+        let image = Pixbuf::new(Colorspace::Rgb, false, 8, 3333, 2000).unwrap();
+        image.fill(0x112233ff);
+        for (kind, data) in [
+            ("image/bmp", image.save_to_bufferv("bmp", &[]).unwrap()),
+            (TEXT, vec![b'a'; 64 * 1024 * 1024]),
+        ] {
+            let bytes = data.len();
+            let clip = Content {
+                kind: kind.into(),
+                data,
+            };
+            let id = history.add(vec![clip], None, 1).unwrap().unwrap();
+            let mut times = vec![];
+            for _ in 0..9 {
+                let start = monotonic_time();
+                let contents = history.contents(id).unwrap();
+                times.push(monotonic_time() - start);
+                assert_eq!(contents[0].data.len(), bytes);
+            }
+            report(&format!("{kind} {bytes} bytes"), times);
+        }
+    });
 }
