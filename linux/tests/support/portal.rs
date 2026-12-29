@@ -72,6 +72,11 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                     f.keycode_calls.push(n);
                 }
                 match (f.fault, n) {
+                    ("in flight", 1) => {
+                        drop(f);
+                        thread::sleep(Duration::from_millis(185));
+                        f = state.lock().unwrap();
+                    }
                     ("withdraw" | "wanted", 1) => {
                         thread::sleep(Duration::from_millis(85));
                         f.withdrawn = f.fault == "withdraw";
@@ -657,6 +662,16 @@ fn modifier_wait(
 #[test]
 #[ignore = "isolated Xvfb with AT-SPI and a private session bus"]
 fn application_consent() {
+    application_portal(false);
+}
+
+#[test]
+#[ignore = "isolated Xvfb with AT-SPI and a private session bus"]
+fn application_checked() {
+    application_portal(true);
+}
+
+fn application_portal(checked: bool) {
     assert!(env::var("XAUTHORITY").unwrap().contains("/xvfb-run."));
     let dir = glib::user_data_dir();
     assert!(dir.starts_with(env::temp_dir()));
@@ -758,11 +773,106 @@ fn application_consent() {
         key("Escape");
         wait("Preferences hidden", || !visible("Clippy Preferences"));
     };
-    let check_chord = || {
+    let check_chord = |mouse: bool| {
         wait("complete shortcut", || state().keys.len() >= 4);
         let ctrl = 0xffe3;
-        assert!(std::mem::take(&mut state().keys) == [(ctrl, 1), (118, 1), (118, 0), (ctrl, 0)]);
+        let v = if mouse { 118 } else { 47 };
+        let mut f = state();
+        assert!(std::mem::take(&mut f.keys) == [(ctrl, 1), (v, 1), (v, 0), (ctrl, 0)]);
+        let calls = std::mem::take(&mut f.keycode_calls);
+        assert!(if mouse {
+            calls.is_empty()
+        } else {
+            calls == [2, 3]
+        });
     };
+    if checked {
+        state().available = true;
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for damaged in ["", "invalid", "04fa1a52-0862-48f6-a612-63caeb5fa9e1\0"] {
+            fs::write(&file, damaged).unwrap();
+            let app = start();
+            preferences();
+            ui("see", "Keyboard access not allowed");
+            quit(app);
+            assert_eq!(state().calls, 0);
+        }
+        let token = "04fa1a52-0862-48f6-a612-63caeb5fa9e1";
+        state().grant = Some(token);
+        fs::write(&file, token).unwrap();
+        fs::write(
+            glib::user_config_dir().join("clippy/config.toml"),
+            "paste_by_default = true",
+        )
+        .unwrap();
+        let app = start();
+        preferences();
+        ui("see", "Keyboard access allowed");
+        close();
+        let source = clippy::clipboard::Clipboard::connect(|_| {}).unwrap();
+        let copy = |value: &str| {
+            source
+                .set(vec![("text/plain".into(), value.as_bytes().to_vec())])
+                .unwrap();
+            event("committed");
+        };
+        copy("first");
+        copy("second");
+        for case in ["replace", "reopen", "choose", "clear", "expired", "wanted"] {
+            state().fault = if case == "expired" {
+                "slow"
+            } else {
+                "in flight"
+            };
+            paste();
+            if case == "wanted" {
+                check_chord(false);
+                continue;
+            }
+            if case != "expired" {
+                wait("first press", || !state().keys.is_empty());
+            }
+            match case {
+                "replace" => copy("external"),
+                "clear" => source.clear().unwrap(),
+                "reopen" => show(),
+                "choose" => {
+                    show();
+                    key("Down");
+                    key("ctrl+Return");
+                    event("closed");
+                }
+                _ => {}
+            }
+            let ctrl = 0xffe3;
+            wait("release", || state().keys.last() == Some(&(ctrl, 0)));
+            assert!(
+                std::mem::take(&mut state().keys) == [(ctrl, 1), (ctrl, 0)],
+                "{case}"
+            );
+            if case == "reopen" {
+                key("Escape");
+                event("closed");
+            }
+        }
+        state().fault = "";
+        show();
+        let click = [
+            "getwindowfocus",
+            "mousemove",
+            "--window",
+            "%1",
+            "100",
+            "75",
+            "click",
+            "1",
+        ];
+        run("xdotool", &click);
+        check_chord(true);
+        quit(app);
+        fs::remove_file(socket).unwrap();
+        return;
+    }
     state().slow = true;
     let unavailable = start();
     preferences();
@@ -866,7 +976,7 @@ fn application_consent() {
     pause(150);
     assert!(state().keys.is_empty());
     run("xdotool", &["keyup", "Alt_L"]);
-    check_chord();
+    check_chord(false);
     show();
     run("xdotool", &["keydown", "Alt_L", "key", "Return"]);
     let requested = event("paste-request");
@@ -890,7 +1000,7 @@ fn application_consent() {
     let requested = event("paste-request");
     let elapsed = event("pasted") - requested;
     assert!(elapsed < 300_000, "ordinary paste took {elapsed} µs");
-    check_chord();
+    check_chord(false);
     preferences();
     ui("see", "Keyboard access allowed");
     let f = state();
@@ -905,7 +1015,7 @@ fn application_consent() {
     close();
     assert!(state().keys.is_empty());
     paste();
-    check_chord();
+    check_chord(false);
     quit(app);
     fs::remove_file(socket).unwrap();
 }
