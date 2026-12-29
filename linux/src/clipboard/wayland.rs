@@ -1,4 +1,6 @@
-use super::{wait, Commands, Offers, Result, Snapshot, MAX_BYTES, TIMEOUT};
+use super::{
+    wait, x11::X11, Commands, Offers, Privacy, Result, Snapshot, HOLD, MAX_BYTES, TIMEOUT,
+};
 use rustix::{
     event::{PollFd, PollFlags},
     fs::{fcntl_getfl, fcntl_setfl, OFlags},
@@ -31,6 +33,7 @@ pub(super) struct Wayland {
     queue: EventQueue<State>,
     set: Box<dyn Fn(Offers)>,
     state: State,
+    observer: Option<X11>,
 }
 
 #[derive(Default)]
@@ -42,6 +45,7 @@ struct State {
     finished: bool,
     names: Vec<String>,
     snapshot: Snapshot,
+    selected: Option<Instant>,
     reads: Vec<Incoming>,
     writes: Vec<Outgoing>,
 }
@@ -121,6 +125,7 @@ impl State {
             self.changes.advance();
         }
         self.snapshot.change = self.changes.current();
+        self.selected = Some(Instant::now());
         let groups = self.snapshot.select(|s| {
             self.names
                 .iter()
@@ -133,6 +138,36 @@ impl State {
                 .into_iter()
                 .filter_map(|choices| Incoming::start(offer.clone(), choices)),
         );
+    }
+
+    // Keep a settled offer in the same slot as a transfer. A new selection
+    // or clear cancels both, without blocking dispatch or serving pastes.
+    fn publish(
+        &mut self,
+        privacy: Option<&mut Privacy>,
+        now: Instant,
+        callback: &mut dyn FnMut(Snapshot),
+    ) -> Option<Instant> {
+        if !self.reads.is_empty() || self.snapshot.contents.is_empty() {
+            return None;
+        }
+        if let (Some(p), Some(start)) = (privacy, self.selected) {
+            if !self.snapshot.from_clippy && !self.snapshot.concealed {
+                let until = start + if p.checking { TIMEOUT } else { HOLD };
+                if now < until {
+                    return Some(until);
+                }
+                // A failed TARGETS read only casts doubt on a bridged offer.
+                if p.checking || p.failed_until.is_some_and(|end| start <= end) {
+                    self.snapshot.concealed =
+                        !self.snapshot.offered.iter().any(|s| s == super::HINT);
+                } else {
+                    p.classify(&mut self.snapshot, start, now);
+                }
+            }
+        }
+        callback(std::mem::take(&mut self.snapshot));
+        None
     }
 
     fn send(&mut self, fd: OwnedFd, bytes: Arc<Vec<u8>>) {
@@ -225,13 +260,19 @@ impl Wayland {
                     .map_err(|_| "neither ext nor wlr data-control is advertised")?),
             };
         // Ignore the initial selection just as on X11. Watch changes from now on.
+        let observer = X11::observer();
         let mut state = State::default();
         queue.roundtrip(&mut state)?;
         if state.finished {
             return Err("data-control device unavailable".into());
         }
         state.watching = true;
-        Ok(Self { queue, set, state })
+        Ok(Self {
+            queue,
+            set,
+            state,
+            observer,
+        })
     }
 
     pub(super) fn run(
@@ -240,6 +281,7 @@ impl Wayland {
         callback: &mut dyn FnMut(Snapshot),
     ) -> Result<()> {
         let s = &mut self.state;
+        let mut retry = Instant::now() + std::time::Duration::from_secs(5);
         let tag = format!("{}-{}", super::MARKER, gtk::glib::uuid_string_random());
         loop {
             self.queue.dispatch_pending(s)?;
@@ -247,9 +289,12 @@ impl Wayland {
                 return Err("data-control device removed".into());
             }
             s.transfer();
-            if s.reads.is_empty() && !s.snapshot.contents.is_empty() {
-                callback(std::mem::take(&mut s.snapshot));
-            }
+            X11::observe(&mut self.observer, &mut s.snapshot, s.selected, &mut retry);
+            let publish = s.publish(
+                self.observer.as_mut().map(|x| &mut x.privacy),
+                Instant::now(),
+                callback,
+            );
             let mut display = PollFlags::IN;
             let mut wake = PollFlags::IN;
             match self.queue.flush() {
@@ -265,17 +310,24 @@ impl Wayland {
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
+            let x_deadline = self
+                .observer
+                .as_mut()
+                .and_then(|x| x.deadline(publish.is_some() || !s.reads.is_empty()));
             let mut fds = vec![
                 PollFd::new(&self.queue, display),
                 PollFd::new(&commands.wake, wake),
             ];
             fds.extend(s.reads.iter().map(|r| PollFd::new(&r.fd, PollFlags::IN)));
             fds.extend(s.writes.iter().map(|w| PollFd::new(&w.fd, PollFlags::OUT)));
+            fds.extend(self.observer.iter().map(X11::poll_fd));
             let deadline = s
                 .reads
                 .iter()
                 .map(|r| r.deadline)
                 .chain(s.writes.iter().map(|w| w.deadline))
+                .chain(x_deadline)
+                .chain(publish)
                 .min();
             wait(&mut fds, deadline)?;
             if !(fds[0].revents() & !PollFlags::OUT).is_empty() {
@@ -400,6 +452,57 @@ mod tests {
 
     delegate_noop!(State: ignore wl_registry::WlRegistry);
 
+    fn sample(start: Instant) -> State {
+        let mut state = State {
+            selected: Some(start),
+            ..State::default()
+        };
+        state.snapshot.add("text/plain", b"ordinary".to_vec());
+        state
+    }
+
+    #[test]
+    fn privacy_ordering() {
+        let start = Instant::now();
+        let mut state = sample(start);
+        let mut p = Privacy::default();
+        let mut seen = Vec::new();
+        let mut receive = |s: Snapshot| seen.push(s.concealed);
+        assert_eq!(
+            state.publish(Some(&mut p), start, &mut receive),
+            Some(start + Duration::from_millis(250))
+        );
+        p.checking = true;
+        assert_eq!(
+            state.publish(Some(&mut p), start + HOLD, &mut receive),
+            Some(start + TIMEOUT)
+        );
+        state.publish(Some(&mut p), start + TIMEOUT, &mut receive);
+        p.finish(start + TIMEOUT);
+        sample(start).publish(Some(&mut p), start + TIMEOUT, &mut receive);
+        sample(start + TIMEOUT + HOLD + HOLD).publish(
+            Some(&mut p),
+            start + TIMEOUT * 2,
+            &mut receive,
+        );
+        assert_eq!(seen, [true, true, false]);
+    }
+
+    #[test]
+    fn privacy_bypass() {
+        let start = Instant::now();
+        let mut seen = Vec::new();
+        let mut receive = |s: Snapshot| seen.push(s.concealed);
+        sample(start).publish(None, start, &mut receive);
+        let mut state = sample(start);
+        state.snapshot.from_clippy = true;
+        state.publish(Some(&mut Privacy::default()), start, &mut receive);
+        let mut state = sample(start);
+        state.snapshot.concealed = true;
+        state.publish(Some(&mut Privacy::default()), start, &mut receive);
+        assert_eq!(seen, [false, false, true]);
+    }
+
     #[test]
     fn flush_backpressure() -> Result<()> {
         let (mut client, mut server) = UnixStream::pair()?;
@@ -415,6 +518,7 @@ mod tests {
             queue,
             set: Box::new(|_| {}),
             state: State::default(),
+            observer: None,
         };
         let (wake, stop) = UnixStream::pair()?;
         let incoming = std::sync::mpsc::channel().1;

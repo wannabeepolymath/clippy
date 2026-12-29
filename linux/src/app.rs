@@ -52,7 +52,9 @@ pub struct App {
     checkpoint_timer: Cell<Option<glib::SourceId>>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
-    resumed_at: Cell<Option<u64>>,
+    // Selections from before arming or resuming cannot consume a new pause.
+    ignored_through: Cell<Option<u64>>,
+    cleared_through: Cell<Option<u64>>,
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
@@ -124,7 +126,8 @@ impl App {
                 checkpoint_timer: Cell::default(),
                 clipboard,
                 generation,
-                resumed_at: Cell::default(),
+                ignored_through: Cell::default(),
+                cleared_through: Cell::default(),
                 config: config.into(),
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
@@ -218,15 +221,16 @@ impl App {
     }
 
     fn record(self: &Rc<Self>, snapshot: Snapshot) -> Result<()> {
-        if !snapshot.from_clippy
-            && self
-                .resumed_at
-                .get()
-                .is_some_and(|at| snapshot.change <= at)
-        {
+        let mut history = self.history.borrow_mut();
+        let mut ignored = self.ignored_through.get();
+        // While paused, History::add can consume a one-copy pause but never
+        // saves the selection. Once resumed, keep all pre-clear copies out.
+        if !history.settings().ignore_events {
+            ignored = ignored.max(self.cleared_through.get());
+        }
+        if !snapshot.from_clippy && ignored.is_some_and(|at| snapshot.change <= at) {
             return Ok(());
         }
-        let mut history = self.history.borrow_mut();
         // A one-copy pause belongs to the next external clipboard change.
         if snapshot.from_clippy && history.settings().ignore_events {
             return Ok(());
@@ -248,7 +252,7 @@ impl App {
         let added = history.add(contents, None, glib::real_time() / 1000)?;
         if once && !history.settings().ignore_only_next_event {
             // The one-shot pause ends at this offer, even if another is queued.
-            self.resumed_at.set(Some(snapshot.change));
+            self.ignored_through.set(Some(snapshot.change));
             drop(history);
             let mut config = self.config.borrow_mut();
             config.history.ignore_events = false;
@@ -441,13 +445,22 @@ impl App {
                     if settings.size == app.config.borrow().history.size {
                         settings.size = history.settings().size;
                     }
-                    let resuming = history.settings().ignore_events && !settings.ignore_events;
+                    let old = history.settings();
+                    let resuming = old.ignore_events && !settings.ignore_events;
+                    let arming = settings.ignore_events
+                        && settings.ignore_only_next_event
+                        && !(old.ignore_events && old.ignore_only_next_event);
+                    // Saving can take a while. A copy made meanwhile is the next one.
+                    let before = app.clipboard.changes.current();
                     let failed = history.set_settings(settings).is_err();
                     if failed {
                         eprintln!("Clippy: could not update clipboard history settings");
                     }
                     if resuming {
-                        app.resumed_at.set(Some(app.clipboard.changes.current()));
+                        app.ignored_through
+                            .set(Some(app.clipboard.changes.current()));
+                    } else if arming {
+                        app.ignored_through.set(Some(before));
                     }
                     drop(history);
                     let previous = app.config.replace(config.clone());
@@ -791,11 +804,14 @@ impl App {
     }
 
     fn clear(&self, all: bool, clear_system: fn(&Clipboard) -> std::io::Result<()>) -> Result<()> {
+        // Copies made while clearing are new. Earlier ones may still be in transit.
+        let before = self.clipboard.changes.current();
         if all {
             self.history.borrow_mut().clear_all()?;
         } else {
             self.history.borrow_mut().clear()?;
         }
+        self.cleared_through.set(Some(before));
         self.changed();
         if self.config.borrow().linux.clear_system_clipboard {
             clear_system(&self.clipboard)?;
@@ -979,6 +995,187 @@ fn failed_clipboard_clear_invalidates_rows() {
     let result = app.clear(false, |_| Err(std::io::Error::other("injected failure")));
     assert!(result.is_err());
     assert!(app.stale.get());
+}
+
+#[cfg(test)]
+mod delayed_copy {
+    use super::*;
+
+    fn start() -> Rc<App> {
+        for dir in [glib::user_config_dir(), glib::user_data_dir()] {
+            assert!(dir.starts_with(std::env::temp_dir()) && !dir.join("clippy").exists());
+        }
+        let gtk = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+        gtk.register(gio::Cancellable::NONE).unwrap();
+        App::start(&gtk).unwrap()
+    }
+
+    fn external(change: u64, text: &str) -> Snapshot {
+        Snapshot {
+            change,
+            offered: vec!["UTF8_STRING".into()],
+            contents: vec![("text/plain".into(), text.as_bytes().to_vec())],
+            ..Snapshot::default()
+        }
+    }
+
+    fn next_copy_switch(widget: &gtk::Widget) -> Option<gtk::Switch> {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            if label.text() == "Pause for the next copy only" {
+                return label.parent()?.next_sibling()?.downcast().ok();
+            }
+        }
+        std::iter::successors(widget.first_child(), |child| child.next_sibling())
+            .find_map(|child| next_copy_switch(&child))
+    }
+
+    fn recorded(app: &App, text: &str) -> bool {
+        app.history
+            .borrow()
+            .unpinned()
+            .iter()
+            .any(|item| item.title == text)
+    }
+
+    fn check_pause(delayed: bool) {
+        let app = start();
+        app.preferences();
+        let switch = gtk::Window::list_toplevels()
+            .iter()
+            .find_map(next_copy_switch)
+            .expect("one-copy pause switch");
+        // Freeze the announcement number before the edit, then deliver by hand.
+        let at = app.clipboard.changes.current();
+        let pending = external(at, "before pause");
+        switch.set_active(true);
+        assert!(app.history.borrow().settings().ignore_only_next_event);
+        if delayed {
+            app.record(pending).unwrap();
+        }
+        let still_armed = app.history.borrow().settings().ignore_only_next_event;
+
+        app.record(external(at + 1, "private")).unwrap();
+        assert!(!app.history.borrow().settings().ignore_events);
+        app.record(external(at + 2, "public")).unwrap();
+        assert!(recorded(&app, "public"));
+        assert!(!recorded(&app, "private"), "the next copy entered history");
+        assert!(still_armed, "an earlier selection consumed the pause");
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn earlier_selection_cannot_consume_one_copy_pause() {
+        check_pause(true);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn one_copy_pause_skips_only_the_next_selection() {
+        check_pause(false);
+    }
+
+    fn check_paused_clear(pending: u64) {
+        assert!(std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")));
+        let app = start();
+        app.preferences();
+        let at = app.clipboard.changes.current();
+        gtk::Window::list_toplevels()
+            .iter()
+            .find_map(next_copy_switch)
+            .unwrap()
+            .set_active(true);
+
+        // Advance the real announcement count without pumping GTK. Deliver
+        // the ignored offer and any ordinary selections by hand after clear.
+        let owner = Clipboard::connect(|_| {}).unwrap();
+        let through = at + 1 + pending;
+        for n in at + 1..=through {
+            owner.set(external(n, "pending").contents).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.clipboard.changes.current() < through {
+            assert!(Instant::now() < deadline, "missing X11 announcement");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.clear(false, Clipboard::clear).unwrap();
+        app.record(external(at, "before pause")).unwrap();
+        app.record(Snapshot {
+            from_clippy: true,
+            ..external(at + 1, "own")
+        })
+        .unwrap();
+        app.record(Snapshot {
+            offered: vec!["org.nspasteboard.ConcealedType".into()],
+            ..external(at + 1, "ignored")
+        })
+        .unwrap();
+        assert!(app.history.borrow().settings().ignore_only_next_event);
+        for n in at + 2..=through {
+            app.record(external(n, "pending")).unwrap();
+            assert!(!app.history.borrow().settings().ignore_events);
+        }
+        assert!(app.history.borrow().unpinned().is_empty());
+        app.record(external(through + 1, "fresh")).unwrap();
+        assert_eq!(recorded(&app, "fresh"), pending > 0);
+        app.record(external(through + 2, "public")).unwrap();
+        assert!(recorded(&app, "public"));
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn pending_copy_consumes_pause_across_clear() {
+        check_paused_clear(1);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn later_pending_copies_stay_cleared_after_pause() {
+        check_paused_clear(2);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn clear_without_eligible_copy_keeps_pause_armed() {
+        check_paused_clear(0);
+    }
+
+    fn check_clear(delayed: bool) {
+        let app = start();
+        assert!(!app.config.borrow().linux.clear_system_clipboard);
+        let at = app.clipboard.changes.current();
+        // Our own write can seed history without advancing the foreign count.
+        app.record(Snapshot {
+            from_clippy: true,
+            ..external(at, "existing")
+        })
+        .unwrap();
+        assert!(recorded(&app, "existing"));
+        let pending = external(at, "before clear");
+        app.clear(false, Clipboard::clear).unwrap();
+        assert!(app.history.borrow().unpinned().is_empty());
+        if delayed {
+            app.record(pending).unwrap();
+        }
+        let empty_after_delivery = app.history.borrow().unpinned().is_empty();
+        app.record(external(at + 1, "after clear")).unwrap();
+        assert!(recorded(&app, "after clear"));
+        assert!(
+            empty_after_delivery,
+            "a pending selection repopulated history"
+        );
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn earlier_selection_cannot_repopulate_cleared_history() {
+        check_clear(true);
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn clear_removes_existing_clips_and_accepts_new_copies() {
+        check_clear(false);
+    }
 }
 
 fn preview_text(mut data: Vec<u8>) -> Option<String> {
