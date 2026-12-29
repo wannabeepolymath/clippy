@@ -1,5 +1,4 @@
 mod app;
-mod config;
 
 use app::App;
 use gtk::{gio, glib, prelude::*};

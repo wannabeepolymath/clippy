@@ -23,6 +23,10 @@ pub struct Linux {
     pub remove_formatting_by_default: bool,
     pub clear_system_clipboard: bool,
     pub thumbnail_height: u16,
+    pub paste_by_default: bool,
+    pub paste_with_shift: bool,
+    pub preview_automatic: bool,
+    pub preview_delay_ms: u16,
 }
 
 impl Default for Linux {
@@ -31,6 +35,10 @@ impl Default for Linux {
             remove_formatting_by_default: false,
             clear_system_clipboard: false,
             thumbnail_height: 56,
+            paste_by_default: false,
+            paste_with_shift: false,
+            preview_automatic: true,
+            preview_delay_ms: 1500,
         }
     }
 }
@@ -83,7 +91,6 @@ pub fn read() -> Config {
 }
 
 /// Keep the editable defaults and a content-free reason for Preferences.
-#[allow(dead_code)]
 pub fn read_with_reason() -> (Config, Option<String>) {
     load().unwrap_or_else(|e| (Config::default(), Some(e.to_string())))
 }
@@ -169,10 +176,33 @@ fn load_from(file: &Path) -> Result<(Config, Option<String>)> {
     Ok((table.try_into()?, reason))
 }
 
-// The binary still compiles config separately until Preferences is wired up.
-#[allow(dead_code)]
 pub fn save(config: &Config) -> Result<()> {
     save_to(&path(), config)
+}
+
+/// Keep edits made since startup, including comments and unrecognized settings.
+pub fn reset_pause() -> Result<()> {
+    #[derive(Deserialize)]
+    struct Pause {
+        ignore_events: Option<toml::Spanned<bool>>,
+        ignore_only_next_event: Option<toml::Spanned<bool>>,
+    }
+    let file = path();
+    let mut bytes = read_regular(&file)?;
+    let pause: Pause = toml::from_slice(&bytes).map_err(|_| "invalid pause settings")?;
+    let (Some(active), Some(once)) = (pause.ignore_events, pause.ignore_only_next_event) else {
+        return Ok(());
+    };
+    if !*active.get_ref() || !*once.get_ref() {
+        return Ok(());
+    }
+    // Replace the later value first so the earlier byte offsets stay valid.
+    let mut spans = [active.span(), once.span()];
+    spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+    for span in spans {
+        bytes.splice(span, *b"false");
+    }
+    write_settings(&file, &bytes)
 }
 
 fn save_to(file: &Path, config: &Config) -> Result<()> {
@@ -205,6 +235,10 @@ fn save_to(file: &Path, config: &Config) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    write_settings(file, toml::to_string_pretty(&values)?.as_bytes())
+}
+
+fn write_settings(file: &Path, bytes: &[u8]) -> Result<()> {
     // Resolve only the file links, including a relative link to a missing
     // file. Do not tighten permissions on the destination's parent.
     let mut target = file.to_owned();
@@ -212,11 +246,7 @@ fn save_to(file: &Path, config: &Config) -> Result<()> {
         match fs::read_link(&target) {
             Ok(link) => target.set_file_name(link),
             Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
-                return Ok(atomic_write(
-                    &target,
-                    toml::to_string_pretty(&values)?.as_bytes(),
-                    false,
-                )?);
+                return Ok(atomic_write(&target, bytes, false)?);
             }
             Err(e) => return Err(e.into()),
         }
@@ -271,10 +301,7 @@ fn create_defaults(file: &Path) -> Result<()> {
         "# Uncomment settings to change them. Restart Clippy to apply changes."
     )?;
     for line in toml::to_string(&Config::default())?.lines() {
-        // Popup::set_rows always puts the pinned section first on Linux.
-        if !line.starts_with("pin_to =") {
-            writeln!(output, "# {line}")?;
-        }
+        writeln!(output, "# {line}")?;
     }
     Ok(())
 }
@@ -531,5 +558,5 @@ fn template_only_offers_supported_pin_placement() {
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
     assert!(text.contains("# size = 200"));
-    assert!(!text.contains("pin_to"));
+    assert!(text.contains("# pin_to = \"top\""));
 }

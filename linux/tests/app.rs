@@ -66,7 +66,14 @@ impl Session {
     }
 
     fn history(&self) -> History {
-        History::open(&self.database(), Settings::default()).unwrap()
+        History::open(
+            &self.database(),
+            Settings {
+                size: 300,
+                ..Settings::default()
+            },
+        )
+        .unwrap()
     }
 
     fn titles(&self) -> Vec<String> {
@@ -155,28 +162,11 @@ impl Session {
     }
 
     fn focus(&self) {
-        if !self.wayland {
-            // Xvfb has no window manager to give focus to a newly mapped window.
-            run(
-                "xdotool",
-                &[
-                    "search",
-                    "--onlyvisible",
-                    "--name",
-                    "^Clippy$",
-                    "windowfocus",
-                    "--sync",
-                ],
-            );
-        }
+        self.focus_target("^Clippy$");
     }
 
     fn enter(&self) {
-        if self.wayland {
-            run("wtype", &["-k", "Return"]);
-        } else {
-            run("xdotool", &["key", "Return"]);
-        }
+        self.key("Return");
     }
 
     fn type_text(&self, text: &str) {
@@ -508,6 +498,7 @@ fn benchmark() {
             rss.lines().find(|s| s.starts_with("VmRSS:")).unwrap(),
             cpu_ticks(pid) - start
         );
+        benchmark_actions(&session, &app);
         session.invoke(&["quit"]);
         finish(&mut app.child);
     }
@@ -566,19 +557,9 @@ fn invalid_syntax_does_not_trim_history() {
     desktop(|s| settings_recovery(s, "size = [", 207));
 }
 
-fn settings_recovery(s: &Session, text: &str, count: usize) {
+fn seed_205(s: &Session) {
     fs::create_dir_all(s.database().parent().unwrap()).unwrap();
-    let open = || {
-        History::open(
-            &s.database(),
-            Settings {
-                size: 300,
-                ..Settings::default()
-            },
-        )
-        .unwrap()
-    };
-    let mut db = open();
+    let mut db = s.history();
     for i in 0..205 {
         db.add(
             vec![Content {
@@ -590,7 +571,10 @@ fn settings_recovery(s: &Session, text: &str, count: usize) {
         )
         .unwrap();
     }
-    drop(db);
+}
+
+fn settings_recovery(s: &Session, text: &str, count: usize) {
+    seed_205(s);
     fs::write(s.config(), text).unwrap();
     let mut app = s.start(&[]);
     s.copy("skip");
@@ -604,7 +588,7 @@ fn settings_recovery(s: &Session, text: &str, count: usize) {
     s.invoke(&["quit"]);
     finish(&mut app.child);
     assert_eq!(fs::read_to_string(s.config()).unwrap(), text);
-    let db = open();
+    let db = s.history();
     assert_eq!(db.unpinned().len(), count);
     assert_eq!(db.unpinned()[0].title, "keep");
     if count == 206 {
@@ -802,24 +786,598 @@ fn oversized_image_skips_decode() {
                 .unwrap()
         };
         let before = peak();
-        for size in [4608, 48] {
-            use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
-            let image = Pixbuf::new(Colorspace::Rgb, false, 8, size, size).unwrap();
-            image.fill(0x112233ff);
-            let png = image.save_to_bufferv("png", &[]).unwrap();
-            source.set(vec![("image/png".into(), png)]).unwrap();
-            app.event("rows");
-            if size == 48 {
-                app.event("thumbnail");
-            } else {
-                assert!(app.events.recv_timeout(Duration::from_millis(500)).is_err());
+        image_copy(&source, 5000, 5000);
+        app.event("rows");
+        assert!(app.events.recv_timeout(Duration::from_millis(500)).is_err());
+        assert!(
+            peak() < before + 48 * 1024,
+            "peak grew {} KiB",
+            peak() - before
+        );
+        image_copy(&source, 4000, 3000);
+        app.event("rows");
+        app.event("thumbnail");
+        assert_eq!(s.titles().len(), 2);
+    });
+}
+
+impl Session {
+    fn key(&self, combo: &str) {
+        if self.wayland {
+            let mut cmd = Command::new("wtype");
+            let mut keys = combo.split('+').collect::<Vec<_>>();
+            let key = keys.pop().unwrap();
+            for modifier in &keys {
+                cmd.args(["-M", modifier]);
             }
-            assert!(
-                peak() < before + 48 * 1024,
-                "peak grew {} KiB",
-                peak() - before
+            cmd.args(["-k", key]);
+            for modifier in keys.into_iter().rev() {
+                cmd.args(["-m", modifier]);
+            }
+            assert!(cmd.status().unwrap().success());
+        } else {
+            run("xdotool", &["key", combo]);
+        }
+    }
+
+    fn popup(&self, app: &Resident) {
+        self.invoke(&["toggle"]);
+        app.event("paint");
+        self.focus();
+    }
+
+    fn focus_target(&self, name: &str) {
+        if !self.wayland {
+            run(
+                "xdotool",
+                &[
+                    "search",
+                    "--sync",
+                    "--onlyvisible",
+                    "--name",
+                    name,
+                    "windowfocus",
+                    "--sync",
+                ],
             );
         }
-        assert_eq!(s.titles().len(), 2);
+    }
+}
+
+#[test]
+fn paste_to_focused_field() {
+    use gtk::{
+        gdk::{Key, ModifierType as Mods},
+        glib,
+        prelude::*,
+    };
+    desktop(|s| {
+        gtk::init().unwrap();
+        let entry = gtk::Entry::new();
+        let target = gtk::Window::builder()
+            .title("PasteTarget")
+            .child(&entry)
+            .build();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let received = std::rc::Rc::new(std::cell::Cell::new(None));
+        let log = received.clone();
+        let text = entry.delegate().and_downcast::<gtk::Text>().unwrap();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if key.to_lower() == Key::v {
+                log.set(Some(mods));
+                // Model a terminal's paste binding as well as GTK's Ctrl+V.
+                if mods.contains(Mods::SHIFT_MASK | Mods::CONTROL_MASK) {
+                    text.emit_by_name::<()>("paste-clipboard", &[]);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        target.add_controller(keys);
+        target.present();
+        entry.grab_focus();
+        let wait = |done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < TIMEOUT);
+                if !glib::MainContext::default().iteration(false) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        wait(&|| target.is_mapped());
+        s.focus_target("PasteTarget");
+        wait(&|| target.is_active());
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let mut app = s.start(&[]);
+        s.copy("selected text");
+        app.event("committed");
+        for interrupt in ["copy", "reopen", "foreign", "concealed", "expired"] {
+            s.popup(&app);
+            s.key(if interrupt == "copy" {
+                "Return"
+            } else {
+                "alt+Return"
+            });
+            app.event("closed");
+            s.focus_target("PasteTarget"); // Xvfb has no window manager.
+            match interrupt {
+                "copy" => {} // Default Enter must not paste until enabled.
+                "reopen" => s.invoke(&["toggle"]),
+                "foreign" => s.copy("another clip"),
+                "concealed" => source
+                    .set(vec![
+                        (TEXT.into(), b"private sample".to_vec()),
+                        ("x-kde-passwordManagerHint".into(), b"secret".to_vec()),
+                    ])
+                    .unwrap(),
+                _ => {
+                    let pid = app.child.id().to_string();
+                    run("kill", &["-STOP", &pid]);
+                    thread::sleep(Duration::from_millis(500));
+                    run("kill", &["-CONT", &pid]);
+                }
+            }
+            thread::sleep(Duration::from_millis(400));
+            while glib::MainContext::default().iteration(false) {}
+            assert!(
+                !app.events.try_iter().any(|line| line.ends_with(" pasted")),
+                "{interrupt}"
+            );
+            assert!(
+                received.get().is_none() && entry.text().is_empty(),
+                "{interrupt}"
+            );
+            if interrupt == "reopen" {
+                s.invoke(&["toggle"]);
+                app.event("closed");
+            }
+        }
+        assert_eq!(s.titles(), ["another clip", "selected text"]);
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        for (key, shift) in [("alt+Return", false), ("Return", true)] {
+            entry.set_text("");
+            fs::write(
+                s.config(),
+                format!("paste_by_default = {shift}\npaste_with_shift = {shift}"),
+            )
+            .unwrap();
+            let mut app = s.start(&[]);
+            s.copy("selected text");
+            app.event("committed");
+            s.copy("other text");
+            app.event("committed");
+            s.popup(&app);
+            s.key("Down");
+            s.key(key);
+            app.event("closed");
+            s.focus_target("PasteTarget");
+            app.event("pasted");
+            wait(&|| received.get().is_some());
+            let mods = received.take().unwrap();
+            assert!(mods.contains(Mods::CONTROL_MASK));
+            assert_eq!(mods.contains(Mods::SHIFT_MASK), shift);
+            wait(&|| entry.text() == "selected text");
+            s.invoke(&["quit"]);
+            finish(&mut app.child);
+        }
+        target.destroy();
+    });
+}
+
+#[test]
+fn unavailable_paste_still_copies() {
+    desktop(|s| {
+        // Disconnect only the lazy keyboard connection, after GTK and the
+        // clipboard have opened their own connections to this display.
+        let alias = s.root.join("keyboard");
+        let (var, path) = if s.wayland {
+            (
+                "WAYLAND_DISPLAY",
+                PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap())
+                    .join(env::var_os("WAYLAND_DISPLAY").unwrap()),
+            )
+        } else {
+            (
+                "XAUTHORITY",
+                PathBuf::from(env::var_os("XAUTHORITY").unwrap()),
+            )
+        };
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let app = s.launch(s.command().env(var, &alias));
+        fs::remove_file(&alias).unwrap();
+        for text in ["first sample", "second sample"] {
+            s.copy(text);
+            app.event("committed");
+            s.copy("replacement");
+            app.event("committed");
+            s.popup(&app);
+            s.key("Down");
+            s.key("alt+shift+Return");
+            app.event("closed");
+            app.event("committed");
+            assert_eq!(s.paste(), text);
+            thread::sleep(Duration::from_millis(250));
+            assert!(!app.events.try_iter().any(|line| line.ends_with(" pasted")));
+        }
+        std::os::unix::fs::symlink(path, alias).unwrap();
+        s.popup(&app);
+        s.key("alt+Return");
+        app.event("pasted");
+        s.copy("still running");
+        app.event("committed");
+        let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+        assert_eq!(log.matches("Automatic paste unavailable").count(), 1);
+        assert!(!log.contains("sample"));
+    });
+}
+
+fn pin_fixture(s: &Session) {
+    fs::create_dir_all(s.database().parent().unwrap()).unwrap();
+    let mut history = s.history();
+    for (i, text) in ["pinned", "old", "new"].iter().enumerate() {
+        let id = history
+            .add(
+                vec![Content {
+                    kind: TEXT.into(),
+                    data: text.as_bytes().into(),
+                }],
+                None,
+                i as i64,
+            )
+            .unwrap()
+            .unwrap();
+        if i == 0 {
+            history.toggle_pin(id).unwrap();
+        }
+    }
+}
+
+fn check_bottom(s: &Session, app: &Resident) {
+    s.popup(app);
+    s.key("ctrl+End");
+    s.enter();
+    app.event("closed");
+    app.event("committed");
+    assert_eq!(s.paste(), "pinned");
+}
+
+#[test]
+fn bottom_pins_on_startup() {
+    desktop(|s| {
+        pin_fixture(s);
+        fs::write(s.config(), "pin_to = 'bottom'").unwrap();
+        let app = s.start(&[]);
+        check_bottom(s, &app);
+    });
+}
+
+fn preferences(s: &Session, app: &Resident) {
+    s.popup(app);
+    s.key("ctrl+comma");
+    app.event("preferences");
+    if s.wayland {
+        let start = Instant::now();
+        while !String::from_utf8_lossy(
+            &Command::new("swaymsg")
+                .args(["-t", "get_tree"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .contains("Clippy Preferences")
+        {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    s.focus_target("Clippy Preferences");
+}
+
+fn history_size(s: &Session) {
+    s.key("ctrl+Page_Down");
+    // Let the stack finish moving focus to the sort dropdown.
+    thread::sleep(Duration::from_millis(400));
+    s.key(if s.wayland {
+        "shift+ISO_Left_Tab"
+    } else {
+        "shift+Tab"
+    });
+}
+
+#[test]
+fn live_preferences_survive_restart() {
+    desktop(|s| {
+        pin_fixture(s);
+        fs::write(s.config(), "size = 2").unwrap();
+        let mut app = s.start(&[]);
+        preferences(s, &app);
+        history_size(s);
+        s.key("Down");
+        app.event("applied");
+        assert_eq!(s.titles(), ["new"]);
+        for key in ["Tab", "Tab", "space"] {
+            s.key(key);
+        }
+        thread::sleep(Duration::from_millis(300));
+        s.key("Down");
+        s.enter();
+        app.event("applied");
+        s.key("Escape");
+        check_bottom(s, &app);
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let app = s.start(&[]);
+        let config: clippy::settings::Config =
+            toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
+        assert_eq!(config.history.size, 1);
+        assert_eq!(config.history.pin_to, clippy_core::PinTo::Bottom);
+        check_bottom(s, &app);
+    });
+}
+
+#[test]
+fn one_copy_pause_is_consumed() {
+    desktop(|s| {
+        fs::write(
+            s.config(),
+            "ignore_events = true\nignore_only_next_event = true",
+        )
+        .unwrap();
+        let app = s.start(&[]);
+        s.popup(&app);
+        s.key("ctrl+comma");
+        app.event("preferences");
+        s.copy("skip this");
+        app.event("applied");
+        let config: clippy::settings::Config =
+            toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
+        assert!(!config.history.ignore_events && !config.history.ignore_only_next_event);
+        s.copy("record this");
+        app.event("committed");
+        assert_eq!(s.titles(), ["record this"]);
+    });
+}
+
+fn image_copy(source: &Clipboard, w: i32, h: i32) {
+    use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+    let image = Pixbuf::new(Colorspace::Rgb, false, 8, w, h).unwrap();
+    image.fill(0x112233ff);
+    let png = image.save_to_bufferv("png", &[]).unwrap();
+    source.set(vec![("image/png".into(), png)]).unwrap();
+}
+
+#[test]
+fn text_and_image_previews() {
+    desktop(|s| {
+        fs::write(
+            s.config(),
+            "preview_automatic = true\npreview_delay_ms = 100",
+        )
+        .unwrap();
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let app = s.start(&[]);
+        image_copy(&source, 64, 64);
+        app.event("committed");
+        s.copy("preview this");
+        app.event("committed");
+        s.popup(&app);
+        app.event("preview-text");
+        app.event("preview-copies 1");
+        app.event("preview-painted");
+        s.copy("preview this");
+        app.event("committed");
+        app.event("preview-text");
+        app.event("preview-copies 2");
+        s.key("Down");
+        app.event("preview-image");
+        app.event("preview-painted");
+        // Keep the popup's selected id alive while its backing data goes away.
+        let pid = app.child.id().to_string();
+        run("kill", &["-STOP", &pid]);
+        s.key("Up");
+        s.history().clear_all().unwrap();
+        run("kill", &["-CONT", &pid]);
+        app.event("preview-unavailable");
+    });
+}
+
+fn benchmark_actions(s: &Session, app: &Resident) {
+    let source = Clipboard::connect(|_| {}).unwrap();
+    s.copy(&"Release notes for this week. Check the next item.\n".repeat(40));
+    app.event("committed");
+    for kind in ["text", "image"] {
+        if kind == "image" {
+            image_copy(&source, 4000, 3000);
+            app.event("committed");
+        }
+        s.popup(app);
+        if kind == "image" {
+            app.event("thumbnail");
+        }
+        let mut times = vec![];
+        for _ in 0..5 {
+            s.key("F4");
+            let start = app.event("preview-request");
+            times.push(app.event("preview-painted") - start);
+            s.key("F4");
+        }
+        report(&format!("preview {kind}"), times);
+        s.invoke(&["toggle"]);
+        app.event("closed");
+    }
+    let mut times = vec![];
+    for _ in 0..5 {
+        s.popup(app);
+        s.key("alt+Return");
+        let start = app.event("paste-request");
+        times.push(app.event("pasted") - start);
+    }
+    report("paste", times);
+}
+
+#[test]
+fn double_toggle_leaves_popup_hidden() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        let mut first = s.command().arg("toggle").spawn().unwrap();
+        s.invoke(&["toggle"]);
+        finish(&mut first);
+        app.event("closed");
+        s.invoke(&["toggle"]);
+        app.event("present");
+    });
+}
+
+#[test]
+fn immediate_selection_uses_new_query() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        for clip in ["zebra", "otter"] {
+            s.copy(clip);
+            app.event("committed");
+        }
+        s.popup(&app);
+        if s.wayland {
+            // Allow sway to assign focus before sending both keys back to back.
+            run("wtype", &["-s", "100", "-k", "z", "-k", "Return"]);
+        } else {
+            run("xdotool", &["key", "--delay", "0", "z", "Return"]);
+        }
+        app.event("closed");
+        assert_eq!(s.paste(), "zebra");
+    });
+}
+
+#[test]
+fn unrelated_edit_keeps_unbounded_history() {
+    desktop(|s| {
+        seed_205(s);
+        fs::write(s.config(), "size = [").unwrap();
+        let app = s.start(&[]);
+        preferences(s, &app);
+        // From search mode to the formatting switch.
+        s.key("Tab");
+        s.key("space");
+        app.event("applied");
+        assert_eq!(s.titles().len(), 205);
+        history_size(s);
+        s.key("ctrl+a");
+        s.type_text("100");
+        s.enter();
+        app.event("applied");
+        assert_eq!(s.titles().len(), 100);
+    });
+}
+
+#[test]
+fn pause_recording_takes_effect_immediately() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        preferences(s, &app);
+        s.key("ctrl+Page_Up");
+        thread::sleep(Duration::from_millis(400));
+        s.key(if s.wayland {
+            "shift+ISO_Left_Tab"
+        } else {
+            "shift+Tab"
+        });
+        s.key("space");
+        app.event("applied");
+        s.copy("skip");
+        thread::sleep(Duration::from_millis(200));
+        assert!(s.titles().is_empty());
+        s.key("space");
+        app.event("applied");
+        s.copy("keep");
+        app.event("committed");
+        assert_eq!(s.titles(), ["keep"]);
+    });
+}
+
+#[test]
+fn consuming_pause_preserves_current_file() {
+    let pause = "ignore_events = true\nignore_only_next_event = true\n";
+    for (current, malformed) in [
+        (pause, false),
+        ("ignore_events = true\n", false),
+        ("ignore_only_next_event = true\n", false),
+        ("preview_delay_ms = [\n", true),
+    ] {
+        desktop(|s| {
+            fs::write(s.config(), pause).unwrap();
+            let app = s.start(&[]);
+            let edited =
+                format!("# personal settings\nsize = 350\n{current}[future]\nflag = true\n");
+            fs::write(s.config(), &edited).unwrap();
+            s.copy("skip");
+            thread::sleep(Duration::from_millis(200));
+            s.copy("keep");
+            app.event("committed");
+            assert_eq!(s.titles(), ["keep"]);
+            assert_eq!(
+                fs::read_to_string(s.config()).unwrap(),
+                edited.replace(
+                    pause,
+                    "ignore_events = false\nignore_only_next_event = false\n"
+                )
+            );
+            let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+            assert_eq!(log.contains("could not reset recording pause"), malformed);
+            assert!(!log.contains("cannot save clipboard entry"));
+        });
+    }
+}
+
+#[test]
+fn queued_thumbnails_survive_reopening() {
+    desktop(|s| {
+        let source = Clipboard::connect(|_| {}).unwrap();
+        let app = s.start(&[]);
+        for width in 4000..4004 {
+            image_copy(&source, width, 3000);
+            app.event("committed");
+        }
+        s.popup(&app);
+        s.invoke(&["toggle"]);
+        // Count the first decode even if it completes before the hide.
+        thread::sleep(Duration::from_millis(650));
+        s.invoke(&["toggle"]);
+        for _ in 0..4 {
+            app.event("thumbnail");
+        }
+    });
+}
+
+#[test]
+#[ignore = "run this harness in release mode"]
+fn benchmark_blob_reads() {
+    desktop(|s| {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        fs::create_dir_all(s.database().parent().unwrap()).unwrap();
+        let mut history = s.history();
+        let image = Pixbuf::new(Colorspace::Rgb, false, 8, 3333, 2000).unwrap();
+        image.fill(0x112233ff);
+        for (kind, data) in [
+            ("image/bmp", image.save_to_bufferv("bmp", &[]).unwrap()),
+            (TEXT, vec![b'a'; 64 * 1024 * 1024]),
+        ] {
+            let bytes = data.len();
+            let clip = Content {
+                kind: kind.into(),
+                data,
+            };
+            let id = history.add(vec![clip], None, 1).unwrap().unwrap();
+            let mut times = vec![];
+            for _ in 0..9 {
+                let start = monotonic_time();
+                let contents = history.contents(id).unwrap();
+                times.push(monotonic_time() - start);
+                assert_eq!(contents[0].data.len(), bytes);
+            }
+            report(&format!("{kind} {bytes} bytes"), times);
+        }
     });
 }
