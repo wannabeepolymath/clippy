@@ -32,8 +32,18 @@ fn shortcuts(trigger: Option<&str>) -> Vec<(&'static str, Options)> {
 #[test]
 fn global_shortcut() {
     if env::var_os("CLIPPY_SHORTCUT_TEST").is_none() {
+        // Exercise both an explicit address and GIO's runtime directory lookup.
+        let run = r#"
+            "$@"
+            export XDG_RUNTIME_DIR=$(mktemp -d)
+            trap 'rm -f "$XDG_RUNTIME_DIR/bus"; rmdir "$XDG_RUNTIME_DIR"' EXIT
+            socket=${DBUS_SESSION_BUS_ADDRESS#unix:path=}
+            ln -s "${socket%%,*}" "$XDG_RUNTIME_DIR/bus"
+            unset DBUS_SESSION_BUS_ADDRESS
+            "$@"
+        "#;
         assert!(Command::new("timeout")
-            .args(["15", "dbus-run-session", "--"])
+            .args(["15", "dbus-run-session", "--", "sh", "-ec", run, "sh"])
             .arg(env::current_exe().unwrap())
             .arg("--nocapture")
             .env("CLIPPY_SHORTCUT_TEST", "1")
@@ -92,9 +102,10 @@ async fn exercise() {
                 (method, fault.get()),
                 ("CreateSession", "create") | ("ListShortcuts", "list")
             ));
+            let case = fault.get();
             if method == "CreateSession" {
                 assert_eq!(registered.take(), sender);
-                bound.set(matches!(fault.get(), "restore" | "cleared"));
+                bound.set(matches!(case, "restore" | "cleared" | "early"));
                 let handle = format!(
                     "{ROOT}/session/{id}/{}",
                     opts["session_handle_token"].str().unwrap()
@@ -143,10 +154,36 @@ async fn exercise() {
                 } else {
                     vec![]
                 };
-                result.insert("shortcuts".into(), list.to_variant());
+                let value = match case.strip_prefix(method) {
+                    Some(" array") => vec![("toggle", vec!["sample"])].to_variant(),
+                    Some(" number") => 42u32.to_variant(),
+                    Some(" label") => {
+                        let fields = [("trigger_description", 42u32.to_variant())];
+                        vec![("toggle", HashMap::from(fields))].to_variant()
+                    }
+                    _ => list.to_variant(),
+                };
+                result.insert("shortcuts".into(), value);
+                if case == "early" {
+                    let h = args.child_get::<ObjectPath>(0);
+                    let send = |member, body| {
+                        bus.emit_signal(Some(sender), ROOT, GS, member, Some(&body))
+                            .unwrap()
+                    };
+                    let key = (&h, "toggle", 42u64, Options::new()).to_variant();
+                    send("Activated", key.clone());
+                    let changed = |list| send("ShortcutsChanged", (&h, list).to_variant());
+                    changed(shortcuts(Some("Alt+V")));
+                    send("Activated", key);
+                    changed(vec![]);
+                }
             }
             let respond = |path: &str, code: u32, data: Options| {
-                let body = (code, data).to_variant();
+                let body = if case == "response" && method == "ListShortcuts" {
+                    (code, vec!["sample"]).to_variant()
+                } else {
+                    (code, data).to_variant()
+                };
                 bus.emit_signal(Some(sender), path, REQUEST, "Response", Some(&body))
                     .unwrap()
             };
@@ -164,17 +201,57 @@ async fn exercise() {
     mode.set("ok");
     assert!(shortcut::available().await);
     assert_eq!(calls.get(), 0);
+    // Drop in the first state or key callback, then let the whole queue drain.
+    let expected = ["bound", "key", "changed", "key", "lost"];
+    for stop in [1, 2, expected.len()] {
+        mode.set("early");
+        let slot = Rc::new(Cell::new(None));
+        let active = slot.clone();
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let event = move |e| {
+            seen.borrow_mut().push(e);
+            if seen.borrow().len() == stop {
+                drop(active.take());
+            }
+        };
+        let key = event.clone();
+        let state = move |s| {
+            event(match s {
+                State::Bound(Some(t)) if t == "Meta+Shift+V" => "bound",
+                State::Bound(Some(t)) if t == "Alt+V" => "changed",
+                State::Lost => "lost",
+                _ => "unexpected",
+            })
+        };
+        slot.set(Some(shortcut::bind(state, move |_| key("key"))));
+        let (_, h) = client.recv().await.unwrap();
+        let closed = glib::future_with_timeout(Duration::from_secs(3), closes.recv()).await;
+        assert_eq!(closed.unwrap().unwrap(), h.as_str());
+        assert_eq!(*events.borrow(), expected[..stop]);
+    }
     let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
         | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION;
-    let address = env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let address =
+        gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
     let other = DBusConnection::for_address_future(&address, flags, None)
         .await
         .unwrap();
-    for case in [
+    let malformed = [
+        "response",
+        "ListShortcuts array",
+        "ListShortcuts number",
+        "ListShortcuts label",
+        "BindShortcuts array",
+        "BindShortcuts number",
+        "BindShortcuts label",
+    ];
+    for case in malformed.into_iter().chain([
         "create", "list", "session", "cancel", "other", "cleared", "denied", "gnome", "restore",
         "no label", "ok", "drop", "restart",
-    ] {
+    ]) {
         mode.set(case);
+        let start = calls.get();
         let (states, state) = async_channel::unbounded();
         let (keys, key) = async_channel::unbounded();
         let handle = shortcut::bind(
@@ -184,6 +261,12 @@ async fn exercise() {
         let (name, h) = client.recv().await.unwrap();
         let first = state.recv().await.unwrap();
         match case {
+            _ if malformed.contains(&case) => {
+                assert!(matches!(first, State::Unavailable), "{case}");
+                let expected = if case.starts_with("Bind") { 3 } else { 2 };
+                assert_eq!(calls.get() - start, expected);
+                continue;
+            }
             "session" | "create" | "list" => {
                 assert!(matches!(first, State::Unavailable));
                 continue;
@@ -214,6 +297,9 @@ async fn exercise() {
             |b, path: &str| emit(b, path, SESSION, "Closed", (Options::new(),).to_variant());
         emit(&bus, ROOT, GS, "Activated", (42u64,).to_variant());
         emit(&bus, ROOT, GS, "ShortcutsChanged", (42u64,).to_variant());
+        let fields = [("trigger_description", 42u32.to_variant())];
+        let bad = vec![("toggle", HashMap::from(fields))];
+        emit(&bus, ROOT, GS, "ShortcutsChanged", (&h, bad).to_variant());
         let stale = (&h, shortcuts(None)).to_variant();
         emit(&bus, "/wrong", GS, "ShortcutsChanged", stale);
         close(&other, &h);
@@ -223,6 +309,17 @@ async fn exercise() {
         fire(&bus, ROOT, &wrong, "toggle", Options::new());
         fire(&bus, ROOT, &h, "other", Options::new());
         let opts = Options::from([("activation_token".into(), "sample".to_variant())]);
+        let wrong_token = Options::from([("activation_token".into(), 42u32.to_variant())]);
+        for malformed in [
+            (&h, "toggle", 42u64, wrong_token).to_variant(),
+            (&h, "toggle", 42u64, vec!["sample"]).to_variant(),
+            (&h, "toggle", 42u64, Vec::<String>::new()).to_variant(),
+            (&h, "toggle", 42u64, Options::new(), 42u32).to_variant(),
+        ] {
+            emit(&bus, ROOT, GS, "Activated", malformed);
+            fire(&bus, ROOT, &h, "toggle", opts.clone());
+            assert!(key.recv().await.unwrap().as_deref() == Some("sample"));
+        }
         fire(&bus, ROOT, &h, "toggle", opts);
         fire(&bus, ROOT, &h, "toggle", Options::new());
         assert!(key.recv().await.unwrap().as_deref() == Some("sample"));
