@@ -51,7 +51,8 @@ pub struct App {
     history: RefCell<History>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
-    resumed_at: Cell<Option<u64>>,
+    // Never record external selections announced up to this change count.
+    ignored_through: Cell<Option<u64>>,
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
@@ -122,7 +123,7 @@ impl App {
                 history: history.into(),
                 clipboard,
                 generation,
-                resumed_at: Cell::default(),
+                ignored_through: Cell::default(),
                 config: config.into(),
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
@@ -203,7 +204,7 @@ impl App {
     fn record(&self, snapshot: Snapshot) -> Result<()> {
         if !snapshot.from_clippy
             && self
-                .resumed_at
+                .ignored_through
                 .get()
                 .is_some_and(|at| snapshot.change <= at)
         {
@@ -231,7 +232,7 @@ impl App {
         let added = history.add(contents, None, glib::real_time() / 1000)?;
         if once && !history.settings().ignore_only_next_event {
             // The one-shot pause ends at this offer, even if another is queued.
-            self.resumed_at.set(Some(snapshot.change));
+            self.ignored_through.set(Some(snapshot.change));
             drop(history);
             let mut config = self.config.borrow_mut();
             config.history.ignore_events = false;
@@ -413,13 +414,22 @@ impl App {
                     if settings.size == app.config.borrow().history.size {
                         settings.size = history.settings().size;
                     }
-                    let resuming = history.settings().ignore_events && !settings.ignore_events;
+                    let old = history.settings();
+                    let resuming = old.ignore_events && !settings.ignore_events;
+                    let arming = settings.ignore_events
+                        && settings.ignore_only_next_event
+                        && !(old.ignore_events && old.ignore_only_next_event);
+                    // Saving can take a while. A copy made meanwhile is the next one.
+                    let before = app.clipboard.changes.current();
                     let failed = history.set_settings(settings).is_err();
                     if failed {
                         eprintln!("Clippy: could not update clipboard history settings");
                     }
                     if resuming {
-                        app.resumed_at.set(Some(app.clipboard.changes.current()));
+                        app.ignored_through
+                            .set(Some(app.clipboard.changes.current()));
+                    } else if arming {
+                        app.ignored_through.set(Some(before));
                     }
                     drop(history);
                     let previous = app.config.replace(config.clone());
@@ -763,11 +773,14 @@ impl App {
     }
 
     fn clear(&self, all: bool, clear_system: fn(&Clipboard) -> std::io::Result<()>) -> Result<()> {
+        // Copies made while clearing are new. Earlier ones may still be in transit.
+        let before = self.clipboard.changes.current();
         if all {
             self.history.borrow_mut().clear_all()?;
         } else {
             self.history.borrow_mut().clear()?;
         }
+        self.ignored_through.set(Some(before));
         self.changed();
         if self.config.borrow().linux.clear_system_clipboard {
             clear_system(&self.clipboard)?;
