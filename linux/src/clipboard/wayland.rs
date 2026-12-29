@@ -39,6 +39,7 @@ pub(super) struct Wayland {
 #[derive(Default)]
 struct State {
     watching: bool,
+    offline: Privacy,
     changes: super::Changes,
     own_tag: Option<String>,
     clearing: bool,
@@ -165,6 +166,8 @@ impl State {
                     p.classify(&mut self.snapshot, start, now);
                 }
             }
+        } else if let Some(start) = self.selected.filter(|_| !self.offline.recent.is_empty()) {
+            self.offline.classify(&mut self.snapshot, start, now);
         }
         callback(std::mem::take(&mut self.snapshot));
         None
@@ -289,7 +292,13 @@ impl Wayland {
                 return Err("data-control device removed".into());
             }
             s.transfer();
-            X11::observe(&mut self.observer, &mut s.snapshot, s.selected, &mut retry);
+            X11::observe(
+                &mut self.observer,
+                &mut s.snapshot,
+                s.selected,
+                &mut retry,
+                &mut s.offline,
+            );
             let publish = s.publish(
                 self.observer.as_mut().map(|x| &mut x.privacy),
                 Instant::now(),
@@ -310,10 +319,12 @@ impl Wayland {
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
-            let x_deadline = self
-                .observer
-                .as_mut()
-                .and_then(|x| x.deadline(publish.is_some() || !s.reads.is_empty()));
+            let holding = publish.is_some() || !s.reads.is_empty();
+            let x_deadline = match &mut self.observer {
+                Some(x) => x.deadline(holding),
+                None if !holding && !s.offline.recent.is_empty() => s.offline.deadline(),
+                None => None,
+            };
             let mut fds = vec![
                 PollFd::new(&self.queue, display),
                 PollFd::new(&commands.wake, wake),
@@ -486,6 +497,65 @@ mod tests {
             &mut receive,
         );
         assert_eq!(seen, [true, true, false]);
+    }
+
+    #[test]
+    fn privacy_across_observer_loss() -> Result<()> {
+        if !std::env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+            return Ok(());
+        }
+        let _peer = x11rb::connect(None)?; // Keep Xvfb alive across reconnect.
+        let mut observer = X11::observer();
+        let x = observer.as_mut().unwrap();
+        let start = Instant::now();
+        for text in [b"previous".as_slice(), b"current"] {
+            x.privacy.replace(start - Duration::from_secs(55));
+            x.privacy.live = Some(super::super::Private {
+                text: Some(blake3::hash(text)),
+                ..Default::default()
+            });
+        }
+        let socket = UnixStream::from(x.poll_fd().as_fd().try_clone_to_owned()?);
+        socket.shutdown(std::net::Shutdown::Both)?;
+        let mut state = State::default();
+        let mut retry = start;
+        X11::observe(
+            &mut observer,
+            &mut state.snapshot,
+            None,
+            &mut retry,
+            &mut state.offline,
+        );
+        assert!(observer.is_none());
+        state.snapshot = Snapshot::default();
+        let mut seen = Vec::new();
+        for (seconds, text) in [
+            (1, "ordinary"),
+            (1, "previous"),
+            (1, "current"),
+            (7, "previous"),
+            (7, "current"),
+            (61, "current"),
+        ] {
+            let at = start + Duration::from_secs(seconds);
+            state.selected = Some(at);
+            state.snapshot.add("text/plain", text.as_bytes().to_vec());
+            X11::observe(
+                &mut observer,
+                &mut state.snapshot,
+                state.selected,
+                &mut retry,
+                &mut state.offline,
+            );
+            assert_eq!(observer.is_some(), seconds >= 7);
+            state.publish(
+                observer.as_mut().map(|x| &mut x.privacy),
+                at + HOLD,
+                &mut |s| seen.push(s.concealed),
+            );
+        }
+        assert_eq!(seen, [false, true, true, false, true, false]);
+        Ok(())
     }
 
     #[test]

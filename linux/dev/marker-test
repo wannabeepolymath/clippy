@@ -10,6 +10,7 @@ hint = "x-kde-passwordManagerHint"
 private = "private-x11-427"
 startup = "private-startup-728"
 rich = "private-rich-942"
+mixed = "ordinary-mixed-629"
 html_only = f"<b>{rich}</b>"
 if len(sys.argv) == 2:
     sp.run(["cargo", "test", "--locked", "-p", "clippy", "--test", "app", "--no-run"], check=True)
@@ -43,7 +44,7 @@ if sys.argv[2] == "offer":
             targets = ["text/html"] if text == html_only else ["text/plain", "UTF8_STRING"]
             if text in (private, startup, rich):
                 targets.append(hint)
-            if text == rich:
+            if text in (rich, mixed):
                 targets.append("text/html")
             for name in targets:
                 Gtk.selection_add_target(win, clipboard, Gdk.Atom.intern(name, False), 0)
@@ -151,6 +152,10 @@ try:
         with offer("x11", html_only):
             assert sp.check_output(["wl-paste", "--list-types"], timeout=3).splitlines() == [b"text/html"]
             check("HTML-only re-offer", not recorded(rich, 2.5))
+        with offer("x11", mixed):
+            assert sp.check_output(["wl-paste", "-n", "-t", "text/html"], timeout=3) == html_only.encode()
+            assert sp.check_output(["wl-paste", "-n", "-t", "text/plain"], timeout=3) == mixed.encode()
+            check("changed plain with private HTML", not recorded(rich, 2.5))
     if not failures:
         check("private absent after ordinary copies", all(not recorded(t, .2) for t in (private, startup, rich)))
 finally:

@@ -150,14 +150,20 @@ impl X11 {
         snapshot: &mut Snapshot,
         selected: Option<Instant>,
         retry: &mut Instant,
+        offline: &mut super::Privacy,
     ) {
         if observer.is_none() && selected.is_some_and(|at| at >= *retry) {
             *observer = Self::observer();
+            if let Some(x) = observer {
+                x.privacy.recent = std::mem::take(&mut offline.recent);
+            }
             *retry = Instant::now() + std::time::Duration::from_secs(5);
         }
         if observer.as_mut().is_some_and(|x| x.drain().is_err()) {
-            // Lose the pending classification, not the Wayland connection.
-            *observer = None;
+            // The owner can no longer be tracked. Age it like a replacement.
+            let mut privacy = observer.take().unwrap().privacy;
+            privacy.replace(Instant::now());
+            offline.recent = privacy.recent;
             *retry = Instant::now() + std::time::Duration::from_secs(5);
             snapshot.concealed |= !snapshot.from_clippy;
             eprintln!("Clippy: lost X11 password hint monitoring");
@@ -173,9 +179,7 @@ impl X11 {
         if holding || self.read.is_some() {
             return self.read.as_ref().map(|r| r.deadline);
         }
-        let now = Instant::now();
-        self.privacy.recent.retain(|(expiry, _)| *expiry > now);
-        self.privacy.recent.last().map(|(expiry, _)| *expiry)
+        self.privacy.deadline()
     }
 
     fn set(&mut self, data: Offers) -> Result<()> {
@@ -334,15 +338,17 @@ impl X11 {
             self.privacy.checking = self.snapshot.concealed && !self.snapshot.from_clippy;
             if self.privacy.checking {
                 self.privacy.live = Some(super::Private {
-                    text: None,
                     kinds: self.snapshot.other_kinds().collect(),
+                    ..Default::default()
                 });
             }
             if self.observer || self.initial {
                 // The Wayland reader already handles the ordinary data.
                 self.pending.retain(|group| {
                     self.privacy.checking
-                        && group.iter().any(|(s, _)| *s == HINT || TEXT.contains(s))
+                        && group.iter().any(|(s, _)| {
+                            *s == HINT || TEXT.contains(s) || super::rich_kind(s).is_some()
+                        })
                 });
             }
             self.pending.reverse();
@@ -357,9 +363,16 @@ impl X11 {
                     self.privacy.checking = false;
                 }
             }
-            if (self.observer || self.initial) && !self.privacy.checking {
+            if let (Some(private), Some(kind)) = (&mut self.privacy.live, super::rich_kind(r.name))
+            {
+                let (_, bytes) = self.snapshot.contents.last().unwrap();
+                private.rich.insert(kind, blake3::hash(bytes));
+            }
+            if self.observer || self.initial {
                 self.snapshot.contents.clear();
-                self.pending.clear();
+                if !self.snapshot.concealed {
+                    self.pending.clear();
+                }
             }
         }
         self.next()
@@ -615,12 +628,97 @@ mod tests {
         };
         let now = Instant::now();
         let mut retry = now;
-        X11::observe(&mut x, &mut s, Some(now), &mut retry);
+        let mut offline = super::super::Privacy::default();
+        X11::observe(&mut x, &mut s, Some(now), &mut retry, &mut offline);
         let connected = x.take().unwrap();
         assert!(connected.initial && connected.privacy.checking);
         assert_eq!(connected.read.unwrap().name, TARGETS);
-        X11::observe(&mut x, &mut s, Some(now + TIMEOUT), &mut retry);
+        X11::observe(
+            &mut x,
+            &mut s,
+            Some(now + TIMEOUT),
+            &mut retry,
+            &mut offline,
+        );
         assert!(x.is_none());
+        Ok(())
+    }
+
+    fn private_rich(observer: bool, kind: &str, data: Option<&[u8]>) -> Result<X11> {
+        let mut x = X11::connect()?;
+        x.observer = observer;
+        x.privacy.checking = true;
+        x.request(TARGETS, x.atoms[TARGETS])?;
+        let r = x.read.as_ref().unwrap();
+        x.conn.change_property32(
+            PropMode::REPLACE,
+            r.window,
+            r.target,
+            AtomEnum::ATOM,
+            &[x.atoms[HINT], x.atoms["UTF8_STRING"], x.atoms[kind]],
+        )?;
+        x.receive()?;
+        for bytes in [b"secret".as_slice(), b"sample"].into_iter().chain(data) {
+            let r = x.read.as_ref().unwrap();
+            x.conn
+                .change_property8(PropMode::REPLACE, r.window, r.target, r.target, bytes)?;
+            x.receive()?;
+        }
+        if observer {
+            assert!(x.snapshot.contents.is_empty());
+        }
+        Ok(x)
+    }
+
+    #[test]
+    fn privacy_rtf_aliases() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        for (kind, alias) in [(RTF[0], RTF[1]), (RTF[1], RTF[0])] {
+            let mut x = private_rich(false, kind, Some(br"{\rtf1 sample}"))?;
+            for (name, hidden) in [("text/html", false), (alias, true)] {
+                let mut s = Snapshot::default();
+                s.offered.push(name.into());
+                s.add(name, b"other".to_vec());
+                let now = Instant::now();
+                x.privacy.classify(&mut s, now, now);
+                assert_eq!(s.concealed, hidden, "{kind} to {name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_mixed_reoffers() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        for observer in [false, true] {
+            for (kind, alias, bytes) in [
+                ("text/html", "text/html", b"<b>sample</b>".as_slice()),
+                (RTF[1], RTF[0], br"{\rtf1 sample}"),
+                (RTF[0], RTF[1], br"{\rtf1 sample}"),
+            ] {
+                for readable in [true, false] {
+                    let mut x = private_rich(observer, kind, readable.then_some(bytes))?;
+                    let now = Instant::now();
+                    x.privacy.replace(now);
+                    for (name, data, hidden) in [
+                        ("image/png", bytes, false),
+                        (alias, b"different", !readable),
+                        (alias, bytes, true),
+                    ] {
+                        let mut s = Snapshot::default();
+                        s.offered.extend(["text/plain".into(), name.into()]);
+                        s.add("text/plain", b"ordinary".to_vec());
+                        s.add(name, data.to_vec());
+                        x.privacy.classify(&mut s, now, now);
+                        assert_eq!(s.concealed, hidden, "{observer} {kind} {readable} {name}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -665,6 +763,7 @@ mod tests {
         }
         let mut x = X11::observer().unwrap();
         for hint in [None, Some(b"public".as_slice()), Some(b"secret")] {
+            x.snapshot = Snapshot::default();
             x.privacy.checking = true;
             x.request(TARGETS, x.atoms[TARGETS])?;
             let mut targets = vec![
@@ -674,6 +773,9 @@ mod tests {
             ];
             if hint.is_some() {
                 targets.push(x.atoms[HINT]);
+            }
+            if hint != Some(b"secret") {
+                targets.push(x.atoms["text/html"]);
             }
             let r = x.read.as_ref().unwrap();
             x.conn.change_property32(
@@ -717,6 +819,14 @@ mod tests {
             x.privacy.classify(&mut s, now, now);
             assert_eq!(s.concealed, hidden);
         }
+        let mut ordinary = Snapshot::default();
+        ordinary
+            .offered
+            .extend(["text/plain".into(), "text/html".into()]);
+        ordinary.add("text/plain", b"other".to_vec());
+        ordinary.add("text/html", b"<b>other</b>".to_vec());
+        x.privacy.classify(&mut ordinary, now, now);
+        assert!(!ordinary.concealed);
         x.privacy.replace(Instant::now());
         assert!(x.deadline(false).is_some());
         assert!(x.deadline(true).is_none());
@@ -745,7 +855,13 @@ mod tests {
                 ..Snapshot::default()
             };
             let mut retry = Instant::now();
-            X11::observe(&mut observer, &mut s, None, &mut retry);
+            X11::observe(
+                &mut observer,
+                &mut s,
+                None,
+                &mut retry,
+                &mut Default::default(),
+            );
             assert!(observer.is_none());
             assert!(retry > Instant::now() + TIMEOUT);
             assert_eq!(s.concealed, !from_clippy);

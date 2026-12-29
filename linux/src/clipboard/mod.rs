@@ -74,6 +74,14 @@ fn utf8_mime(name: &str) -> bool {
         })
 }
 
+fn rich_kind(name: &str) -> Option<&str> {
+    match name {
+        "text/html" => Some("text/html"),
+        _ if RTF.contains(&name) => Some("text/rtf"),
+        _ => None,
+    }
+}
+
 impl Snapshot {
     fn fingerprint(&self) -> Option<blake3::Hash> {
         let (_, bytes) = self
@@ -97,7 +105,7 @@ impl Snapshot {
         self.offered
             .iter()
             .filter(|s| s.contains('/') && !utf8_mime(s) && s.as_str() != "text/plain")
-            .map(|s| blake3::hash(s.as_bytes()))
+            .map(|s| blake3::hash(rich_kind(s).unwrap_or(s).as_bytes()))
     }
 
     // Keep one successful variant per group. Treat an unreadable password
@@ -139,10 +147,8 @@ impl Snapshot {
                 return false;
             }
             "text/plain"
-        } else if RTF.contains(&name) {
-            "text/rtf"
         } else {
-            name
+            rich_kind(name).unwrap_or(name)
         };
         self.contents.push((kind.to_owned(), bytes));
         true
@@ -155,6 +161,7 @@ impl Snapshot {
 struct Private {
     text: Option<blake3::Hash>,
     kinds: std::collections::HashSet<blake3::Hash>,
+    rich: HashMap<&'static str, blake3::Hash>,
 }
 
 #[derive(Default)]
@@ -182,6 +189,12 @@ impl Privacy {
         }
     }
 
+    fn deadline(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        self.recent.retain(|(expiry, _)| *expiry > now);
+        self.recent.last().map(|(expiry, _)| *expiry)
+    }
+
     fn classify(&mut self, snapshot: &mut Snapshot, selected: Instant, now: Instant) {
         self.recent.retain(|(expiry, _)| *expiry > selected);
         // Only recover missing hints. Respect an explicit public hint.
@@ -191,15 +204,30 @@ impl Privacy {
         }
         if self.live.is_some() || !self.recent.is_empty() {
             let text = snapshot.fingerprint();
-            snapshot.concealed = self
+            let known = self
                 .live
                 .iter()
-                .chain(self.recent.iter().map(|(_, old)| old))
-                .any(|old| match (old.text, text) {
-                    (None, _) => true,
-                    (Some(a), Some(b)) => a == b,
-                    (_, None) => snapshot.other_kinds().any(|kind| old.kinds.contains(&kind)),
+                .chain(self.recent.iter().map(|(_, old)| old));
+            snapshot.concealed = known.clone().any(|old| match (old.text, text) {
+                (None, _) => true,
+                (Some(a), Some(b)) => a == b,
+                (_, None) => snapshot.other_kinds().any(|kind| old.kinds.contains(&kind)),
+            });
+            // A new plain label may accompany an unchanged private representation.
+            // If the original transfer was interrupted, only its type is known.
+            if text.is_some() && !snapshot.concealed {
+                snapshot.concealed = snapshot.contents.iter().any(|(name, bytes)| {
+                    let Some(kind) = rich_kind(name) else {
+                        return false;
+                    };
+                    let key = blake3::hash(kind.as_bytes());
+                    let digest = std::cell::LazyCell::new(|| blake3::hash(bytes));
+                    known.clone().any(|old| {
+                        old.kinds.contains(&key)
+                            && old.rich.get(kind).is_none_or(|hash| *hash == *digest)
+                    })
                 });
+            }
         }
         self.recent.retain(|(expiry, _)| *expiry > now);
     }
