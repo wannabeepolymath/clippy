@@ -107,12 +107,20 @@ impl Settings {
             if self.ignores_kind(&content.kind) {
                 return false;
             }
-            if content.kind == TEXT
-                && !patterns.is_empty()
-                && content
+            if patterns.is_empty() {
+                continue;
+            }
+            let matches_text = |s: &str| patterns.iter().any(|p| ignored(p, s));
+            let suppressed = match content.kind.as_str() {
+                TEXT => content
                     .text()
-                    .is_some_and(|s| patterns.iter().any(|p| ignored(p, s)))
-            {
+                    .is_some_and(|s| matches_text(s.trim_end_matches('\0'))),
+                HTML => content
+                    .text()
+                    .is_some_and(|s| matches_text(&html_text(s).0)),
+                _ => false,
+            };
+            if suppressed {
                 return false;
             }
         }

@@ -179,9 +179,8 @@ fn ignored_text_suppresses_rich_data_even_if_plain_text_disabled() -> Result<()>
         .add(vec![plain("OTP: pending"), html.clone()], None, 2)?
         .unwrap();
     assert_eq!(h.contents(id)?, [html]);
-    assert!(h
-        .add(vec![part(HTML, "<b>OTP: 123456</b>")], None, 3)?
-        .is_some());
+    let html_only = vec![part(HTML, "<b>OTP: 123456</b>")];
+    assert!(h.add(html_only, None, 3)?.is_none());
     Ok(())
 }
 
@@ -748,7 +747,7 @@ fn ignore_extracted_html_text() -> Result<()> {
     })?;
     let html = part(HTML, "<p>OTP: <b>12345&#54;</b></p>");
     let ordinary = part(HTML, "<b data-private='false'>Meeting notes</b>");
-    let mixed = vec![plain("Meeting notes"), ordinary.clone()];
+    let mixed = vec![plain("Weekly update"), part(HTML, "<p>Weekly update</p>")];
     let result = h.add(vec![html.clone()], None, 1)?;
     assert!(result.is_none());
     let result = h.add(vec![ordinary.clone(), html], None, 2)?;
