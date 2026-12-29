@@ -1,0 +1,11 @@
+# Called from the checkout root for each package format.
+set -eu
+id=io.github.wannabeepolymath.Clippy
+install -Dm755 "$CARGO_TARGET_DIR/release/clippy" "$1/usr/bin/clippy"
+install -Dm644 LICENSE "$1/usr/share/$2"
+install -Dm644 "linux/assets/$id.desktop" "$1/usr/share/applications/$id.desktop"
+install -Dm644 "linux/assets/$id.metainfo.xml" "$1/usr/share/metainfo/$id.metainfo.xml"
+for size in 32 64 128 256 512; do
+  icon="hicolor/${size}x${size}/apps/$id.png"
+  install -Dm644 "linux/assets/$icon" "$1/usr/share/icons/$icon"
+done

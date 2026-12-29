@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+case ${1-} in
+  deb|rpm) ;;
+  arch) platform=linux/amd64 ;;
+  *) echo "Usage: $0 deb|rpm|arch" >&2; exit 2 ;;
+esac
+image=clippy-pkg-$1
+target=$image-$(printf %s "$PWD" | cksum | cut -d' ' -f1)
+mkdir -p target/packages
+docker build --platform "$platform" --target "$1" -t "$image" linux/packaging
+exec docker run --rm -i --init --platform "$platform" -v "$PWD":/src:ro -w /src \
+  -v "$PWD/target/packages":/out -v "$target":/target -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
+  -v clippy-cargo-registry:/usr/local/cargo/registry -e CARGO_HOME=/usr/local/cargo \
+  "$image" sh -es -- "$1" <<'EOF'
+if [ "$1" = arch ]; then
+  chown builder /target
+  cp linux/packaging/PKGBUILD /home/builder/
+  cd /home/builder
+  runuser -u builder -- env CARGO_HOME=/target/cargo CLIPPY_SRC=/src makepkg
+  cp ./*.pkg.tar.zst /out/
+  exit
+fi
+
+cargo build --locked --release -p clippy
+version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
+if [ "$1" = rpm ]; then
+  rpmbuild -bb --define "app_version $version" linux/packaging/clippy.spec
+  cp ~/rpmbuild/RPMS/*/clippy-clipboard-*.rpm /out/
+  exit
+fi
+
+sh linux/packaging/install /tmp/pkg doc/clippy-clipboard/copyright
+cd /tmp
+mkdir debian pkg/DEBIAN
+touch debian/control
+deps=$(dpkg-shlibdeps -O pkg/usr/bin/clippy)
+cat >pkg/DEBIAN/control <<CONTROL
+Package: clippy-clipboard
+Version: $version-1
+Architecture: $(dpkg --print-architecture)
+Maintainer: Clippy contributors <noreply@github.com>
+Depends: ${deps#shlibs:Depends=}
+Description: Clipboard manager with searchable local history
+CONTROL
+dpkg-deb --build pkg /out
+EOF
