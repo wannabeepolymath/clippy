@@ -632,12 +632,13 @@ fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
         } else {
             run("wtype -k F4 -k Return -k F4");
         }
-        let shown = requests.borrow_mut().pop();
-        let activated = actions.borrow_mut().pop();
+        let shown = requests.take();
+        let activated = actions.take();
         assert_eq!(
             (highlighted, shown, activated),
-            (Some(id), Some(id), Some(selected(id)))
+            (Some(id), vec![id], vec![selected(id)])
         );
+        assert_eq!(ui.row_id(ui.position()), Some(id));
     };
     check(1);
     if let Some(pointer) = pointer.as_ref() {
@@ -646,6 +647,12 @@ fn stationary_pointer_keeps_keyboard_and_preview_on_the_same_row() {
         run("xdotool mousemove 101 150");
     }
     check(3);
+    if x11 {
+        keys("Down");
+    } else {
+        run("wtype -k Down");
+    }
+    check(4);
     if x11 {
         run("xdotool click 1");
         assert_eq!(actions.borrow_mut().pop(), Some(selected(3)));
