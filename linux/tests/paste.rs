@@ -93,19 +93,28 @@ fn copy(wayland: bool) -> Child {
 #[test]
 fn focused_entry() {
     let wayland = env::var("WLR_BACKENDS").as_deref() == Ok("headless");
-    if !wayland && !env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
+    let layout = env::var("CLIPPY_TEST_PORTAL_LAYOUT").ok();
+    let portal = layout.is_some();
+    if !portal && !wayland && !env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
         eprintln!("Skipping keyboard injection outside linux/dev/headless");
         return;
     }
-    let paster = Paster::connect().unwrap();
+    let mut paster = Paster::connect().unwrap();
     assert_eq!(
         paster.backend(),
-        if wayland {
+        if portal {
+            Backend::RemoteDesktop
+        } else if wayland {
             Backend::WaylandVirtualKeyboard
         } else {
             Backend::X11Test
         }
     );
+    if portal {
+        let dir = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap());
+        MainContext::new().block_on(paster.authorize(&dir)).unwrap();
+        assert!(dir.join("paste-restore-token").exists());
+    }
     gtk::init().unwrap();
     let entry = gtk::Entry::new();
     let window = gtk::Window::builder()
@@ -116,7 +125,20 @@ fn focused_entry() {
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
     let log = events.clone();
-    controller.connect_key_pressed(move |_, key, _, state| {
+    let expected = if layout.as_deref() == Some("dvorak") {
+        60
+    } else {
+        55
+    };
+    let text = entry.first_child().unwrap();
+    controller.connect_key_pressed(move |_, key, code, state| {
+        if portal && matches!(key, Key::v | Key::V) {
+            assert_eq!(code, expected);
+            // Add a terminal-style binding for the shifted shortcut.
+            if key == Key::V {
+                text.emit_by_name::<()>("paste-clipboard", &[]);
+            }
+        }
         log.borrow_mut().push((true, key, state));
         if matches!(key, Key::F1 | Key::F2) || (key == Key::V && state.contains(Mods::SHIFT_MASK)) {
             Propagation::Stop
@@ -132,7 +154,7 @@ fn focused_entry() {
     window.present();
     entry.grab_focus();
     wait("mapped window", || window.is_mapped());
-    if !wayland {
+    if !wayland && !portal {
         gtk::prelude::WidgetExt::display(&window).sync();
         run(
             "xdotool",
@@ -146,7 +168,10 @@ fn focused_entry() {
         );
     }
     wait("keyboard focus", || window.is_active());
-    let mut owner = copy(wayland);
+    if portal {
+        entry.clipboard().set_text("ok");
+    }
+    let owner = (!portal).then(|| copy(wayland));
     wait("text clipboard", || {
         entry
             .clipboard()
@@ -171,6 +196,12 @@ fn focused_entry() {
         keyboard.modifier_state().is_empty()
     });
 
+    if portal {
+        wait("Ctrl+Shift+V paste", || entry.text() == "okok");
+        window.close();
+        return;
+    }
+    let mut owner = owner.unwrap();
     // F1 and F2 come from the same other keyboard, on either side of the
     // paste. Verify its modifier state at the target, not just in the sender.
     let mut other = if wayland {
