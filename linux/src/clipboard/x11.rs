@@ -33,6 +33,7 @@ pub(super) struct X11 {
     timestamp: Timestamp,
     selected: Instant,
     observer: bool,
+    initial: bool,
     pub(super) privacy: super::Privacy,
 }
 
@@ -109,7 +110,8 @@ impl X11 {
                 | SelectionEventMask::SELECTION_CLIENT_CLOSE,
         )?
         .check()?;
-        Ok(Self {
+        let initial = conn.get_selection_owner(atoms["CLIPBOARD"])?.reply()?.owner != NONE;
+        let mut x = Self {
             changes: super::Changes::default(),
             conn,
             root,
@@ -124,8 +126,16 @@ impl X11 {
             timestamp: CURRENT_TIME,
             selected: Instant::now(),
             observer: false,
+            initial,
             privacy: super::Privacy::default(),
-        })
+        };
+        if initial {
+            // Probe the pre-existing owner for privacy only. Never publish it.
+            x.privacy.checking = true;
+            x.request(TARGETS, x.atoms[TARGETS])?;
+            x.conn.flush()?;
+        }
+        Ok(x)
     }
 
     pub(super) fn observer() -> Option<Self> {
@@ -135,10 +145,20 @@ impl X11 {
         Some(x)
     }
 
-    pub(super) fn observe(observer: &mut Option<Self>, snapshot: &mut Snapshot) {
+    pub(super) fn observe(
+        observer: &mut Option<Self>,
+        snapshot: &mut Snapshot,
+        selected: Option<Instant>,
+        retry: &mut Instant,
+    ) {
+        if observer.is_none() && selected.is_some_and(|at| at >= *retry) {
+            *observer = Self::observer();
+            *retry = Instant::now() + std::time::Duration::from_secs(5);
+        }
         if observer.as_mut().is_some_and(|x| x.drain().is_err()) {
             // Lose the pending classification, not the Wayland connection.
             *observer = None;
+            *retry = Instant::now() + std::time::Duration::from_secs(5);
             snapshot.concealed |= !snapshot.from_clippy;
             eprintln!("Clippy: lost X11 password hint monitoring");
         }
@@ -148,12 +168,14 @@ impl X11 {
         PollFd::new(self.conn.stream(), PollFlags::IN)
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
-        self.read
-            .iter()
-            .map(|read| read.deadline)
-            .chain(self.privacy.recent.last().map(|(expiry, _)| *expiry))
-            .min()
+    pub(super) fn deadline(&mut self, holding: bool) -> Option<Instant> {
+        // Don't discard a fingerprint until the in-flight offer is classified.
+        if holding || self.read.is_some() {
+            return self.read.as_ref().map(|r| r.deadline);
+        }
+        let now = Instant::now();
+        self.privacy.recent.retain(|(expiry, _)| *expiry > now);
+        self.privacy.recent.last().map(|(expiry, _)| *expiry)
     }
 
     fn set(&mut self, data: Offers) -> Result<()> {
@@ -310,7 +332,13 @@ impl X11 {
             let native = |s: &str| if s == TEXT[0] { variant } else { lookup(s) };
             self.pending = self.snapshot.select(native);
             self.privacy.checking = self.snapshot.concealed && !self.snapshot.from_clippy;
-            if self.observer {
+            if self.privacy.checking {
+                self.privacy.live = Some(super::Private {
+                    text: None,
+                    kinds: self.snapshot.other_kinds().collect(),
+                });
+            }
+            if self.observer || self.initial {
                 // The Wayland reader already handles the ordinary data.
                 self.pending.retain(|group| {
                     self.privacy.checking
@@ -322,13 +350,14 @@ impl X11 {
             self.pending.pop();
             if self.privacy.checking {
                 if !self.snapshot.concealed {
+                    self.privacy.live = None;
                     self.privacy.checking = false;
                 } else if TEXT.contains(&r.name) {
-                    self.privacy.live = self.snapshot.fingerprint();
+                    self.privacy.live.as_mut().unwrap().text = self.snapshot.fingerprint();
                     self.privacy.checking = false;
                 }
             }
-            if self.observer && !self.privacy.checking {
+            if (self.observer || self.initial) && !self.privacy.checking {
                 self.snapshot.contents.clear();
                 self.pending.clear();
             }
@@ -461,6 +490,7 @@ impl X11 {
                     self.changes.advance();
                 }
                 self.cancel_read()?;
+                self.initial = false;
                 self.selected = Instant::now();
                 self.privacy.replace(self.selected);
                 self.privacy.checking = e.owner != NONE && e.owner != self.owner;
@@ -509,7 +539,6 @@ impl X11 {
             self.event(event)?;
         }
         let now = Instant::now();
-        self.privacy.recent.retain(|(expiry, _)| *expiry > now);
         if self.read.as_ref().is_some_and(|r| r.deadline <= now) {
             self.next()?;
         }
@@ -535,7 +564,7 @@ impl X11 {
             }
             self.conn.flush()?;
             let deadline = self
-                .deadline()
+                .deadline(false)
                 .into_iter()
                 .chain(self.sends.values().map(|s| s.deadline))
                 .min();
@@ -565,13 +594,33 @@ mod tests {
         if !xvfb() {
             return Ok(());
         }
+        let mut owner = X11::connect()?;
+        owner.set(offers(vec![("text/plain".into(), b"existing".to_vec())])?)?;
+        let mut direct = X11::connect()?;
+        let r = direct.read.as_ref().unwrap();
+        let plain = direct.atoms["text/plain"];
+        direct.conn.change_property32(
+            PropMode::REPLACE,
+            r.window,
+            r.target,
+            AtomEnum::ATOM,
+            &[plain],
+        )?;
+        direct.receive()?;
+        assert!(direct.read.is_none() && direct.snapshot.contents.is_empty());
         let mut x = None;
         let mut s = Snapshot {
             change: 1,
             ..Snapshot::default()
         };
-        X11::observe(&mut x, &mut s);
-        assert!(x.is_some());
+        let now = Instant::now();
+        let mut retry = now;
+        X11::observe(&mut x, &mut s, Some(now), &mut retry);
+        let connected = x.take().unwrap();
+        assert!(connected.initial && connected.privacy.checking);
+        assert_eq!(connected.read.unwrap().name, TARGETS);
+        X11::observe(&mut x, &mut s, Some(now + TIMEOUT), &mut retry);
+        assert!(x.is_none());
         Ok(())
     }
 
@@ -618,7 +667,11 @@ mod tests {
         for hint in [None, Some(b"public".as_slice()), Some(b"secret")] {
             x.privacy.checking = true;
             x.request(TARGETS, x.atoms[TARGETS])?;
-            let mut targets = vec![x.atoms["UTF8_STRING"], x.atoms["image/png"]];
+            let mut targets = vec![
+                x.atoms["UTF8_STRING"],
+                x.atoms["text/plain"],
+                x.atoms["image/png"],
+            ];
             if hint.is_some() {
                 targets.push(x.atoms[HINT]);
             }
@@ -658,13 +711,15 @@ mod tests {
         let now = Instant::now();
         for (kind, hidden) in [("text/html", false), ("image/png", true)] {
             let mut s = Snapshot::default();
+            s.offered.push("text/plain".into()); // Announced, but unreadable.
             s.offered.push(kind.into());
             s.add(kind, vec![1]);
             x.privacy.classify(&mut s, now, now);
             assert_eq!(s.concealed, hidden);
         }
         x.privacy.replace(Instant::now());
-        assert!(x.deadline().is_some());
+        assert!(x.deadline(false).is_some());
+        assert!(x.deadline(true).is_none());
         x.privacy.checking = true;
         x.request(TARGETS, x.atoms[TARGETS])?;
         let r = x.read.as_ref().unwrap();
@@ -689,8 +744,10 @@ mod tests {
                 from_clippy,
                 ..Snapshot::default()
             };
-            X11::observe(&mut observer, &mut s);
+            let mut retry = Instant::now();
+            X11::observe(&mut observer, &mut s, None, &mut retry);
             assert!(observer.is_none());
+            assert!(retry > Instant::now() + TIMEOUT);
             assert_eq!(s.concealed, !from_clippy);
         }
         Ok(())

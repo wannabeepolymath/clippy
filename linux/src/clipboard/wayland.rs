@@ -157,7 +157,13 @@ impl State {
                 if now < until {
                     return Some(until);
                 }
-                p.classify(&mut self.snapshot, start, now);
+                // A failed TARGETS read only casts doubt on a bridged offer.
+                if p.checking || p.failed_until.is_some_and(|end| start <= end) {
+                    self.snapshot.concealed =
+                        !self.snapshot.offered.iter().any(|s| s == super::HINT);
+                } else {
+                    p.classify(&mut self.snapshot, start, now);
+                }
             }
         }
         callback(std::mem::take(&mut self.snapshot));
@@ -275,6 +281,7 @@ impl Wayland {
         callback: &mut dyn FnMut(Snapshot),
     ) -> Result<()> {
         let s = &mut self.state;
+        let mut retry = Instant::now() + std::time::Duration::from_secs(5);
         let tag = format!("{}-{}", super::MARKER, gtk::glib::uuid_string_random());
         loop {
             self.queue.dispatch_pending(s)?;
@@ -282,7 +289,7 @@ impl Wayland {
                 return Err("data-control device removed".into());
             }
             s.transfer();
-            X11::observe(&mut self.observer, &mut s.snapshot);
+            X11::observe(&mut self.observer, &mut s.snapshot, s.selected, &mut retry);
             let publish = s.publish(
                 self.observer.as_mut().map(|x| &mut x.privacy),
                 Instant::now(),
@@ -303,6 +310,10 @@ impl Wayland {
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
+            let x_deadline = self
+                .observer
+                .as_mut()
+                .and_then(|x| x.deadline(publish.is_some() || !s.reads.is_empty()));
             let mut fds = vec![
                 PollFd::new(&self.queue, display),
                 PollFd::new(&commands.wake, wake),
@@ -315,7 +326,7 @@ impl Wayland {
                 .iter()
                 .map(|r| r.deadline)
                 .chain(s.writes.iter().map(|w| w.deadline))
-                .chain(self.observer.as_ref().and_then(X11::deadline))
+                .chain(x_deadline)
                 .chain(publish)
                 .min();
             wait(&mut fds, deadline)?;

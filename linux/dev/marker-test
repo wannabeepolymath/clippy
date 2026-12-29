@@ -152,7 +152,7 @@ try:
             assert sp.check_output(["wl-paste", "--list-types"], timeout=3).splitlines() == [b"text/html"]
             check("HTML-only re-offer", not recorded(rich, 2.5))
     if not failures:
-        check("private absent after ordinary copies", not recorded(private, .5))
+        check("private absent after ordinary copies", all(not recorded(t, .2) for t in (private, startup, rich)))
 finally:
     sp.run([binary, "quit"], check=True, timeout=5)
     assert app.wait(timeout=5) == 0

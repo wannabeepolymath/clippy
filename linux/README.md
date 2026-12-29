@@ -19,12 +19,18 @@ Release modifier keys within half a second or Clippy skips the shortcut.
 On Wayland, Clippy cannot detect a modifier you press after the popup closes.
 
 When X11 is available, Clippy checks for the KDE password-manager hint even
-if the desktop removes it when forwarding text. It keeps only fingerprints
-of marked text in memory while the owner holds it and up to 16 for five
-seconds afterwards. Copying identical text during that time may leave it
-out of history. With XWayland, Clippy waits at least 100 ms for the hint
-and can skip a copy if the check fails or another copy arrives first.
-Without an X11 connection, Clippy relies on the formats Wayland provides.
+if the desktop removes it when forwarding text. It remembers fingerprints
+of private text and its other formats in memory while the owner holds it
+and for up to 60 seconds afterwards (16 previous selections). During that
+time Clippy skips matching text and copies without readable text that share
+a private format. If private text can't be read, unrelated copies may also
+be skipped.
+
+With XWayland, Clippy waits 250 ms for the privacy check to start. A copy
+replaced during this wait may be missed. X11 and Wayland events have no
+guaranteed order, so a late hint can still let private text reach history.
+Without an X11 connection Clippy relies on the formats Wayland provides
+and retries on later copies, at most once every five seconds.
 
 ## Build and install
 

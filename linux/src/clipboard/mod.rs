@@ -23,7 +23,7 @@ use std::{
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
 // Wayland selection dispatch preceded XFixes by up to 79 ms on KWin 6.3.
-const HOLD: Duration = Duration::from_millis(100);
+const HOLD: Duration = Duration::from_millis(250);
 const MARKER: &str = "application/x-clippy-source";
 const HINT: &str = "x-kde-passwordManagerHint";
 const TEXT: &[&str] = &[
@@ -80,8 +80,24 @@ impl Snapshot {
             .contents
             .iter()
             .find(|(kind, _)| kind == "text/plain")?;
-        // X11 owners may include a C terminator that the bridge removes.
-        Some(blake3::hash(bytes.strip_suffix(&[0]).unwrap_or(bytes)))
+        let text = std::str::from_utf8(bytes)
+            .ok()?
+            .trim_end_matches(['\0', '\r', '\n']);
+        let mut hash = blake3::Hasher::new();
+        for (i, line) in text.split("\r\n").enumerate() {
+            if i != 0 {
+                hash.update(b"\n");
+            }
+            hash.update(line.as_bytes());
+        }
+        Some(hash.finalize())
+    }
+
+    fn other_kinds(&self) -> impl Iterator<Item = blake3::Hash> + '_ {
+        self.offered
+            .iter()
+            .filter(|s| s.contains('/') && !utf8_mime(s) && s.as_str() != "text/plain")
+            .map(|s| blake3::hash(s.as_bytes()))
     }
 
     // Keep one successful variant per group. Treat an unreadable password
@@ -114,7 +130,9 @@ impl Snapshot {
             return false;
         }
         let kind = if name == HINT {
-            self.concealed = bytes.strip_suffix(&[0]).unwrap_or(&bytes) == b"secret";
+            self.concealed = !bytes
+                .strip_prefix(b"public")
+                .is_some_and(|rest| rest.iter().all(|b| *b == 0));
             return true;
         } else if TEXT.contains(&name) {
             if std::str::from_utf8(&bytes).is_err() {
@@ -134,9 +152,15 @@ impl Snapshot {
 // The live owner's fingerprint doesn't age out. Keep a small tail for
 // clipboard managers which immediately re-offer text after disconnection.
 #[derive(Default)]
+struct Private {
+    text: Option<blake3::Hash>,
+    kinds: std::collections::HashSet<blake3::Hash>,
+}
+
+#[derive(Default)]
 struct Privacy {
-    live: Option<blake3::Hash>,
-    recent: Vec<(Instant, blake3::Hash)>,
+    live: Option<Private>,
+    recent: Vec<(Instant, Private)>,
     checking: bool,
     failed_until: Option<Instant>,
 }
@@ -144,7 +168,7 @@ struct Privacy {
 impl Privacy {
     fn replace(&mut self, now: Instant) {
         if let Some(hash) = self.live.take() {
-            self.recent.insert(0, (now + Duration::from_secs(5), hash));
+            self.recent.insert(0, (now + Duration::from_secs(60), hash));
             self.recent.truncate(16);
         }
         self.finish(now);
@@ -159,18 +183,25 @@ impl Privacy {
     }
 
     fn classify(&mut self, snapshot: &mut Snapshot, selected: Instant, now: Instant) {
-        self.recent.retain(|(expiry, _)| *expiry > now);
+        self.recent.retain(|(expiry, _)| *expiry > selected);
         // Only recover missing hints. Respect an explicit public hint.
         if snapshot.from_clippy || snapshot.concealed || snapshot.offered.iter().any(|s| s == HINT)
         {
             return;
         }
-        snapshot.concealed = self.checking
-            || self.failed_until.is_some_and(|until| selected <= until)
-            || (self.live.is_some() || !self.recent.is_empty())
-                && snapshot.fingerprint().is_some_and(|hash| {
-                    self.live == Some(hash) || self.recent.iter().any(|(_, old)| *old == hash)
+        if self.live.is_some() || !self.recent.is_empty() {
+            let text = snapshot.fingerprint();
+            snapshot.concealed = self
+                .live
+                .iter()
+                .chain(self.recent.iter().map(|(_, old)| old))
+                .any(|old| match (old.text, text) {
+                    (None, _) => true,
+                    (Some(a), Some(b)) => a == b,
+                    (_, None) => snapshot.other_kinds().any(|kind| old.kinds.contains(&kind)),
                 });
+        }
+        self.recent.retain(|(expiry, _)| *expiry > now);
     }
 }
 
@@ -407,7 +438,10 @@ mod tests {
         let mut s = Snapshot::default();
         s.add("text/plain", b"sample".to_vec());
         let mut p = Privacy {
-            live: s.fingerprint(),
+            live: Some(Private {
+                text: s.fingerprint(),
+                ..Private::default()
+            }),
             ..Privacy::default()
         };
         p.replace(now);
@@ -426,7 +460,10 @@ mod tests {
         let mut original = Snapshot::default();
         original.add("UTF8_STRING", b"sample\0".to_vec());
         let mut p = Privacy {
-            live: original.fingerprint(),
+            live: Some(Private {
+                text: original.fingerprint(),
+                ..Private::default()
+            }),
             ..Privacy::default()
         };
         let check = |p: &mut Privacy, now, bytes: &[u8]| {
@@ -449,7 +486,10 @@ mod tests {
         let now = Instant::now();
         let mut p = Privacy::default();
         for i in 0..17 {
-            p.live = Some(blake3::hash(&[i]));
+            p.live = Some(Private {
+                text: Some(blake3::hash(&[i])),
+                ..Private::default()
+            });
             p.replace(now);
         }
         assert_eq!(p.recent.len(), 16);
