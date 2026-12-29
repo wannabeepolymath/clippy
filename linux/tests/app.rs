@@ -893,12 +893,17 @@ fn paste_to_focused_field() {
         let mut app = s.start(&[]);
         s.copy("selected text");
         app.event("committed");
-        for interrupt in ["reopen", "foreign", "concealed", "expired"] {
+        for interrupt in ["copy", "reopen", "foreign", "concealed", "expired"] {
             s.popup(&app);
-            s.key("alt+Return");
+            s.key(if interrupt == "copy" {
+                "Return"
+            } else {
+                "alt+Return"
+            });
             app.event("closed");
             s.focus_target("PasteTarget"); // Xvfb has no window manager.
             match interrupt {
+                "copy" => {} // Default Enter must not paste until enabled.
                 "reopen" => s.invoke(&["toggle"]),
                 "foreign" => s.copy("another clip"),
                 "concealed" => source
@@ -1214,20 +1219,30 @@ fn benchmark_actions(s: &Session, app: &Resident) {
 }
 
 #[test]
-fn immediate_selection_and_double_toggle() {
+fn double_toggle_leaves_popup_hidden() {
+    desktop(|s| {
+        let app = s.start(&[]);
+        let mut first = s.command().arg("toggle").spawn().unwrap();
+        s.invoke(&["toggle"]);
+        finish(&mut first);
+        app.event("closed");
+        s.invoke(&["toggle"]);
+        app.event("present");
+    });
+}
+
+#[test]
+fn immediate_selection_uses_new_query() {
     desktop(|s| {
         let app = s.start(&[]);
         for clip in ["zebra", "otter"] {
             s.copy(clip);
             app.event("committed");
         }
-        let mut first = s.command().arg("toggle").spawn().unwrap();
-        s.invoke(&["toggle"]);
-        finish(&mut first);
-        app.event("closed");
         s.popup(&app);
         if s.wayland {
-            run("wtype", &["-k", "z", "-k", "Return"]);
+            // Allow sway to assign focus before sending both keys back to back.
+            run("wtype", &["-s", "100", "-k", "z", "-k", "Return"]);
         } else {
             run("xdotool", &["key", "--delay", "0", "z", "Return"]);
         }
@@ -1284,16 +1299,18 @@ fn pause_recording_takes_effect_immediately() {
 
 #[test]
 fn consuming_pause_preserves_current_file() {
-    for malformed in [false, true] {
+    let pause = "ignore_events = true\nignore_only_next_event = true\n";
+    for (current, malformed) in [
+        (pause, false),
+        ("ignore_events = true\n", false),
+        ("ignore_only_next_event = true\n", false),
+        ("preview_delay_ms = [\n", true),
+    ] {
         desktop(|s| {
-            let pause = "ignore_events = true\nignore_only_next_event = true\n";
             fs::write(s.config(), pause).unwrap();
             let app = s.start(&[]);
-            let edited = if malformed {
-                "size = [".to_owned()
-            } else {
-                format!("# personal settings\nsize = 350\n{pause}[future]\nlabel = 'unchanged'\n")
-            };
+            let edited =
+                format!("# personal settings\nsize = 350\n{current}[future]\nflag = true\n");
             fs::write(s.config(), &edited).unwrap();
             s.copy("skip");
             thread::sleep(Duration::from_millis(200));
@@ -1302,7 +1319,10 @@ fn consuming_pause_preserves_current_file() {
             assert_eq!(s.titles(), ["keep"]);
             assert_eq!(
                 fs::read_to_string(s.config()).unwrap(),
-                edited.replace("true", "false")
+                edited.replace(
+                    pause,
+                    "ignore_events = false\nignore_only_next_event = false\n"
+                )
             );
             let log = fs::read_to_string(s.root.join("stderr")).unwrap();
             assert_eq!(log.contains("could not reset recording pause"), malformed);

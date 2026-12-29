@@ -50,9 +50,7 @@ fn run() -> glib::ExitCode {
         match resident.get_or_init(|| App::start(application)) {
             Ok(app) => {
                 if action == Some("toggle") || command.is_remote() {
-                    let app = app.clone();
-                    let toggle = action == Some("toggle");
-                    glib::spawn_future_local(async move { app.show(toggle).await });
+                    app.show(action == Some("toggle"));
                 }
             }
             Err(e) => {

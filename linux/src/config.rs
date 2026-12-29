@@ -180,6 +180,31 @@ pub fn save(config: &Config) -> Result<()> {
     save_to(&path(), config)
 }
 
+/// Keep edits made since startup, including comments and unrecognized settings.
+pub fn reset_pause() -> Result<()> {
+    #[derive(Deserialize)]
+    struct Pause {
+        ignore_events: Option<toml::Spanned<bool>>,
+        ignore_only_next_event: Option<toml::Spanned<bool>>,
+    }
+    let file = path();
+    let mut bytes = read_regular(&file)?;
+    let pause: Pause = toml::from_slice(&bytes).map_err(|_| "invalid pause settings")?;
+    let (Some(active), Some(once)) = (pause.ignore_events, pause.ignore_only_next_event) else {
+        return Ok(());
+    };
+    if !*active.get_ref() || !*once.get_ref() {
+        return Ok(());
+    }
+    // Replace the later value first so the earlier byte offsets stay valid.
+    let mut spans = [active.span(), once.span()];
+    spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+    for span in spans {
+        bytes.splice(span, *b"false");
+    }
+    write_settings(&file, &bytes)
+}
+
 fn save_to(file: &Path, config: &Config) -> Result<()> {
     settings_dir(file.parent().expect("config directory"))?;
     let defaults = toml::Table::try_from(Config::default())?;
@@ -210,6 +235,10 @@ fn save_to(file: &Path, config: &Config) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    write_settings(file, toml::to_string_pretty(&values)?.as_bytes())
+}
+
+fn write_settings(file: &Path, bytes: &[u8]) -> Result<()> {
     // Resolve only the file links, including a relative link to a missing
     // file. Do not tighten permissions on the destination's parent.
     let mut target = file.to_owned();
@@ -217,11 +246,7 @@ fn save_to(file: &Path, config: &Config) -> Result<()> {
         match fs::read_link(&target) {
             Ok(link) => target.set_file_name(link),
             Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
-                return Ok(atomic_write(
-                    &target,
-                    toml::to_string_pretty(&values)?.as_bytes(),
-                    false,
-                )?);
+                return Ok(atomic_write(&target, bytes, false)?);
             }
             Err(e) => return Err(e.into()),
         }
