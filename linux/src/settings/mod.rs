@@ -10,12 +10,23 @@ use gtk::{accessible::Property, gdk, glib, prelude::*, Orientation::*};
 use std::{cell::RefCell, rc::Rc};
 use strings::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Native,
+    Unavailable,
+    Denied,
+    Pending,
+    Allowed,
+}
+
 pub struct SettingsWindow(gtk::ApplicationWindow, gtk::Switch, gtk::Switch, Rc<Editor>);
 
 struct Editor {
     config: RefCell<Config>,
     on_change: Box<dyn Fn(&Config)>,
     notice: gtk::Label,
+    access: gtk::Box,
+    allow: gtk::Button,
 }
 
 impl Editor {
@@ -83,6 +94,8 @@ impl SettingsWindow {
             config: initial.clone().into(),
             on_change: Box::new(on_change),
             notice,
+            access: gtk::Box::new(Vertical, 0),
+            allow: gtk::Button::with_label("Allow"),
         });
 
         let stack = gtk::Stack::new();
@@ -183,6 +196,51 @@ impl SettingsWindow {
     pub fn history_error(&self) {
         self.3.notice.set_label(HISTORY_ERROR);
         self.3.notice.set_visible(true);
+    }
+
+    pub fn on_access(&self, request: impl Fn(bool) + 'static) {
+        let check = Rc::new(request);
+        let allow = check.clone();
+        self.3.allow.connect_clicked(move |_| allow(true));
+        // ponytail: Paster exposes no close notification. Check only while Preferences is mapped.
+        let timer = Rc::new(std::cell::Cell::new(None::<glib::SourceId>));
+        let stop = timer.clone();
+        self.0.connect_unmap(move |_| {
+            if let Some(id) = stop.take() {
+                id.remove();
+            }
+        });
+        self.0.connect_map(move |_| {
+            check(false);
+            let check = check.clone();
+            timer.set(Some(glib::timeout_add_local(
+                std::time::Duration::from_millis(500),
+                move || {
+                    check(false);
+                    glib::ControlFlow::Continue
+                },
+            )));
+        });
+    }
+
+    pub fn paste_access(&self, state: Access) {
+        let Editor { access, allow, .. } = self.3.as_ref();
+        access.set_visible(state != Access::Native);
+        if let Some(parent) = allow.parent().and_downcast::<gtk::Box>() {
+            parent.remove(allow);
+        }
+        while let Some(child) = access.first_child() {
+            access.remove(&child);
+        }
+        let name = match state {
+            Access::Native => return,
+            Access::Unavailable => return access.append(&hint(UNAVAILABLE)),
+            Access::Allowed => "Keyboard access allowed",
+            Access::Denied => "Keyboard access not allowed",
+            Access::Pending => "Waiting for keyboard access",
+        };
+        allow.set_sensitive(state == Access::Denied);
+        row(access, name, ACCESS_HINT, allow);
     }
 
     pub fn present(&self) {
@@ -340,6 +398,8 @@ impl Editor {
             |c, value| c.linux.paste_with_shift = value,
         );
 
+        rows.append(&self.access);
+        self.access.set_visible(false);
         let rows = group(page, PREVIEW);
         self.bind(
             &toggle(&rows, AUTOMATIC, "", settings.preview_automatic),

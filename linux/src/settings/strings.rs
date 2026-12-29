@@ -80,3 +80,5 @@ pub const BUILTIN: &str = "Clippy already ignores this content type.";
 pub const NULL_ROW: &str = "Contains a null character (␀). Remove this row to replace it.";
 pub const LOGIN_CONFLICT: &str =
     "Move the existing clippy.desktop file out of the autostart folder first.";
+pub const UNAVAILABLE: &str = "Automatic paste is unavailable in this session. Clips are copied.";
+pub const ACCESS_HINT: &str = "Your desktop will ask for permission. Clippy uses keyboard access only to send the paste shortcut. On GNOME, turn on “Allow Remote Interaction” in “Remote Desktop”. On KDE, choose “Share” in “Remote control requested”.";

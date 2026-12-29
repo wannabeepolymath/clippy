@@ -1,7 +1,7 @@
 use clippy::{
     clipboard::{Clipboard, Snapshot},
-    paste::{Keys, Paster},
-    settings::{config, Config, SettingsWindow},
+    paste::{Backend, Keys, Paster},
+    settings::{config, Access, Config, SettingsWindow},
     tray::{Tray, TrayAction},
     ui::{Action, Popup, Preview, PreviewContent, Row, SelectMode},
 };
@@ -38,6 +38,13 @@ impl std::fmt::Display for ClipboardUnavailable {
 
 impl std::error::Error for ClipboardUnavailable {}
 
+const DEADLINE: Duration = Duration::from_millis(350);
+enum Paste {
+    Send(usize, u64, Instant, Keys),
+    Check,
+    Authorize,
+}
+
 pub struct App {
     pub disconnected: Cell<bool>,
     history: RefCell<History>,
@@ -47,7 +54,10 @@ pub struct App {
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
-    paste: OnceCell<std::sync::mpsc::Sender<(usize, u64, Instant, Keys)>>,
+    paste: OnceCell<std::sync::mpsc::Sender<Paste>>,
+    directory: std::path::PathBuf,
+    access: Cell<Access>,
+    explained: Cell<bool>,
     popup: Popup,
     query: RefCell<String>,
     stale: Cell<bool>,
@@ -112,6 +122,9 @@ impl App {
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
                 paste: OnceCell::new(),
+                directory: database.parent().unwrap().to_owned(),
+                access: Cell::new(Access::Native),
+                explained: Cell::new(false),
                 popup,
                 query: RefCell::default(),
                 stale: Cell::new(true),
@@ -127,6 +140,9 @@ impl App {
         });
         app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
         app.configure();
+        if app.directory.join("paste-restore-token").is_file() {
+            app.authorize();
+        }
         let weak = Rc::downgrade(&app);
         app.popup.on_preview_request(move |_, id| {
             if let Some(app) = weak.upgrade() {
@@ -314,7 +330,6 @@ impl App {
                 let change = self
                     .clipboard
                     .set_and_track(contents.into_iter().map(|c| (c.kind, c.data)).collect())?;
-                self.popup.hide();
                 if paste {
                     let keys = if settings.paste_with_shift {
                         Keys::CtrlShiftV
@@ -322,6 +337,8 @@ impl App {
                         Keys::CtrlV
                     };
                     self.paste(ticket, change, start, keys, Paster::connect);
+                } else {
+                    self.popup.hide();
                 }
             }
             Action::Delete(id) => {
@@ -396,6 +413,17 @@ impl App {
                     mark("applied");
                 },
             );
+            let weak = Rc::downgrade(self);
+            window.on_access(move |allow| {
+                if let Some(app) = weak.upgrade() {
+                    if allow {
+                        app.authorize();
+                    } else if app.access.get() != Access::Pending {
+                        let _ = app.worker(Paster::connect).send(Paste::Check);
+                    }
+                }
+            });
+            window.paste_access(self.access.get());
             self.history_notice(&window, false);
             window
         })
@@ -451,67 +479,169 @@ impl App {
     }
 
     fn paste(
-        &self,
+        self: &Rc<Self>,
         ticket: usize,
         change: u64,
         start: Instant,
         keys: Keys,
         connect: impl Fn() -> std::io::Result<Paster> + Send + 'static,
     ) {
-        // Give the compositor time to restore keyboard focus.
-        const FOCUS_DELAY: Duration = Duration::from_millis(80);
-        // Allow another 270 ms for the blob read and keyboard connection,
-        // then abandon the shortcut before it can replay in a later interaction.
-        const DEADLINE: Duration = Duration::from_millis(350);
-        let sender = self
-            .paste
-            .get_or_init(|| {
-                let (sender, requests) = std::sync::mpsc::channel::<(usize, u64, Instant, Keys)>();
-                let current = self.generation.clone();
-                let changes = self.clipboard.changes.clone();
-                std::thread::spawn(move || {
-                    let mut keyboard = None;
-                    let mut warned = false;
-                    for (ticket, change, start, keys) in requests {
-                        let stale = || {
-                            changes.current() != change
-                                || current.load(Ordering::SeqCst) != ticket
-                                || start.elapsed() > DEADLINE
-                        };
-                        if stale() {
-                            continue;
+        let access = self.access.get();
+        if access == Access::Pending {
+            self.popup.hide();
+            return;
+        }
+        if access != Access::Allowed {
+            self.popup.hide();
+        }
+        let sender = self.worker(connect).clone();
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            let mut start = start;
+            if access == Access::Allowed {
+                use gdk::ModifierType as M;
+                let keyboard = WidgetExt::display(&app.window)
+                    .default_seat()
+                    .and_then(|s| s.keyboard());
+                let limit = Instant::now() + Duration::from_millis(500);
+                loop {
+                    if !app.popup.is_visible() || app.generation.load(Ordering::SeqCst) != ticket {
+                        return;
+                    }
+                    if Instant::now() >= limit {
+                        app.popup.hide();
+                        return;
+                    }
+                    if keyboard.as_ref().is_some_and(|k| {
+                        !k.modifier_state()
+                            .intersects(M::ALT_MASK | M::SUPER_MASK | M::SHIFT_MASK)
+                    }) {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(8)).await;
+                }
+                app.popup.hide();
+                start = Instant::now();
+            }
+            drop(app);
+            // Give the compositor time to restore keyboard focus.
+            glib::timeout_future(Duration::from_millis(80)).await;
+            let _ = sender.send(Paste::Send(ticket, change, start, keys));
+        });
+    }
+
+    fn authorize(self: &Rc<Self>) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.access.set(Access::Pending);
+        if let Some(prefs) = self.preferences.get() {
+            prefs.paste_access(Access::Pending);
+        }
+        let _ = self.worker(Paster::connect).send(Paste::Authorize);
+    }
+
+    fn explain(self: &Rc<Self>) {
+        if self.explained.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        gtk::AlertDialog::builder()
+            .message("Clip copied")
+            .detail("Paste with Ctrl+V this time. Your desktop will ask whether to allow remote control of the keyboard. Clippy uses this access only to send the paste shortcut.")
+            .buttons(["Not now", "Continue"]).cancel_button(0).default_button(0).build()
+            .choose(Some(&self.window), gio::Cancellable::NONE, move |answer| {
+                if let (Ok(1), Some(app)) = (answer, weak.upgrade()) { app.authorize(); }
+            });
+    }
+
+    fn worker(
+        self: &Rc<Self>,
+        connect: impl Fn() -> std::io::Result<Paster> + Send + 'static,
+    ) -> &std::sync::mpsc::Sender<Paste> {
+        self.paste.get_or_init(|| {
+            let (sender, requests) = std::sync::mpsc::channel();
+            let (tx, replies) = async_channel::unbounded::<(Access, bool, bool)>();
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                while let Ok((access, prompt, finished)) = replies.recv().await {
+                    let Some(app) = weak.upgrade() else { break };
+                    if app.access.get() == Access::Pending && !finished {
+                        continue;
+                    }
+                    if app.access.replace(access) != access {
+                        if access == Access::Allowed {
+                            app.explained.set(false);
                         }
-                        if keyboard.is_none() {
-                            keyboard = connect().ok();
-                        }
-                        let Some(paster) = &keyboard else {
-                            if !warned {
-                                eprintln!(
-                                    "Clippy: Automatic paste unavailable. Paste manually instead."
-                                );
-                                warned = true;
-                            }
-                            continue;
-                        };
-                        // Wayland cannot tell us which window has focus. A change
-                        // between this last check and the send can still race it.
-                        if stale() {
-                            continue;
-                        }
-                        if paster.paste(keys).is_ok() {
-                            mark("pasted");
-                        } else {
-                            keyboard = None;
-                            eprintln!("Clippy: could not send paste shortcut");
+                        if let Some(prefs) = app.preferences.get() {
+                            prefs.paste_access(access);
                         }
                     }
-                });
-                sender
-            })
-            .clone();
-        glib::timeout_add_local_once(FOCUS_DELAY, move || {
-            let _ = sender.send((ticket, change, start, keys));
-        });
+                    if prompt {
+                        app.explain();
+                    }
+                }
+            });
+            let current = self.generation.clone();
+            let changes = self.clipboard.changes.clone();
+            let directory = self.directory.clone();
+            std::thread::spawn(move || {
+                let mut keyboard = None;
+                let mut warned = false;
+                for request in requests {
+                    let stale = || match request {
+                        Paste::Send(ticket, change, start, _) => {
+                            changes.current() != change
+                                || current.load(Ordering::SeqCst) != ticket
+                                || start.elapsed() >= DEADLINE
+                        }
+                        _ => false,
+                    };
+                    if stale() {
+                        continue;
+                    }
+                    let grant = matches!(request, Paste::Authorize);
+                    if keyboard.is_none() {
+                        keyboard = connect().ok();
+                    }
+                    let Some(paster) = &mut keyboard else {
+                        let _ = tx.try_send((Access::Unavailable, false, grant));
+                        if !warned && matches!(request, Paste::Send(..)) {
+                            eprintln!(
+                                "Clippy: Automatic paste unavailable. Paste manually instead."
+                            );
+                            warned = true;
+                        }
+                        continue;
+                    };
+                    if grant {
+                        let _ = glib::MainContext::new().block_on(paster.authorize(&directory));
+                    }
+                    if stale() {
+                        continue;
+                    }
+                    let mut prompt = false;
+                    if let Paste::Send(_, _, start, keys) = request {
+                        if paster.needs_authorization() {
+                            prompt = true;
+                        } else if paster.paste_until(keys, start + DEADLINE).is_ok() {
+                            mark("pasted");
+                        } else {
+                            eprintln!("Clippy: could not send paste shortcut");
+                            if paster.backend() != Backend::RemoteDesktop {
+                                keyboard = None;
+                                continue;
+                            }
+                        }
+                    }
+                    let access = match paster.backend() {
+                        Backend::RemoteDesktop if paster.needs_authorization() => Access::Denied,
+                        Backend::RemoteDesktop => Access::Allowed,
+                        _ => Access::Native,
+                    };
+                    let _ = tx.try_send((access, prompt, grant));
+                }
+            });
+            sender
+        })
     }
 
     fn confirm_clear(self: &Rc<Self>, all: bool) {
