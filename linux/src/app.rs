@@ -51,8 +51,9 @@ pub struct App {
     history: RefCell<History>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
-    // Never record external selections announced up to this change count.
+    // Selections from before arming or resuming cannot consume a new pause.
     ignored_through: Cell<Option<u64>>,
+    cleared_through: Cell<Option<u64>>,
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
     tray: RefCell<Option<Tray>>,
@@ -124,6 +125,7 @@ impl App {
                 clipboard,
                 generation,
                 ignored_through: Cell::default(),
+                cleared_through: Cell::default(),
                 config: config.into(),
                 preferences: OnceCell::new(),
                 tray: RefCell::default(),
@@ -202,15 +204,16 @@ impl App {
     }
 
     fn record(&self, snapshot: Snapshot) -> Result<()> {
-        if !snapshot.from_clippy
-            && self
-                .ignored_through
-                .get()
-                .is_some_and(|at| snapshot.change <= at)
-        {
+        let mut history = self.history.borrow_mut();
+        let mut ignored = self.ignored_through.get();
+        // While paused, History::add can consume a one-copy pause but never
+        // saves the selection. Once resumed, keep all pre-clear copies out.
+        if !history.settings().ignore_events {
+            ignored = ignored.max(self.cleared_through.get());
+        }
+        if !snapshot.from_clippy && ignored.is_some_and(|at| snapshot.change <= at) {
             return Ok(());
         }
-        let mut history = self.history.borrow_mut();
         // A one-copy pause belongs to the next external clipboard change.
         if snapshot.from_clippy && history.settings().ignore_events {
             return Ok(());
@@ -780,7 +783,7 @@ impl App {
         } else {
             self.history.borrow_mut().clear()?;
         }
-        self.ignored_through.set(Some(before));
+        self.cleared_through.set(Some(before));
         self.changed();
         if self.config.borrow().linux.clear_system_clipboard {
             clear_system(&self.clipboard)?;

@@ -9,9 +9,12 @@ unset CLIPPY_TEST_LEFT CLIPPY_TEST_FLIP
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cargo test --locked -p clippy --lib --no-run --message-format=json-render-diagnostics >"$tmp/build"
-bin=$(python3 -c 'import json, sys
+test_binary() {
+  cargo test --locked -p clippy "$@" --no-run --message-format=json-render-diagnostics >"$tmp/build"
+  bin=$(python3 -c 'import json, sys
 print([x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable")][-1])' <"$tmp/build")
+}
+test_binary --lib
 failed=0
 
 # check <name> <test> <command...>: the command gets the test binary and its arguments.
@@ -52,4 +55,16 @@ for width in 1920 1024 862 861 800 720; do
 done
 stationary=ui::events::stationary_pointer_keeps_keyboard_and_preview_on_the_same_row
 check "wayland $stationary" $stationary linux/dev/headless wayland
+
+test_binary --bin clippy
+"$bin" --ignored --list --format terse >"$tmp/list"
+sed -n '/^app::delayed_copy::/s/: test$//p' "$tmp/list" >"$tmp/tests"
+[ -s "$tmp/tests" ] || { echo "FAIL no delayed copy tests found"; exit 1; }
+clear_test=app::failed_clipboard_clear_invalidates_rows
+grep -Fxq "$clear_test: test" "$tmp/list" ||
+  { echo "FAIL missing clipboard clear test"; exit 1; }
+echo "$clear_test" >>"$tmp/tests"
+while read -r test; do
+  check "x11 $test" "$test" linux/dev/headless x11
+done <"$tmp/tests"
 exit $failed
