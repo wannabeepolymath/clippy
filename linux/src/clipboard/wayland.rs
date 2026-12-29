@@ -39,6 +39,7 @@ pub(super) struct Wayland {
 #[derive(Default)]
 struct State {
     watching: bool,
+    offline: Privacy,
     changes: super::Changes,
     own_tag: Option<String>,
     clearing: bool,
@@ -165,6 +166,8 @@ impl State {
                     p.classify(&mut self.snapshot, start, now);
                 }
             }
+        } else if let Some(start) = self.selected.filter(|_| !self.offline.recent.is_empty()) {
+            self.offline.classify(&mut self.snapshot, start, now);
         }
         callback(std::mem::take(&mut self.snapshot));
         None
@@ -289,7 +292,13 @@ impl Wayland {
                 return Err("data-control device removed".into());
             }
             s.transfer();
-            X11::observe(&mut self.observer, &mut s.snapshot, s.selected, &mut retry);
+            X11::observe(
+                &mut self.observer,
+                &mut s.snapshot,
+                s.selected,
+                &mut retry,
+                &mut s.offline,
+            );
             let publish = s.publish(
                 self.observer.as_mut().map(|x| &mut x.privacy),
                 Instant::now(),
@@ -310,10 +319,12 @@ impl Wayland {
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
-            let x_deadline = self
-                .observer
-                .as_mut()
-                .and_then(|x| x.deadline(publish.is_some() || !s.reads.is_empty()));
+            let holding = publish.is_some() || !s.reads.is_empty();
+            let x_deadline = match &mut self.observer {
+                Some(x) => x.deadline(holding),
+                None if !holding && !s.offline.recent.is_empty() => s.offline.deadline(),
+                None => None,
+            };
             let mut fds = vec![
                 PollFd::new(&self.queue, display),
                 PollFd::new(&commands.wake, wake),
@@ -508,7 +519,13 @@ mod tests {
         socket.shutdown(std::net::Shutdown::Both)?;
         let mut state = State::default();
         let mut retry = start;
-        X11::observe(&mut observer, &mut state.snapshot, None, &mut retry);
+        X11::observe(
+            &mut observer,
+            &mut state.snapshot,
+            None,
+            &mut retry,
+            &mut state.offline,
+        );
         assert!(observer.is_none());
         state.snapshot = Snapshot::default();
         let mut seen = Vec::new();
@@ -528,6 +545,7 @@ mod tests {
                 &mut state.snapshot,
                 state.selected,
                 &mut retry,
+                &mut state.offline,
             );
             assert_eq!(observer.is_some(), seconds >= 7);
             state.publish(
