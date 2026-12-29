@@ -65,8 +65,10 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 let n = f.keys.len();
                 match (f.fault, n) {
                     ("slow", 1) => thread::sleep(Duration::from_millis(600)),
-                    ("closed", 1) | ("closed at V", 2) => closed(&bus, sender.unwrap(), &f.session),
-                    ("boolean", 1) => {
+                    ("closed" | "before V", 1) | ("closed at V", 2) => {
+                        closed(&bus, sender.unwrap(), &f.session)
+                    }
+                    ("boolean", 1) | ("bad V", 2) => {
                         let msg = reply.message().new_method_reply();
                         msg.set_body(&(true,).to_variant());
                         bus.send_message(&msg, gio::DBusSendMessageFlags::NONE)
@@ -75,7 +77,10 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                     }
                     _ => {}
                 }
-                if Some(n) == f.fail || (f.fault == "stuck" && n >= 4) {
+                if Some(n) == f.fail
+                    || (f.fault == "stuck" && n >= 4)
+                    || (f.fault == "stuck V" && matches!(n, 3 | 4))
+                {
                     reply
                         .return_dbus_error("org.freedesktop.DBus.Error.Failed", "injected failure");
                 } else {
@@ -119,6 +124,20 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                     }
                 }
                 _ => unreachable!(),
+            }
+            if f.fault == "closed before start" && method == "SelectDevices" {
+                // Send both signals before the method reply to make the race deterministic.
+                bus.emit_signal(
+                    sender,
+                    &path,
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    Some(&(code, data).to_variant()),
+                )
+                .unwrap();
+                closed(&bus, sender.unwrap(), &f.session);
+                reply.return_value(Some(&(&path,).to_variant()));
+                return;
             }
             reply.return_value(Some(&(&path,).to_variant()));
             if (method == "Start" && f.pending)
@@ -276,6 +295,9 @@ fn permission_and_paste() {
     assert_eq!(p.backend(), Backend::RemoteDesktop);
     assert!(p.needs_authorization());
     assert!(p.paste(Keys::CtrlV).is_err());
+    assert!(p
+        .paste_until(Keys::CtrlV, Instant::now() + Duration::from_millis(350))
+        .is_err());
     assert_eq!(portal().calls, 0);
     assert!(ctx.block_on(p.authorize(&dir)).is_err());
     assert!(fs::read_dir(&dir).unwrap().next().is_none());
@@ -289,6 +311,10 @@ fn permission_and_paste() {
     assert!(ctx.block_on(p.authorize(&dir)).is_err());
     assert!(p.paste(Keys::CtrlV).is_err());
     portal().no_keyboard = false;
+    let before = portal().calls;
+    portal().fault = "closed before start";
+    assert!(ctx.block_on(p.authorize(&dir)).is_err());
+    assert_eq!(portal().calls, before + 2, "Start after Closed");
     for fault in ["denied", "wrong path", "silent"] {
         portal().fault = fault;
         let result = ctx.block_on(glib::future_with_timeout(
@@ -360,7 +386,17 @@ fn permission_and_paste() {
     drop(p);
     let mut p = Paster::connect().unwrap();
     portal().fail = None;
-    for fault in ["slow", "closed", "closed at V", "boolean", "stuck", "last"] {
+    for fault in [
+        "slow",
+        "closed",
+        "closed at V",
+        "before V",
+        "boolean",
+        "bad V",
+        "stuck",
+        "stuck V",
+        "last",
+    ] {
         let p = grant(first);
         portal().fault = fault;
         if fault == "last" {
@@ -374,13 +410,16 @@ fn permission_and_paste() {
         let result = p.paste_until(keys, Instant::now() + Duration::from_millis(350));
         let sent = take();
         assert!(result.is_err(), "{fault} {sent:?}");
-        if matches!(fault, "slow" | "closed" | "boolean") {
+        if matches!(fault, "slow" | "closed" | "before V" | "boolean") {
             assert_eq!(sent, [ctrl, up(ctrl)]);
         }
-        if fault == "closed at V" {
+        if matches!(fault, "closed at V" | "bad V") {
             assert_eq!(sent, [ctrl, v, up(v), up(ctrl)]);
         }
-        if fault == "stuck" {
+        if fault == "stuck V" {
+            assert_eq!(sent, [ctrl, v, up(v), up(v), up(ctrl)]);
+        }
+        if matches!(fault, "stuck" | "stuck V") {
             assert!(p.needs_authorization());
             disconnected(&bus, portal().client.clone());
         }

@@ -203,6 +203,9 @@ impl Session {
     }
 
     async fn request(&self, method: &str, args: impl ToVariant) -> Result<Options> {
+        if self.closed() {
+            return Err("Portal session closed".into());
+        }
         let reply = call(&self.bus, &self.owner, RD, method, args)?;
         let (path,) = reply
             .get::<(ObjectPath,)>()
@@ -245,6 +248,10 @@ impl Session {
                 return Err("Portal session closed".into());
             }
             attempted += 1;
+            // ponytail: The portal can reorder concurrent calls. Waiting for
+            // V-down's reply past the key repeat delay repeats the paste. A
+            // layout change before V-up can leave V down until the next chord
+            // or session end. ConnectToEIS can send both in one ordered frame.
             self.key(key, 1)
         });
         // A timed-out press may have taken effect. Attempt all releases even
