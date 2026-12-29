@@ -23,7 +23,6 @@ pub struct Linux {
     pub show_tray_icon: bool,
     pub remove_formatting_by_default: bool,
     pub clear_system_clipboard: bool,
-    pub thumbnail_height: u16,
     pub paste_by_default: bool,
     pub paste_with_shift: bool,
     pub preview_automatic: bool,
@@ -36,7 +35,6 @@ impl Default for Linux {
             show_tray_icon: true,
             remove_formatting_by_default: false,
             clear_system_clipboard: false,
-            thumbnail_height: 56,
             paste_by_default: false,
             paste_with_shift: false,
             preview_automatic: true,
@@ -345,7 +343,7 @@ mod tests {
     #[test]
     fn settings_share_one_table_and_preserve_unspecified_defaults() {
         let config: Config = toml::from_str(
-            "size = 700\nthumbnail_height = 64\nremove_formatting_by_default = true",
+            "size = 700\npreview_delay_ms = 64\nremove_formatting_by_default = true",
         )
         .unwrap();
         assert_eq!(config.history.size, 700);
@@ -353,7 +351,7 @@ mod tests {
             config.history.enabled_kinds,
             Settings::default().enabled_kinds
         );
-        assert_eq!(config.linux.thumbnail_height, 64);
+        assert_eq!(config.linux.preview_delay_ms, 64);
         assert!(config.linux.remove_formatting_by_default);
         assert!(!config.linux.clear_system_clipboard);
         assert!(toml::from_str::<Config>("size = 'large'").is_err());
@@ -564,7 +562,7 @@ mod tests {
             ignore_only_next_event = true
             remove_formatting_by_default = true
             clear_system_clipboard = true
-            thumbnail_height = 80
+            preview_delay_ms = 80
         "#,
         )
         .unwrap();
@@ -581,6 +579,7 @@ fn template_only_offers_supported_pin_placement() {
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
     assert!(text.contains("# size = 200"));
+    assert!(!text.contains("thumbnail_height"));
     assert!(text.contains("# show_tray_icon = true"));
     assert!(text.contains("# pin_to = \"top\""));
 }

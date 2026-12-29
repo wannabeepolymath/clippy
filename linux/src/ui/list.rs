@@ -2,6 +2,8 @@ use super::{Action, Inner, Row, SelectMode, IMAGE, PINNED};
 use gtk::{accessible::Property, gdk, glib, pango, prelude::*};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+/// Logical pixels reserved for a row image.
+pub const THUMBNAIL_SIZE: i32 = 28;
 const HEIGHT: i32 = 36;
 
 struct Thumbnail {
@@ -165,7 +167,7 @@ impl Section {
 
         if row.has_image {
             let image = gtk::Image::from_icon_name("image-x-generic-symbolic");
-            image.set_pixel_size(28);
+            image.set_pixel_size(THUMBNAIL_SIZE);
             line.prepend(&image);
             self.thumbnails.borrow_mut().insert(
                 row.id,

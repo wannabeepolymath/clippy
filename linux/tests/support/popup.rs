@@ -1,0 +1,168 @@
+//! Each test requires its own linux/dev/headless session with fresh XDG directories.
+use super::*;
+use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+
+fn start() -> Rc<App> {
+    assert!(glib::user_data_dir().starts_with(std::env::temp_dir()));
+    let gtk = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+    gtk.register(gio::Cancellable::NONE).unwrap();
+    App::start(&gtk).unwrap()
+}
+
+fn settle() {
+    glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(300)));
+}
+
+fn widgets<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<T> {
+    let mut result = vec![];
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Ok(found) = widget.clone().downcast::<T>() {
+            result.push(found);
+        } else {
+            result.extend(widgets::<T>(&widget));
+        }
+    }
+    result
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn displayed_images() {
+    let app = start();
+    let image = Pixbuf::new(Colorspace::Rgb, false, 8, 128, 128).unwrap();
+    image.fill(0x112233ff);
+    let copy = || {
+        app.record(Snapshot {
+            contents: vec![(
+                "image/png".into(),
+                image.save_to_bufferv("png", &[]).unwrap(),
+            )],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    copy();
+    app.popup
+        .set_preview_options(true, Duration::from_millis(10));
+    app.show(true);
+    settle();
+    let thumbnail = || {
+        let row = widgets::<gtk::Image>(&app.window)
+            .into_iter()
+            .find(|w| w.is_mapped() && w.pixel_size() == 28)
+            .unwrap();
+        let texture = row
+            .paintable()
+            .and_downcast::<gdk::Texture>()
+            .expect("row thumbnail");
+        eprintln!("thumbnail scale {}", row.scale_factor());
+        assert_eq!(texture.height(), row.pixel_size() * row.scale_factor());
+        (row, texture)
+    };
+    let (row, texture) = thumbnail();
+    let picture = widgets::<gtk::Picture>(&app.window).remove(0);
+    assert!(picture.is_mapped() && picture.paintable().is_some());
+    copy();
+    app.changed();
+    settle();
+    let (rebound, cached) = thumbnail();
+    assert_ne!(rebound, row);
+    assert_eq!(cached, texture);
+    let details = widgets::<gtk::Grid>(&app.window)
+        .into_iter()
+        .find(|g| g.has_css_class("details"))
+        .unwrap();
+    assert_eq!(widgets::<gtk::Label>(&details).last().unwrap().text(), "2");
+    // Re-copy while the previous decode is in flight. Only the latest
+    // result should replace the visible details grid.
+    let children = details.parent().unwrap().observe_children();
+    let updates = Rc::new(Cell::new(0));
+    let seen = updates.clone();
+    children.connect_items_changed(move |list, index, _, added| {
+        if added > 0 && list.item(index).unwrap().is::<gtk::Grid>() {
+            seen.set(seen.get() + 1);
+        }
+    });
+    copy();
+    while !app.images.is_empty() {
+        glib::MainContext::default().iteration(true);
+    }
+    copy();
+    settle();
+    assert_eq!(updates.get(), 1);
+    app.popup.hide();
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn pending_confirmation_is_presented() {
+    let app = start();
+    app.show(true);
+    settle();
+    app.handle(Action::Clear).unwrap();
+    settle();
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|w| w.is_modal())
+        .unwrap();
+    dialog.set_visible(false);
+    app.show(true);
+    settle();
+    assert!(dialog.is_mapped() && !app.popup.is_visible());
+    dialog.close();
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn paste_cancelled_during_connection() {
+    let app = start();
+    let entry = gtk::Entry::new();
+    let window = gtk::Window::builder()
+        .title("PasteTarget")
+        .child(&entry)
+        .build();
+    window.present();
+    entry.grab_focus();
+    settle();
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        assert!(std::process::Command::new("xdotool")
+            .args([
+                "search",
+                "--onlyvisible",
+                "--name",
+                "PasteTarget",
+                "windowfocus",
+                "--sync"
+            ])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let change = app
+        .clipboard
+        .set_and_track(vec![(clippy_core::TEXT.into(), b"sample".to_vec())])
+        .unwrap();
+    let current = app.generation.clone();
+    let ticket = current.load(Ordering::SeqCst);
+    app.paste(ticket, change, Instant::now(), Keys::CtrlV, move || {
+        let keyboard = Paster::connect()?;
+        current.fetch_add(1, Ordering::SeqCst);
+        Ok(keyboard)
+    });
+    settle();
+    assert_eq!(app.generation.load(Ordering::SeqCst), ticket + 1);
+    assert!(entry.text().is_empty());
+    app.paste(
+        ticket + 1,
+        change,
+        Instant::now(),
+        Keys::CtrlV,
+        Paster::connect,
+    );
+    settle();
+    assert_eq!(entry.text(), "sample");
+    window.close();
+}

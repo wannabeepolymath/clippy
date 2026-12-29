@@ -93,18 +93,11 @@ fn stored_numbers_are_visible_but_new_values_are_bounded() {
     for size in [10001, 0] {
         let mut c = Config::default();
         c.history.size = size;
-        c.linux.thumbnail_height = 640;
         check(c, 1, |stack, calls| {
             assert_eq!(number(stack).text(), size.to_string());
             keys("ctrl+a 5 0 0 Return ctrl+a 0 Return");
             assert_eq!(config::read().history.size, 500);
-            stack.set_visible_child_name(PAGES[0]);
-            assert_eq!(number(stack).text(), "640");
-            keys("ctrl+a 6 0 0 Return");
             assert_eq!(calls.get(), 1);
-            keys("ctrl+a 6 0 Return");
-            assert_eq!(config::read().linux.thumbnail_height, 60);
-            assert_eq!(calls.get(), 2);
         });
     }
 }
