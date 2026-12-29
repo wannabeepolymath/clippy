@@ -113,7 +113,7 @@ async fn exercise() {
                 let tx = closed.clone();
                 bus.register_object(&handle, &session)
                     .method_call(move |_, _, path, _, _, _, reply| {
-                        tx.try_send(path.to_owned()).unwrap();
+                        let _ = tx.try_send(path.to_owned());
                         reply.return_value(None);
                     })
                     .build()
@@ -225,7 +225,10 @@ async fn exercise() {
             })
         };
         slot.set(Some(shortcut::bind(state, move |_| key("key"))));
-        let (_, h) = client.recv().await.unwrap();
+        let (_, h) = glib::future_with_timeout(Duration::from_secs(3), client.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let closed = glib::future_with_timeout(Duration::from_secs(3), closes.recv()).await;
         assert_eq!(closed.unwrap().unwrap(), h.as_str());
         assert_eq!(*events.borrow(), expected[..stop]);
@@ -297,6 +300,8 @@ async fn exercise() {
             |b, path: &str| emit(b, path, SESSION, "Closed", (Options::new(),).to_variant());
         emit(&bus, ROOT, GS, "Activated", (42u64,).to_variant());
         emit(&bus, ROOT, GS, "ShortcutsChanged", (42u64,).to_variant());
+        let extra = (&h, shortcuts(None), 42u32).to_variant();
+        emit(&bus, ROOT, GS, "ShortcutsChanged", extra);
         let fields = [("trigger_description", 42u32.to_variant())];
         let bad = vec![("toggle", HashMap::from(fields))];
         emit(&bus, ROOT, GS, "ShortcutsChanged", (&h, bad).to_variant());

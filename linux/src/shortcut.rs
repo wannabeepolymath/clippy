@@ -3,7 +3,7 @@ use gtk::{
     gio::{self, DBusCallFlags, DBusConnection, DBusSignalFlags},
     glib::{self, prelude::*, variant::ObjectPath, Variant},
 };
-use std::{collections::HashMap, time::Duration};
+use std::{cell::RefCell, collections::HashMap, time::Duration};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
@@ -92,6 +92,7 @@ struct Session {
     owner: String,
     handle: ObjectPath,
     events: async_channel::Receiver<Event>,
+    pending: RefCell<Vec<Event>>,
 }
 
 impl Drop for Session {
@@ -121,12 +122,22 @@ fn toggle(list: Shortcuts) -> Option<Options> {
         .map(|(_, data)| data)
 }
 
-fn binding(data: &Options) -> Option<Options> {
-    toggle(data.get("shortcuts")?.get()?)
+// FromVariant alone can accept extra tuple fields or walk a non-dictionary as a map.
+fn exact<T: FromVariant>(value: &Variant) -> Option<T> {
+    value.is::<T>().then(|| value.get()).flatten()
+}
+
+fn binding(data: &Options) -> Result<Option<Options>> {
+    let value = data.get("shortcuts").ok_or(State::Unavailable)?;
+    Ok(toggle(exact(value).ok_or(State::Unavailable)?))
 }
 
 fn trigger(data: &Options) -> Result<Option<String>> {
-    match data.get("trigger_description").and_then(Variant::str) {
+    let value = data.get("trigger_description");
+    if value.is_some_and(|v| !v.is::<String>()) {
+        return Err(State::Unavailable);
+    }
+    match value.and_then(Variant::str) {
         Some("") => Err(State::Lost),
         text => Ok(text.map(str::to_owned)),
     }
@@ -140,8 +151,10 @@ impl Session {
             while let Ok(event) = self.events.recv().await {
                 if let Event::Reply(actual, body) = event {
                     if actual == path.as_str() {
-                        return body.get().ok_or(State::Unavailable);
+                        return exact(&body).ok_or(State::Unavailable);
                     }
+                } else {
+                    self.pending.borrow_mut().push(event);
                 }
             }
             Err(State::Lost)
@@ -162,7 +175,7 @@ impl Session {
         if code != 0 {
             return Err(State::Unavailable);
         }
-        Ok(binding(&data))
+        binding(&data)
     }
 
     async fn register(&self) -> Result<Options> {
@@ -190,7 +203,7 @@ impl Session {
         let args = (&self.handle, shortcuts, "", options("bind"));
         let (code, data) = self.request("BindShortcuts", args).await?;
         match code {
-            0 => binding(&data),
+            0 => binding(&data)?,
             // GNOME 48 returns 2 for both Add and Cancel. Confirm with a fresh list.
             2 => self.list("confirmed").await?,
             _ => None,
@@ -204,7 +217,8 @@ async fn run(changed: &impl Fn(State), activate: impl Fn(Option<String>)) -> Res
     if !available().await {
         return Err(State::Unavailable);
     }
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| State::Unavailable)?;
+    let address = gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        .map_err(|_| State::Unavailable)?;
     let flags = Flags::AUTHENTICATION_CLIENT | Flags::MESSAGE_BUS_CONNECTION;
     let open = DBusConnection::for_address_future(&address, flags, None);
     let opened = glib::future_with_timeout(WAIT, open)
@@ -255,17 +269,21 @@ async fn run(changed: &impl Fn(State), activate: impl Fn(Option<String>)) -> Res
                     Event::Reply(path.into(), body.clone())
                 }
                 (GS, "Activated", ROOT) => {
-                    let Some((h, id, _, opts)) = body.get::<(ObjectPath, String, u64, Options)>()
+                    let Some((h, id, _, opts)) = exact::<(ObjectPath, String, u64, Options)>(body)
                     else {
                         return;
                     };
                     if h != expected || id != "toggle" {
                         return;
                     }
-                    Event::Activated(opts.get("activation_token").and_then(Variant::get))
+                    let token = match opts.get("activation_token") {
+                        Some(v) if !v.is::<String>() => return,
+                        value => value.and_then(Variant::get),
+                    };
+                    Event::Activated(token)
                 }
                 (GS, "ShortcutsChanged", ROOT) => {
-                    let Some((h, list)) = body.get::<(ObjectPath, Shortcuts)>() else {
+                    let Some((h, list)) = exact::<(ObjectPath, Shortcuts)>(body) else {
                         return;
                     };
                     if h != expected {
@@ -283,19 +301,29 @@ async fn run(changed: &impl Fn(State), activate: impl Fn(Option<String>)) -> Res
         owner,
         handle,
         events,
+        pending: RefCell::default(),
     };
     let data = session.register().await?;
     changed(State::Bound(trigger(&data)?));
-    while let Ok(event) = session.events.recv().await {
+    let mut pending = session.pending.take().into_iter();
+    // Dropping the handle destroys this source even inside a callback.
+    while glib::main_current_source().is_some_and(|s| !s.is_destroyed()) {
+        let event = match pending.next() {
+            Some(e) => e,
+            None => session.events.recv().await.map_err(|_| State::Lost)?,
+        };
         match event {
+            Event::Reply(..) => (),
             Event::Activated(token) => activate(token),
             Event::Changed(list) => {
                 let data = toggle(list).ok_or(State::Lost)?;
-                let label = trigger(&data)?.ok_or(State::Lost)?;
-                changed(State::Bound(Some(label)));
+                match trigger(&data) {
+                    Ok(Some(label)) => changed(State::Bound(Some(label))),
+                    Err(State::Unavailable) => continue,
+                    _ => return Err(State::Lost),
+                }
             }
-            Event::Reply(..) => (),
         }
     }
-    Err(State::Lost)
+    Ok(())
 }
