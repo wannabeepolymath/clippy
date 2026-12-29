@@ -78,17 +78,8 @@ impl Section {
                         if motion.current_event_time() == 0 {
                             return;
                         }
-                        ui.point_at(&item, pinned);
-                    }
-                ));
-                motion.connect_enter(glib::clone!(
-                    #[weak]
-                    ui,
-                    #[weak]
-                    item,
-                    move |_, _, _| {
-                        if ui.pointer_entered.take() {
-                            ui.point_at(&item, pinned);
+                        if item.position() != gtk::INVALID_LIST_POSITION {
+                            ui.highlight(ui.offset(pinned) + item.position(), false);
                         }
                     }
                 ));
@@ -245,6 +236,15 @@ impl Section {
         }
     }
 
+    /// The row under a point in the window.
+    pub fn row_at(&self, window: &gtk::ApplicationWindow, x: f64, y: f64) -> Option<u32> {
+        let point = gtk::graphene::Point::new(x as f32, y as f32);
+        let point = window.compute_point(&self.view, &point)?;
+        let (x, y) = (point.x() as f64, point.y() as f64);
+        let row = (y + self.scroll.vadjustment().value()) as u32 / HEIGHT as u32;
+        (self.view.contains(x, y) && row < self.len()).then_some(row)
+    }
+
     pub fn page(&self) -> u32 {
         (self.scroll.height() / HEIGHT).max(1) as u32
     }
@@ -292,14 +292,6 @@ impl Section {
                     emit(Action::NeedThumbnail(id));
                 }
             }
-        }
-    }
-}
-
-impl Inner {
-    fn point_at(self: &Rc<Self>, item: &gtk::ListItem, pinned: bool) {
-        if item.position() != gtk::INVALID_LIST_POSITION {
-            self.highlight(self.offset(pinned) + item.position(), false);
         }
     }
 }

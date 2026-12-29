@@ -113,10 +113,8 @@ struct Inner {
     buttons: Vec<gtk::Button>,
     footer_selection: Cell<Option<usize>>,
     query_changed: Cell<bool>,
-    /// The pointer moved into the window and has not reached a row yet.
-    pointer_entered: Cell<bool>,
-    /// Until this monotonic time the popup itself may cause pointer entries.
-    entry_ignored_until: Cell<i64>,
+    /// Frames until the compositor has reported a pointer resting on the popup.
+    settling: Cell<u8>,
     preview: preview::Pane,
     emit: Box<dyn Fn(Action)>,
 }
@@ -196,8 +194,7 @@ impl Popup {
             buttons,
             footer_selection: Cell::new(None),
             query_changed: Cell::new(false),
-            pointer_entered: Cell::new(false),
-            entry_ignored_until: Cell::new(0),
+            settling: Cell::new(0),
             preview: preview::Pane::default(),
             emit: Box::new(on_action),
         });
@@ -327,15 +324,23 @@ impl Inner {
 
         // Wayland can report the first movement only as an entry without a time.
         // It reports a resting pointer the same way when a surface opens or
-        // closes, so only the delay tells them apart.
+        // closes, but before it asks for the next frame.
         let pointer = gtk::EventControllerMotion::new();
         pointer.connect_enter(glib::clone!(
             #[weak(rename_to = ui)]
             self,
-            move |_, _, _| {
-                let moved = ui.body.display().backend().is_wayland()
-                    && glib::monotonic_time() > ui.entry_ignored_until.get();
-                ui.pointer_entered.set(moved);
+            move |_, x, y| {
+                if !ui.body.display().backend().is_wayland()
+                    || ui.settling.get() > 0
+                    || ui.preview.covers_list()
+                {
+                    return;
+                }
+                for (section, pinned) in [(&ui.pins, true), (&ui.history, false)] {
+                    if let Some(row) = section.row_at(&ui.window, x, y) {
+                        ui.highlight(ui.offset(pinned) + row, false);
+                    }
+                }
             }
         ));
         self.window.add_controller(pointer);
@@ -356,6 +361,11 @@ impl Inner {
                         ui,
                         move |_| {
                             if ui.window.is_mapped() {
+                                let settling = ui.settling.get();
+                                if settling > 0 {
+                                    ui.settling.set(settling - 1);
+                                    ui.window.queue_draw();
+                                }
                                 for section in [&ui.pins, &ui.history] {
                                     section.request_visible(&ui.emit);
                                 }
@@ -374,8 +384,8 @@ impl Inner {
     }
 
     fn ignore_pointer_entry(&self) {
-        let until = glib::monotonic_time() + 200_000;
-        self.entry_ignored_until.set(until);
+        self.settling.set(2);
+        self.window.queue_draw();
     }
 
     /// Wayland popups must close before their parent.

@@ -79,7 +79,7 @@ impl Pane {
         self.content.upgrade()
     }
 
-    fn covers_list(&self) -> bool {
+    pub(super) fn covers_list(&self) -> bool {
         let popover = self.popover.borrow();
         let position = popover.as_ref().map(|popover| popover.position());
         self.shown().is_some() && position == Some(gtk::PositionType::Bottom)
