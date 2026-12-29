@@ -21,7 +21,7 @@ const ALT: Mods = Mods::ALT_MASK;
 const SHIFT: Mods = Mods::SHIFT_MASK;
 
 impl super::Popup {
-    /// Without a key event since show, let the portal resolve V itself.
+    /// Without a key event since show, defer to the portal only if layouts disagree.
     pub fn paste_keycode(&self) -> Option<u32> {
         let display = gtk::prelude::WidgetExt::display(&self.0.window);
         let keys = display.map_keyval(Key::v).unwrap_or_default();
@@ -33,13 +33,14 @@ impl super::Popup {
 }
 
 fn v_keycode(group: Option<i32>, keys: impl Iterator<Item = (i32, i32, u32)>) -> Option<u32> {
-    let group = group?;
     // GDK numbers levels from zero. Without a Latin layout use the US V position.
-    Some(
-        keys.filter(|&(_, level, _)| level == 0)
-            .min_by_key(|&(layout, _, _)| layout != group)
-            .map_or(55, |(_, _, code)| code),
-    )
+    let mut keys = keys.filter(|&(_, level, _)| level == 0);
+    if let Some(group) = group {
+        let best = keys.min_by_key(|&(layout, _, _)| layout != group);
+        return Some(best.map_or(55, |(_, _, code)| code));
+    }
+    let first = keys.next().map_or(55, |(_, _, code)| code);
+    keys.all(|(_, _, code)| code == first).then_some(first)
 }
 
 impl Inner {
@@ -246,7 +247,29 @@ mod tests {
             ("US and Russian, US", Some(0), us, Some(55)),
             ("US and Russian, Russian", Some(1), us, Some(55)),
             ("Russian", Some(0), &[], Some(55)),
-            ("mouse", None, us, None),
+            ("mouse, US", None, us, Some(55)),
+            ("mouse, US Dvorak", None, &[(0, 0, 60)], Some(60)),
+            ("mouse, US and Russian", None, us, Some(55)),
+            ("mouse, Russian", None, &[], Some(55)),
+            (
+                "mouse, US and US Dvorak",
+                None,
+                &[(0, 0, 55), (1, 0, 60)],
+                None,
+            ),
+            ("mouse, German", None, us, Some(55)),
+            (
+                "mouse, US and German",
+                None,
+                &[(0, 0, 55), (1, 0, 55)],
+                Some(55),
+            ),
+            (
+                "mouse, shifted alternative",
+                None,
+                &[(0, 1, 45), (1, 0, 60)],
+                Some(60),
+            ),
             (
                 "active Dvorak",
                 Some(1),
