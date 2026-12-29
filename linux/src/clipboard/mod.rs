@@ -51,7 +51,7 @@ pub struct Snapshot {
     /// All advertised types, including those we never request.
     pub offered: Vec<String>,
     pub contents: Vec<(String, Vec<u8>)>,
-    /// The offer carries Clippy's private marker.
+    /// This clipboard connection owns the selection.
     pub from_clippy: bool,
     pub concealed: bool,
 }
@@ -76,7 +76,6 @@ impl Snapshot {
     // Keep one successful variant per group. Treat an unreadable password
     // hint as private too, so an interrupted transfer cannot expose a secret.
     fn select<T>(&mut self, lookup: impl Fn(&str) -> Option<T>) -> Vec<Choices<T>> {
-        self.from_clippy = lookup(MARKER).is_some();
         self.concealed = lookup(HINT).is_some();
         [
             &[HINT][..],

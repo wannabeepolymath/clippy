@@ -405,6 +405,7 @@ impl X11 {
                 self.cancel_read()?;
                 self.snapshot = Snapshot {
                     change: self.changes.current(),
+                    from_clippy: e.owner == self.owner,
                     ..Snapshot::default()
                 };
                 self.pending.clear();

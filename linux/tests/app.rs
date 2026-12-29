@@ -1597,11 +1597,18 @@ fn paused_offer_stays_private_after_resume() {
         fs::write(s.config(), "ignore_events = true").unwrap();
         let app = s.start(&[]);
         let name = registered(items).await;
+        let (tx, rx) = channel();
+        let _observer = Clipboard::connect(move |copy| {
+            let _ = tx.send(copy.from_clippy);
+        })
+        .unwrap();
+        // This foreign owner also advertises Clippy's public marker.
         delayed::offer(s.wayland, false);
         thread::sleep(Duration::from_millis(80));
         click(bus, &name, 2).await;
         app.event("applied");
         thread::sleep(Duration::from_millis(350));
+        assert!(!rx.recv_timeout(TIMEOUT).unwrap());
         assert!(s.titles().is_empty());
         s.copy("resumed");
         app.event("committed");
@@ -1655,5 +1662,28 @@ fn unknown_application() {
             assert_eq!(log.matches("cannot identify source apps").count(), 1);
             assert!(!log.contains("Other") && !log.contains("ordinary"));
         }
+    });
+}
+
+#[test]
+fn selection_after_resume_moves_entry_to_top() {
+    with_panel(async |s, bus, items| {
+        let app = s.start(&[]);
+        let name = registered(items).await;
+        for text in ["older", "newer"] {
+            s.copy(text);
+            app.event("committed");
+        }
+        for _ in 0..2 {
+            click(bus, &name, 2).await;
+            app.event("applied");
+        }
+        s.popup(&app);
+        s.key("Down");
+        s.enter();
+        app.event("closed");
+        thread::sleep(Duration::from_millis(200));
+        assert!(s.paste() == "older");
+        assert!(s.titles() == ["older", "newer"]);
     });
 }

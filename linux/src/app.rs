@@ -152,10 +152,11 @@ impl App {
     }
 
     fn record(&self, snapshot: Snapshot) -> Result<()> {
-        if self
-            .resumed_at
-            .get()
-            .is_some_and(|at| snapshot.change <= at)
+        if !snapshot.from_clippy
+            && self
+                .resumed_at
+                .get()
+                .is_some_and(|at| snapshot.change <= at)
         {
             return Ok(());
         }

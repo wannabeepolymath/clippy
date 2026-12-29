@@ -10,7 +10,7 @@ pub fn offer(wayland: bool, concealed: bool) {
         let names = if concealed {
             &[TEXT, HINT][..]
         } else {
-            &[TEXT][..]
+            &[TEXT, "application/x-clippy-source"][..]
         };
         if wayland {
             wl(names, ready);

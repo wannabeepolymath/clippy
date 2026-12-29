@@ -113,11 +113,11 @@ impl State {
             return;
         }
         // A different Clippy connection also advertises the public marker.
-        if self
+        self.snapshot.from_clippy = self
             .own_tag
             .take_if(|tag| self.names.contains(tag))
-            .is_none()
-        {
+            .is_some();
+        if !self.snapshot.from_clippy {
             self.changes.advance();
         }
         self.snapshot.change = self.changes.current();
