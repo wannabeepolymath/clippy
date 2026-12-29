@@ -30,19 +30,23 @@ fn backend_selection() {
             } else {
                 command
                     .env("WAYLAND_DISPLAY", "/nonexistent/wayland")
+                    .env("XDG_SESSION_TYPE", "x11")
                     .env("XDG_CURRENT_DESKTOP", scenario);
             }
             assert!(command.status().unwrap().success(), "{scenario}");
         };
         check("no display");
         if env::var("XAUTHORITY").is_ok_and(|s| s.contains("/xvfb-run.")) {
-            check("fallback");
+            // A stale Wayland socket must not disable XTEST on X11. The
+            // live KDE case is covered by portal::permission_and_paste.
+            check("XFCE");
             check("KDE");
+            check("Plasma");
             check("ubuntu:GNOME");
         }
         return;
     };
-    if scenario == "fallback" {
+    if scenario != "no display" {
         assert_eq!(Paster::connect().unwrap().backend(), Backend::X11Test);
         return;
     }
@@ -281,8 +285,8 @@ fn focused_entry() {
         times[94],
         times[99]
     );
-    let expected = "ok".repeat(100);
-    wait("100 pastes", || entry.text().as_str() == expected);
+    let repeated = "ok".repeat(100);
+    wait("100 pastes", || entry.text().as_str() == repeated);
 
     if !wayland {
         entry.set_text("");
@@ -300,6 +304,54 @@ fn focused_entry() {
         run("setxkbmap", &["us"]);
         paster.paste(Keys::CtrlV).unwrap();
         wait("paste after layout error", || entry.text() == "okok");
+
+        // Fence each call so a refused chord cannot hide even a modifier press.
+        use x11rb::protocol::xkb::{ConnectionExt as _, ID};
+        let (c, _) = x11rb::connect(None).unwrap();
+        c.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let state = || {
+            c.xkb_get_state(ID::USE_CORE_KBD.into())
+                .unwrap()
+                .reply()
+                .unwrap()
+        };
+        let fence = [(true, Key::F1, none), (false, Key::F1, none)];
+        let check = |keys, wanted: &[_]| {
+            let before = state();
+            events.take();
+            let result = paster.paste(keys);
+            run("xdotool", &["key", "F1"]);
+            wait("event fence", || events.borrow().ends_with(&fence));
+            let log = events.take();
+            assert!(log.strip_suffix(&fence) == Some(wanted));
+            assert_eq!(state().group, before.group);
+            if wanted.is_empty() {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("prevents Ctrl+Shift+V"));
+            } else {
+                result.unwrap();
+            }
+        };
+        let (plain, shifted) = expected.split_at(4);
+        for (layout, variant) in [("us,us", ",dvorak"), ("us,ru", "")] {
+            for (option, wanted) in [
+                ("", shifted),
+                ("grp:alt_shift_toggle", shifted),
+                ("grp:ctrl_shift_toggle", &[]),
+            ] {
+                run(
+                    "setxkbmap",
+                    &[
+                        "-option", "", "-layout", layout, "-variant", variant, "-option", option,
+                    ],
+                );
+                check(Keys::CtrlV, plain);
+                check(Keys::CtrlShiftV, wanted);
+            }
+        }
+        run("setxkbmap", &["-option", "", "-layout", "us"]);
     }
     owner.kill().unwrap();
     owner.wait().unwrap();
@@ -351,14 +403,20 @@ mod x11 {
             "setxkbmap",
             &["-layout", "us,ru", "-option", "grp:ctrl_shift_toggle"],
         );
+        // With Shift already down, it is Control that switches layout.
+        run("xdotool", &["keydown", "Shift_L"]);
         let result = p.paste(Keys::CtrlShiftV);
+        run("xdotool", &["keyup", "Shift_L"]);
         let state = c
             .xkb_get_state(ID::USE_CORE_KBD.into())
             .unwrap()
             .reply()
             .unwrap();
         assert_eq!(u8::from(state.locked_group), 0, "paste result: {result:?}");
-        assert!(result.unwrap_err().to_string().contains("Ctrl+Shift"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("prevents Ctrl+Shift+V"));
     }
 
     #[test]

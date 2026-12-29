@@ -12,10 +12,10 @@ use x11rb::{
 pub(super) struct X11(RustConnection);
 
 // XKB group_info encodes the group count, out-of-range action and redirect target.
-fn produces_v(key: &KeySymMap, types: &[KeyType], group: usize, desired: ModMask) -> bool {
+fn keysym(key: &KeySymMap, types: &[KeyType], group: usize, mods: ModMask) -> Option<u32> {
     let count = usize::from(key.group_info & 0xf);
     if count == 0 {
-        return false;
+        return None;
     }
     let group = if group < count {
         group
@@ -33,20 +33,19 @@ fn produces_v(key: &KeySymMap, types: &[KeyType], group: usize, desired: ModMask
             _ => group % count,
         }
     };
-    let Some(ty) = types.get(usize::from(key.kt_index[group])) else {
-        return false;
-    };
-    let symbol = |mods: ModMask| {
-        let level = ty
-            .map
-            .iter()
-            .find(|e| e.active && e.mods_mask == (mods & ty.mods_mask))
-            .map_or(0, |e| e.level);
-        key.syms
-            .get(group * usize::from(key.width) + usize::from(level))
-            .copied()
-            .and_then(char::from_u32)
-    };
+    let ty = types.get(usize::from(key.kt_index[group]))?;
+    let level = ty
+        .map
+        .iter()
+        .find(|e| e.active && e.mods_mask == (mods & ty.mods_mask))
+        .map_or(0, |e| e.level);
+    key.syms
+        .get(group * usize::from(key.width) + usize::from(level))
+        .copied()
+}
+
+fn produces_v(key: &KeySymMap, types: &[KeyType], group: usize, desired: ModMask) -> bool {
+    let symbol = |mods| keysym(key, types, group, mods).and_then(char::from_u32);
     symbol(ModMask::default()) == Some('v') && matches!(symbol(desired), Some('v' | 'V'))
 }
 
@@ -134,12 +133,33 @@ impl X11 {
                 lift.push(key.keycode);
             }
         }
-        for mask in [ModMask::CONTROL, ModMask::SHIFT] {
+        // A modifier can switch layouts instead of setting its bit. Resolve
+        // each key with the modifiers that will be down when we press it.
+        let mut active = (state.mods & desired) | sticky;
+        for (mask, valid) in [
+            (ModMask::CONTROL, 0xffe3..=0xffe4), // Control_L, Control_R
+            (ModMask::SHIFT, 0xffe1..=0xffe2),   // Shift_L, Shift_R
+        ] {
             if desired.contains(mask) && !state.mods.contains(mask) {
                 let key = modifiers
                     .iter()
                     .find(|k| k.mods == mask)
                     .ok_or("Missing Control or Shift key in XKB mapping")?;
+                let symbol = key
+                    .keycode
+                    .checked_sub(map.first_key_sym)
+                    .and_then(|i| symbols.get(usize::from(i)))
+                    .and_then(|k| keysym(k, &types, group, active));
+                if !symbol.is_some_and(|s| valid.contains(&s)) {
+                    return Err(match keys {
+                        Keys::CtrlShiftV => {
+                            "The keyboard layout's Ctrl+Shift shortcut prevents Ctrl+Shift+V"
+                        }
+                        Keys::CtrlV => "The keyboard layout prevents Ctrl+V",
+                    }
+                    .into());
+                }
+                active |= mask;
                 press.push(key.keycode);
             }
         }
