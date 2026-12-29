@@ -349,8 +349,19 @@ fn permission_and_paste() {
         assert_eq!(fs::read_to_string(file).unwrap().trim(), token);
         p
     };
-    fs::write(dir.join("paste-restore-token"), b"corrupt").unwrap();
+    let file = dir.join("paste-restore-token");
+    let before = portal().calls;
+    assert!(!Paster::saved_permission(&dir));
+    fs::create_dir(&file).unwrap(); // Reading fails even as root.
+    assert!(!Paster::saved_permission(&dir));
+    fs::remove_dir(&file).unwrap();
+    for invalid in ["", &format!("{first}\0"), "corrupt"] {
+        fs::write(&file, invalid).unwrap();
+        assert!(!Paster::saved_permission(&dir));
+    }
+    assert_eq!(portal().calls, before);
     drop(grant(first));
+    assert!(Paster::saved_permission(&dir));
     assert!(portal().restore.is_none());
     let p = grant(next);
     assert_eq!(portal().restore.as_deref(), Some(first));
@@ -362,7 +373,7 @@ fn permission_and_paste() {
     for fault in ["wanted", "withdraw"] {
         portal().fault = fault;
         assert!(!portal().withdrawn);
-        let result = p.paste_until(Keys::CtrlV, Instant::now() + Duration::from_secs(1));
+        let result = p.paste_checked(Keys::CtrlV, None, &|| !portal().withdrawn);
         if fault == "withdraw" {
             assert_eq!(take(), [ctrl, up(ctrl)]);
             assert!(result.is_err());
@@ -377,13 +388,7 @@ fn permission_and_paste() {
     p.paste(Keys::CtrlShiftV).unwrap();
     assert_eq!(take(), [ctrl, shift, v, up(v), up(shift), up(ctrl)]);
     assert!(portal().keycode_calls.is_empty());
-    let paste = |code| {
-        p.paste_until_with_keycode(
-            Keys::CtrlShiftV,
-            Instant::now() + Duration::from_secs(1),
-            Some(code),
-        )
-    };
+    let paste = |code| p.paste_checked(Keys::CtrlShiftV, Some(code), &|| true);
     let before = portal().calls;
     for code in [0, 8, 776, u32::MAX] {
         assert!(paste(code).is_err());

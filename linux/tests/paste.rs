@@ -210,11 +210,7 @@ fn focused_entry() {
     } else {
         (!portal).then_some(0) // XTEST and virtual keyboard ignore the hint.
     };
-    let paste = |keys| {
-        paster
-            .paste_until_with_keycode(keys, Instant::now() + Duration::from_secs(1), code)
-            .unwrap()
-    };
+    let paste = |keys| paster.paste_checked(keys, code, &|| true).unwrap();
     assert!(paster.paste_until(Keys::CtrlV, Instant::now()).is_err());
     paste(Keys::CtrlV);
     wait("Ctrl+V event", || saw(lower, Mods::CONTROL_MASK));
@@ -310,6 +306,19 @@ fn focused_entry() {
     assert!(other.wait().unwrap().success());
 
     entry.set_text("");
+    // Withdraw once at each press or before the Wayland flush. The 100
+    // subsequent pastes fence stray events and check the keyboard recovers.
+    events.take();
+    for stop in 3..=if wayland { 4 } else { 5 } {
+        let checks = std::cell::Cell::new(0);
+        let proceed = || {
+            checks.set(checks.get() + 1);
+            checks.get() != stop
+        };
+        assert!(paster
+            .paste_checked(Keys::CtrlShiftV, None, &proceed)
+            .is_err());
+    }
     let mut times = Vec::new();
     for _ in 0..100 {
         let start = Instant::now();
@@ -326,6 +335,7 @@ fn focused_entry() {
     );
     let repeated = "ok".repeat(100);
     wait("100 pastes", || entry.text().as_str() == repeated);
+    assert!(!saw(Key::V, both));
 
     if !wayland {
         entry.set_text("");
