@@ -156,6 +156,28 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
             {
                 return;
             }
+            match (method, f.fault) {
+                ("CreateSession", "path handle") => {
+                    let handle = ObjectPath::try_from(f.session.as_str()).unwrap();
+                    data.insert("session_handle".into(), handle.to_variant());
+                }
+                ("Start", "signed devices") => {
+                    data.insert("devices".into(), 1i32.to_variant());
+                }
+                ("Start", "boolean token") => {
+                    data.insert("restore_token".into(), true.to_variant());
+                }
+                ("Start", "path token") => {
+                    data.insert("restore_token".into(), path.to_variant());
+                }
+                _ => {}
+            }
+            let body = match (method, f.fault) {
+                ("Start", "array") => Some((code, vec!["bad"]).to_variant()),
+                ("Start", "trailing") => Some((code, data, true).to_variant()),
+                ("Start", "no body") => None,
+                _ => Some((code, data).to_variant()),
+            };
             bus.emit_signal(
                 sender,
                 if f.fault == "wrong path" {
@@ -165,7 +187,7 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 },
                 "org.freedesktop.portal.Request",
                 "Response",
-                Some(&(code, data).to_variant()),
+                body.as_ref(),
             )
             .unwrap();
         })
@@ -318,6 +340,27 @@ fn permission_and_paste() {
     let first = "04fa1a52-0862-48f6-a612-63caeb5fa9e1";
     let next = "ef069193-6ae3-447a-9077-fd66b87fba33";
     portal().grant = Some(first);
+    for fault in [
+        "array",
+        "trailing",
+        "path handle",
+        "signed devices",
+        "boolean token",
+        "path token",
+        "no body",
+    ] {
+        portal().fault = fault;
+        let result = ctx.block_on(glib::future_with_timeout(
+            Duration::from_secs(2),
+            p.authorize(&dir),
+        ));
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "Invalid portal response", "{fault}");
+        assert!(p.needs_authorization());
+        assert!(portal().keys.is_empty());
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    }
+    portal().fault = "";
     portal().no_keyboard = true;
     assert!(ctx.block_on(p.authorize(&dir)).is_err());
     assert!(p.paste(Keys::CtrlV).is_err());
