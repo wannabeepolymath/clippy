@@ -45,20 +45,23 @@ impl Paster {
     /// keyboard, then the keyboard portal, then XTEST where usable.
     pub fn connect() -> io::Result<Self> {
         let mut reasons = Vec::new();
-        let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
-        if wayland {
+        let mut reached_wayland = false;
+        if env::var_os("WAYLAND_DISPLAY").is_some() {
             match wayland::Wayland::connect() {
                 Ok(Some(w)) => return Ok(Self(Connection::Wayland(w))),
-                Ok(None) => match portal::available() {
-                    Ok(()) => return Ok(Self(Connection::Portal(None))),
-                    Err(e) => reasons.push(format!("RemoteDesktop: {e}")),
-                },
+                Ok(None) => {
+                    reached_wayland = true;
+                    match portal::available() {
+                        Ok(()) => return Ok(Self(Connection::Portal(None))),
+                        Err(e) => reasons.push(format!("RemoteDesktop: {e}")),
+                    }
+                }
                 Err(e) => reasons.push(format!("Wayland virtual keyboard: {e}")),
             }
         }
         // Xwayland may advertise XTEST even when it cannot type into the
         // desktop's native windows.
-        let native_only = wayland
+        let native_only = reached_wayland
             && env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
                 desktop
                     .split(':')
