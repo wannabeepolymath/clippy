@@ -114,6 +114,7 @@ struct Inner {
     buttons: Vec<gtk::Button>,
     footer_selection: Cell<Option<usize>>,
     query_changed: Cell<bool>,
+    key_group: Cell<Option<i32>>,
     /// Frames until the compositor has reported a pointer resting on the popup.
     settling: Cell<u8>,
     preview: preview::Pane,
@@ -196,6 +197,7 @@ impl Popup {
             buttons,
             footer_selection: Cell::new(None),
             query_changed: Cell::new(false),
+            key_group: Cell::new(None),
             settling: Cell::new(0),
             preview: preview::Pane::default(),
             emit: Box::new(on_action),
@@ -241,6 +243,7 @@ impl Popup {
     }
 
     pub fn show(&self) {
+        self.0.key_group.set(None);
         self.0.search.set_text("");
         self.0.reset(None);
         self.0.ignore_pointer_entry();

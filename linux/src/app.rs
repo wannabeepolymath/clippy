@@ -40,7 +40,7 @@ impl std::error::Error for ClipboardUnavailable {}
 
 const DEADLINE: Duration = Duration::from_millis(350);
 enum Paste {
-    Send(usize, u64, Instant, Keys),
+    Send(usize, u64, Instant, Keys, Option<u32>),
     Check(std::sync::Weak<()>),
     Authorize,
 }
@@ -144,7 +144,7 @@ impl App {
         });
         app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
         app.configure();
-        if app.directory.join("paste-restore-token").is_file() {
+        if Paster::saved_permission(&app.directory) {
             app.authorize();
         }
         let weak = Rc::downgrade(&app);
@@ -509,11 +509,13 @@ impl App {
             self.popup.hide();
             return;
         }
-        if access == Access::Allowed {
+        let code = if access == Access::Allowed {
             self.waiting.set(Some(ticket));
+            self.popup.paste_keycode()
         } else {
             self.popup.hide();
-        }
+            None
+        };
         let sender = self.worker(connect).clone();
         let app = self.clone();
         glib::spawn_future_local(async move {
@@ -546,7 +548,7 @@ impl App {
             drop(app);
             // Give the compositor time to restore keyboard focus.
             glib::timeout_future(Duration::from_millis(80)).await;
-            let _ = sender.send(Paste::Send(ticket, change, start, keys));
+            let _ = sender.send(Paste::Send(ticket, change, start, keys, code));
         });
     }
 
@@ -609,7 +611,7 @@ impl App {
                 let mut warned = false;
                 for request in requests {
                     let stale = || match request {
-                        Paste::Send(ticket, change, start, _) => {
+                        Paste::Send(ticket, change, start, ..) => {
                             changes.current() != change
                                 || current.load(Ordering::SeqCst) != ticket
                                 || start.elapsed() >= DEADLINE
@@ -649,12 +651,12 @@ impl App {
                         continue;
                     }
                     let mut prompt = false;
-                    if let Paste::Send(_, _, start, keys) = request {
+                    if let Paste::Send(_, _, _, keys, code) = request {
                         if paster.needs_authorization() {
                             prompt = true;
-                        } else if paster.paste_until(keys, start + DEADLINE).is_ok() {
+                        } else if paster.paste_checked(keys, code, &|| !stale()).is_ok() {
                             mark("pasted");
-                        } else {
+                        } else if !stale() {
                             eprintln!("Clippy: could not send paste shortcut");
                             if paster.backend() != Backend::RemoteDesktop {
                                 keyboard = None;

@@ -20,7 +20,38 @@ const CTRL: Mods = Mods::CONTROL_MASK;
 const ALT: Mods = Mods::ALT_MASK;
 const SHIFT: Mods = Mods::SHIFT_MASK;
 
+impl super::Popup {
+    /// Without a key event since show, let the portal resolve V itself.
+    pub fn paste_keycode(&self) -> Option<u32> {
+        let display = gtk::prelude::WidgetExt::display(&self.0.window);
+        let keys = display.map_keyval(Key::v).unwrap_or_default();
+        v_keycode(
+            self.0.key_group.get(),
+            keys.iter().map(|k| (k.group(), k.level(), k.keycode())),
+        )
+    }
+}
+
+fn v_keycode(group: Option<i32>, keys: impl Iterator<Item = (i32, i32, u32)>) -> Option<u32> {
+    let group = group?;
+    // GDK numbers levels from zero. Without a Latin layout use the US V position.
+    Some(
+        keys.filter(|&(_, level, _)| level == 0)
+            .min_by_key(|&(layout, _, _)| layout != group)
+            .map_or(55, |(_, _, code)| code),
+    )
+}
+
 impl Inner {
+    fn remember_group(&self, controller: &gtk::EventControllerKey) {
+        if let Some(event) = controller
+            .current_event()
+            .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
+        {
+            self.key_group.set(Some(event.layout() as i32));
+        }
+    }
+
     pub(super) fn connect_keys(self: &Rc<Self>) {
         let composing = Rc::new(Cell::new(false));
         if let Some(text) = self.search.delegate().and_downcast::<gtk::Text>() {
@@ -29,12 +60,18 @@ impl Inner {
         }
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_released(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |controller, _, _, _| ui.remember_group(controller)
+        ));
         keys.connect_key_pressed(glib::clone!(
             #[weak(rename_to = ui)]
             self,
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |controller, key, code, state| {
+                ui.remember_group(controller);
                 if composing.get() && matches!(key, Key::Return | Key::KP_Enter | Key::Escape) {
                     return glib::Propagation::Proceed;
                 }
@@ -42,10 +79,7 @@ impl Inner {
                 // Digits are shifted on AZERTY and unshifted on QWERTY.
                 let mut key = key;
                 if mods.contains(ALT) {
-                    let layout = controller
-                        .current_event()
-                        .and_then(|event| event.downcast::<gdk::KeyEvent>().ok())
-                        .map_or(0, |event| event.layout() as i32);
+                    let layout = ui.key_group.get().unwrap_or_default();
                     if let Some(levels) =
                         gtk::prelude::WidgetExt::display(&ui.window).map_keycode(code)
                     {
@@ -200,6 +234,34 @@ fn shortcut_mode(mods: Mods) -> SelectMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_layouts() {
+        let us = &[(0, 0, 55)][..];
+        for (layout, active, keys, expected) in [
+            ("US", Some(0), us, Some(55)),
+            ("US Dvorak", Some(0), &[(0, 0, 60)], Some(60)),
+            ("German", Some(0), us, Some(55)),
+            ("French", Some(0), us, Some(55)),
+            ("US and Russian, US", Some(0), us, Some(55)),
+            ("US and Russian, Russian", Some(1), us, Some(55)),
+            ("Russian", Some(0), &[], Some(55)),
+            ("mouse", None, us, None),
+            (
+                "active Dvorak",
+                Some(1),
+                &[(0, 0, 55), (1, 0, 60)],
+                Some(60),
+            ),
+            ("other Dvorak", Some(1), &[(1, 1, 45), (0, 0, 60)], Some(60)),
+        ] {
+            assert_eq!(
+                v_keycode(active, keys.iter().copied()),
+                expected,
+                "{layout}"
+            );
+        }
+    }
 
     #[test]
     fn modified_selections() {

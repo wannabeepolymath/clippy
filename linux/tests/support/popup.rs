@@ -180,7 +180,13 @@ fn reopening_cancels_paste() {
     assert!(entry.text().is_empty());
     select();
     focus_target();
-    settle();
+    // The worker can still be sending after a busy 300 ms GTK turn.
+    let end = Instant::now() + Duration::from_secs(3);
+    while entry.text().is_empty() && Instant::now() < end {
+        if !glib::MainContext::default().iteration(false) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     assert_eq!(connects.load(Ordering::SeqCst), 1);
     assert_eq!(entry.text(), "sample");
     window.close();
@@ -263,6 +269,10 @@ fn closing_preferences_stops_checks() {
 #[gtk::test]
 #[ignore = "isolated sway with wtype"]
 fn portal_waits_for_each_modifier() {
+    if std::env::var("WLR_BACKENDS").as_deref() != Ok("headless") {
+        eprintln!("Skipping Wayland modifiers outside headless sway");
+        return;
+    }
     let app = start();
     // Xvfb reports Super as Mod4. Exercise the portal path with a real Wayland
     // keyboard and inspect the requests at the paste worker boundary.
@@ -291,7 +301,7 @@ fn portal_waits_for_each_modifier() {
         assert!(held.wait().unwrap().success());
         assert!(matches!(
             rx.try_recv(),
-            Ok(Paste::Send(_, _, _, Keys::CtrlV))
+            Ok(Paste::Send(_, _, _, Keys::CtrlV, _))
         ));
         assert!(rx.try_recv().is_err());
     }
