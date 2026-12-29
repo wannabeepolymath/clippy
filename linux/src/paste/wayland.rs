@@ -70,14 +70,14 @@ impl Wayland {
         Ok(Session::connect()?.map(|s| Self(RefCell::new(Some(s)))))
     }
 
-    pub(super) fn paste(&self, keys: Keys, until: Option<Instant>) -> Result<()> {
+    pub(super) fn paste(&self, keys: Keys, proceed: &dyn Fn() -> bool) -> Result<()> {
         // Only reuse a fully flushed connection. An error must drop the
         // keyboard and its buffered requests before focus can move elsewhere.
         let mut session = match self.0.take() {
             Some(session) => session,
             None => Session::connect()?.ok_or("Virtual keyboard unavailable")?,
         };
-        session.paste(keys, until)?;
+        session.paste(keys, proceed)?;
         self.0.replace(Some(session));
         Ok(())
     }
@@ -110,7 +110,7 @@ impl Session {
         }))
     }
 
-    fn paste(&mut self, keys: Keys, until: Option<Instant>) -> Result<()> {
+    fn paste(&mut self, keys: Keys, proceed: &dyn Fn() -> bool) -> Result<()> {
         // Drain seat/registry changes without waiting for the compositor.
         let queue = &mut self.queue;
         if let Some(reader) = queue.prepare_read() {
@@ -127,18 +127,20 @@ impl Session {
         };
         let time = self.start.elapsed().as_millis() as u32;
         // Keep the chord in one batch. On expiry the unflushed session is dropped.
-        super::check_deadline(until)?;
+        super::check(proceed)?;
         self.keyboard.modifiers(mask, 0, 0, 0);
-        if super::check_deadline(until).is_ok() {
+        let press = super::check(proceed);
+        if press.is_ok() {
             self.keyboard.key(time, V, KeyState::Pressed as u32);
             self.keyboard.key(time, V, KeyState::Released as u32);
         }
         self.keyboard.modifiers(0, 0, 0, 0);
+        press?;
         let deadline = Instant::now() + FLUSH_TIMEOUT;
         loop {
-            super::check_deadline(until)?;
+            super::check(proceed)?;
             match queue.flush() {
-                Ok(()) => return super::check_deadline(until),
+                Ok(()) => return super::check(proceed),
                 Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e.into()),
             }
@@ -184,13 +186,13 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         while socket.write(&[0; 4096]).is_ok() {}
         drop(socket);
-        let error = w.paste(Keys::CtrlShiftV, None).unwrap_err();
+        let error = w.paste(Keys::CtrlShiftV, &|| true).unwrap_err();
         assert!(error.to_string().contains("timed out"));
         peer.set_nonblocking(true).unwrap();
         let mut buf = [0; 8192];
         while matches!(peer.read(&mut buf), Ok(n) if n > 0) {}
         if std::env::var("WLR_BACKENDS").as_deref() == Ok("headless") {
-            w.paste(Keys::CtrlV, None).unwrap();
+            w.paste(Keys::CtrlV, &|| true).unwrap();
         }
         assert_eq!(
             peer.read(&mut buf).unwrap(),

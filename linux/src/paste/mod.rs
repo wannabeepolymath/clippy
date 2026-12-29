@@ -9,9 +9,9 @@ use std::{env, io, path::Path, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn check_deadline(deadline: Option<Instant>) -> Result<()> {
-    if deadline.is_some_and(|end| Instant::now() >= end) {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "Paste deadline passed").into());
+fn check(proceed: &dyn Fn() -> bool) -> Result<()> {
+    if !proceed() {
+        return Err("Paste cancelled or deadline passed".into());
     }
     Ok(())
 }
@@ -95,6 +95,12 @@ impl Paster {
         matches!(&self.0, Connection::Portal(s) if s.as_ref().is_none_or(portal::Session::closed))
     }
 
+    /// Whether authorization would offer a restore token. The desktop may
+    /// still reject it and prompt. Reads the file without contacting the portal.
+    pub fn saved_permission(directory: &Path) -> bool {
+        portal::restore_token(directory).is_some()
+    }
+
     /// Run on a worker GLib main context when enabling automatic paste or
     /// starting with it enabled. Only this call can prompt. Drop the future
     /// to cancel pending consent. An in-flight D-Bus call cannot be interrupted
@@ -113,40 +119,32 @@ impl Paster {
     /// Send off the UI thread, without prompting or running a main context.
     /// The target may not have read the clipboard yet when this returns.
     pub fn paste(&self, keys: Keys) -> io::Result<()> {
-        self.send(keys, None, None)
+        self.paste_checked(keys, None, &|| true)
     }
 
     /// As for paste, but stop initiating presses at the deadline and release
     /// attempted keys. A press already accepted by the portal can still arrive
     /// later, even if the reply is outstanding. Cleanup may outlive the deadline.
     pub fn paste_until(&self, keys: Keys, deadline: Instant) -> io::Result<()> {
-        self.paste_until_with_keycode(keys, deadline, None)
+        self.paste_checked(keys, None, &|| Instant::now() < deadline)
     }
 
-    /// As for paste_until, optionally using GTK's hardware keycode for V
-    /// (evdev + 8) on the desktop portal. Other backends ignore it.
-    pub fn paste_until_with_keycode(
+    /// Check before each press and at batch boundaries. Returning false stops
+    /// further presses and allows cleanup. Only the portal uses the optional
+    /// GTK hardware keycode for V (evdev + 8, range 9..=775).
+    pub fn paste_checked(
         &self,
         keys: Keys,
-        deadline: Instant,
         v_keycode: Option<u32>,
+        proceed: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         // Reject stale work before taking or invalidating the live keyboard.
-        check_deadline(Some(deadline)).map_err(io::Error::other)?;
-        self.send(keys, Some(deadline), v_keycode)
-    }
-
-    fn send(
-        &self,
-        keys: Keys,
-        deadline: Option<Instant>,
-        v_keycode: Option<u32>,
-    ) -> io::Result<()> {
+        check(proceed).map_err(io::Error::other)?;
         match &self.0 {
-            Connection::Wayland(w) => w.paste(keys, deadline),
-            Connection::Portal(Some(s)) if !s.closed() => s.paste(keys, deadline, v_keycode),
+            Connection::Wayland(w) => w.paste(keys, proceed),
+            Connection::Portal(Some(s)) if !s.closed() => s.paste(keys, proceed, v_keycode),
             Connection::Portal(_) => Err("Automatic paste requires keyboard access".into()),
-            Connection::X11(x) => x.paste(keys, deadline),
+            Connection::X11(x) => x.paste(keys, proceed),
         }
         .map_err(io::Error::other)
     }

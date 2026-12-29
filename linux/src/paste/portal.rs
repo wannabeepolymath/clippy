@@ -9,7 +9,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
@@ -18,6 +18,7 @@ const RD: &str = "org.freedesktop.portal.RemoteDesktop";
 const DBUS: &str = "org.freedesktop.DBus";
 const KEYSYM: &str = "NotifyKeyboardKeysym";
 const KEYCODE: &str = "NotifyKeyboardKeycode";
+const TOKEN: &str = "paste-restore-token";
 const WAIT: Duration = Duration::from_secs(3);
 type Options = HashMap<String, Variant>;
 
@@ -73,6 +74,13 @@ pub(super) fn available() -> Result<()> {
         return Err("Keyboard unavailable".into());
     }
     Ok(())
+}
+
+pub(super) fn restore_token(directory: &Path) -> Option<String> {
+    // The portal rejects malformed UUIDs before it can show consent.
+    fs::read_to_string(directory.join(TOKEN))
+        .ok()
+        .filter(|t| !t.contains('\0') && glib::uuid_string_is_valid(t))
 }
 
 fn store(path: &Path, token: Option<&str>) -> io::Result<()> {
@@ -173,16 +181,13 @@ impl Session {
         if data.get("session_handle").and_then(Variant::str) != Some(s.handle.as_str()) {
             return Err("Unexpected portal session".into());
         }
-        let file = directory.join("paste-restore-token");
+        let file = directory.join(TOKEN);
         let mut select = Options::new();
         select.insert("handle_token".into(), "select".to_variant());
         select.insert("types".into(), 1u32.to_variant());
         select.insert("persist_mode".into(), 2u32.to_variant());
-        // xdg-desktop-portal rejects malformed UUIDs before it can show consent.
-        if let Ok(token) = fs::read_to_string(&file) {
-            if !token.contains('\0') && glib::uuid_string_is_valid(&token) {
-                select.insert("restore_token".into(), token.to_variant());
-            }
+        if let Some(token) = restore_token(directory) {
+            select.insert("restore_token".into(), token.to_variant());
         }
         s.request("SelectDevices", (&s.handle, select)).await?;
         let start = HashMap::from([("handle_token", "start".to_variant())]);
@@ -240,7 +245,7 @@ impl Session {
     pub(super) fn paste(
         &self,
         keys: Keys,
-        deadline: Option<Instant>,
+        proceed: &dyn Fn() -> bool,
         v_keycode: Option<u32>,
     ) -> Result<()> {
         let v = match v_keycode {
@@ -255,7 +260,7 @@ impl Session {
         };
         let mut attempted = 0;
         let mut result = chord.iter().try_for_each(|&key| {
-            super::check_deadline(deadline)?;
+            super::check(proceed)?;
             if self.closed() {
                 return Err("Portal session closed".into());
             }
@@ -284,6 +289,6 @@ impl Session {
         if self.closed() {
             return Err("Portal session closed".into());
         }
-        super::check_deadline(deadline)
+        super::check(proceed)
     }
 }

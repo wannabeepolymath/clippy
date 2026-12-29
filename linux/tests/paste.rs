@@ -210,10 +210,20 @@ fn focused_entry() {
     } else {
         (!portal).then_some(0) // XTEST and virtual keyboard ignore the hint.
     };
-    let paste = |keys| paster.paste_checked(keys, code, &|| true).unwrap();
+    let checks = std::cell::Cell::new(0);
+    let paste = |keys| {
+        paster
+            .paste_checked(keys, code, &|| {
+                checks.set(checks.get() + 1);
+                true
+            })
+            .unwrap()
+    };
     assert!(paster.paste_until(Keys::CtrlV, Instant::now()).is_err());
     paste(Keys::CtrlV);
+    assert!(checks.get() >= if portal { 4 } else { 5 });
     wait("Ctrl+V event", || saw(lower, Mods::CONTROL_MASK));
+    // With no Latin group, even physical Ctrl+V does not paste in GTK on KWin.
     if layout.as_deref() == Some("ru") && env::var("XDG_CURRENT_DESKTOP").unwrap() == "KDE" {
         wait("Control released", || {
             events
@@ -306,11 +316,14 @@ fn focused_entry() {
     assert!(other.wait().unwrap().success());
 
     entry.set_text("");
+    // Headless sway has no physical keyboard. Keep the seat alive when a
+    // cancelled batch drops its virtual keyboard, or GTK loses keyboard focus.
+    let _seat = wayland.then(|| Paster::connect().unwrap());
     // Withdraw once at each press or before the Wayland flush. The 100
     // subsequent pastes fence stray events and check the keyboard recovers.
     events.take();
     for stop in 3..=if wayland { 4 } else { 5 } {
-        let checks = std::cell::Cell::new(0);
+        checks.set(0);
         let proceed = || {
             checks.set(checks.get() + 1);
             checks.get() != stop
