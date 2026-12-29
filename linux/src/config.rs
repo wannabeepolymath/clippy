@@ -20,6 +20,7 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Linux {
+    pub show_tray_icon: bool,
     pub remove_formatting_by_default: bool,
     pub clear_system_clipboard: bool,
     pub thumbnail_height: u16,
@@ -32,6 +33,7 @@ pub struct Linux {
 impl Default for Linux {
     fn default() -> Self {
         Self {
+            show_tray_icon: true,
             remove_formatting_by_default: false,
             clear_system_clipboard: false,
             thumbnail_height: 56,
@@ -558,5 +560,6 @@ fn template_only_offers_supported_pin_placement() {
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
     assert!(text.contains("# size = 200"));
+    assert!(text.contains("# show_tray_icon = true"));
     assert!(text.contains("# pin_to = \"top\""));
 }

@@ -10,7 +10,7 @@ use gtk::{accessible::Property, gdk, glib, prelude::*, Orientation::*};
 use std::{cell::RefCell, rc::Rc};
 use strings::*;
 
-pub struct SettingsWindow(gtk::ApplicationWindow, gtk::Switch);
+pub struct SettingsWindow(gtk::ApplicationWindow, gtk::Switch, gtk::Switch);
 
 struct Editor {
     config: RefCell<Config>,
@@ -104,7 +104,7 @@ impl SettingsWindow {
         body.append(&stack);
         editor.general(&general, &initial, login_error);
         editor.history(&history, &initial);
-        let next = editor.privacy(&privacy, &initial);
+        let (pause, next) = editor.privacy(&privacy, &initial);
 
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(move |keys, key, _, _| {
@@ -152,12 +152,17 @@ impl SettingsWindow {
             glib::Propagation::Stop
         });
         window.add_controller(keys);
-        Self(window, next)
+        Self(window, pause, next)
+    }
+
+    /// A tray click is the same edit as toggling Pause recording here.
+    pub fn set_paused(&self, paused: bool) {
+        self.1.set_active(paused);
     }
 
     /// The engine consumed the one-copy pause. Persist it like a manual edit.
     pub fn resume_recording(&self) {
-        self.1.set_active(false);
+        self.2.set_active(false);
     }
 
     pub fn present(&self) {
@@ -285,6 +290,11 @@ impl Editor {
             |c, value| c.linux.remove_formatting_by_default = value,
         );
 
+        self.bind(
+            &toggle(&rows, SHOW_TRAY_ICON, "", initial.linux.show_tray_icon),
+            |c, value| c.linux.show_tray_icon = value,
+        );
+
         let rows = group(page, APPEARANCE);
         self.bind(
             &toggle(
@@ -387,7 +397,7 @@ impl Editor {
         }
     }
 
-    fn privacy(self: &Rc<Self>, page: &gtk::Box, initial: &Config) -> gtk::Switch {
+    fn privacy(self: &Rc<Self>, page: &gtk::Box, initial: &Config) -> (gtk::Switch, gtk::Switch) {
         let rows = group(page, RECORDING);
         let paused = initial.history.ignore_events;
         let once = paused && initial.history.ignore_only_next_event;
@@ -412,7 +422,7 @@ impl Editor {
             });
         }
         ignore::lists(page, self, &initial.history);
-        next
+        (pause, next)
     }
 }
 

@@ -543,6 +543,13 @@ fn no_bus_cannot_start_another_recorder_or_fake_quit() {
         run("kill", &["-TERM", &app.child.id().to_string()]);
         finish(&mut app.child);
         assert_eq!(s.history().unpinned()[0].number_of_copies, 1);
+        let log = fs::read_to_string(s.root.join("stderr")).unwrap();
+        assert_eq!(
+            log.lines()
+                .filter(|l| *l == "Clippy: tray icon unavailable")
+                .count(),
+            1
+        );
         let mut restarted = s.start(&["toggle"]);
         restarted.event("paint");
         s.invoke(&["quit"]);
@@ -1316,6 +1323,14 @@ fn pause_recording_takes_effect_immediately() {
         s.copy("keep");
         app.event("committed");
         assert_eq!(s.titles(), ["keep"]);
+
+        // The open switch must also reflect the menu: Space should resume.
+        click(bus, &name, 2).await;
+        app.event("applied");
+        assert!(paused(bus, &name).await);
+        s.key("space");
+        app.event("applied");
+        assert!(!paused(bus, &name).await);
     });
 }
 
@@ -1531,7 +1546,7 @@ fn tray_visibility_changes_live() {
 fn benchmark_tray_idle() {
     with_panel(async |s, bus, items| {
         let mut app = s.launch(
-            &mut Command::new("/target/release/clippy")
+            Command::new("/target/release/clippy")
                 .env("XDG_DATA_HOME", s.root.join("data"))
                 .env("XDG_CONFIG_HOME", s.root.join("config")),
         );
@@ -1545,8 +1560,11 @@ fn benchmark_tray_idle() {
                 "{label}: {} CPU ticks over 10s",
                 cpu_ticks(app.child.id()) - before
             );
-            own(bus, label == "no panel").await;
+            if label == "panel" {
+                own(bus, false).await;
+            }
         }
+        own(bus, true).await;
         click(bus, &name, 4).await;
         finish(&mut app.child);
     });

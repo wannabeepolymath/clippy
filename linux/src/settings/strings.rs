@@ -11,6 +11,7 @@ pub const MODES: [(SearchMode, &str); 4] = [
     (SearchMode::Regexp, "Regular expression"),
     (SearchMode::Mixed, "Mixed"),
 ];
+pub const SHOW_TRAY_ICON: &str = "Show tray icon";
 pub const FORMATTING: &str = "Remove formatting by default";
 pub const APPEARANCE: &str = "Appearance";
 pub const SYMBOLS: &str = "Show special symbols";

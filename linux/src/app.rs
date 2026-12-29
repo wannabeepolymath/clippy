@@ -2,6 +2,7 @@ use clippy::{
     clipboard::{Clipboard, Snapshot},
     paste::{Keys, Paster},
     settings::{config, Config, SettingsWindow},
+    tray::{Tray, TrayAction},
     ui::{Action, Popup, Preview, PreviewContent, Row, SelectMode},
 };
 use clippy_core::{without_formatting, Content, History, Item, Result};
@@ -32,6 +33,7 @@ pub struct App {
     generation: Arc<AtomicUsize>,
     config: RefCell<Config>,
     preferences: OnceCell<SettingsWindow>,
+    tray: RefCell<Option<Tray>>,
     paste: OnceCell<std::sync::mpsc::Sender<(usize, Instant, Keys)>>,
     preview: Cell<Option<i64>>,
     popup: Popup,
@@ -86,6 +88,7 @@ impl App {
                 generation,
                 config: config.into(),
                 preferences: OnceCell::new(),
+                tray: RefCell::default(),
                 paste: OnceCell::new(),
                 preview: Cell::default(),
                 popup,
@@ -100,6 +103,7 @@ impl App {
                 _resident_lock: lock,
             }
         });
+        app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
         app.configure();
         let weak = Rc::downgrade(&app);
         app.popup.on_preview_request(move |_, id| {
@@ -288,34 +292,7 @@ impl App {
             Action::Clear | Action::ClearAll => self.confirm_clear(action == Action::ClearAll),
             Action::Preferences => {
                 self.popup.hide();
-                let preferences = self.preferences.get_or_init(|| {
-                    let weak = Rc::downgrade(self);
-                    let (_, reason) = config::read_with_reason();
-                    SettingsWindow::new(
-                        &self.window.application().unwrap(),
-                        self.config.borrow().clone(),
-                        reason,
-                        move |config| {
-                            let Some(app) = weak.upgrade() else { return };
-                            let mut settings = config.history.clone();
-                            // An unrelated edit must not turn an unreadable size into 200.
-                            let mut history = app.history.borrow_mut();
-                            if settings.size == app.config.borrow().history.size {
-                                settings.size = history.settings().size;
-                            }
-                            if history.set_settings(settings).is_err() {
-                                eprintln!("Clippy: could not update clipboard history settings");
-                                return;
-                            }
-                            drop(history);
-                            app.config.replace(config.clone());
-                            app.configure();
-                            app.changed();
-                            mark("applied");
-                        },
-                    )
-                });
-                preferences.present();
+                self.preferences().present();
                 mark("preferences");
             }
             Action::About => {
@@ -341,8 +318,70 @@ impl App {
         Ok(())
     }
 
+    fn preferences(self: &Rc<Self>) -> &SettingsWindow {
+        self.preferences.get_or_init(|| {
+            let weak = Rc::downgrade(self);
+            let (_, reason) = config::read_with_reason();
+            SettingsWindow::new(
+                &self.window.application().unwrap(),
+                self.config.borrow().clone(),
+                reason,
+                move |config| {
+                    let Some(app) = weak.upgrade() else { return };
+                    let mut settings = config.history.clone();
+                    // An unrelated edit must not turn an unreadable size into 200.
+                    let mut history = app.history.borrow_mut();
+                    if settings.size == app.config.borrow().history.size {
+                        settings.size = history.settings().size;
+                    }
+                    if history.set_settings(settings).is_err() {
+                        eprintln!("Clippy: could not update clipboard history settings");
+                        return;
+                    }
+                    drop(history);
+                    let previous = app.config.replace(config.clone());
+                    if previous.linux.show_tray_icon != config.linux.show_tray_icon {
+                        app.set_tray_visible(config.linux.show_tray_icon);
+                    }
+                    app.configure();
+                    app.changed();
+                    mark("applied");
+                },
+            )
+        })
+    }
+
+    fn set_tray_visible(self: &Rc<Self>, visible: bool) {
+        if !visible {
+            self.tray.take();
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        match Tray::new(move |action| {
+            let Some(app) = weak.upgrade() else { return };
+            match action {
+                TrayAction::Toggle => app.show(true),
+                TrayAction::PauseChanged(paused) => app.preferences().set_paused(paused),
+                TrayAction::Preferences => {
+                    let _ = app.handle(Action::Preferences);
+                }
+                TrayAction::Quit => {
+                    let _ = app.handle(Action::Quit);
+                }
+            }
+        }) {
+            Ok(tray) => *self.tray.borrow_mut() = Some(tray),
+            Err(_) => eprintln!("Clippy: tray icon unavailable"),
+        }
+    }
+
     fn configure(&self) {
         let config = self.config.borrow();
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            // Match the persistent Pause recording switch. A one-copy pause
+            // leaves both it and the tray unchecked, even before consumption.
+            tray.set_paused(config.history.ignore_events && !config.history.ignore_only_next_event);
+        }
         self.popup.set_pins_position(config.history.pin_to);
         self.popup.set_preview_options(
             config.linux.preview_automatic,
