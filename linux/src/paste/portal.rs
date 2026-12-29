@@ -1,7 +1,7 @@
 use super::{Keys, Result};
 use gtk::{
     gio::{self, prelude::*, DBusCallFlags, DBusConnection},
-    glib::{self, variant::ObjectPath, Variant},
+    glib::{self, variant::ObjectPath, Variant, VariantTy},
 };
 use std::{
     collections::HashMap,
@@ -112,7 +112,7 @@ pub(super) struct Session {
     bus: DBusConnection,
     owner: String,
     handle: ObjectPath,
-    responses: async_channel::Receiver<(String, Variant)>,
+    responses: async_channel::Receiver<(String, Option<Variant>)>,
 }
 
 impl Session {
@@ -150,9 +150,7 @@ impl Session {
                         tx.close();
                     }
                     (Some("org.freedesktop.portal.Request"), Some("Response")) if portal => {
-                        if let Some(body) = msg.body() {
-                            let _ = tx.try_send((path.to_string(), body));
-                        }
+                        let _ = tx.try_send((path.to_string(), msg.body()));
                     }
                     _ => (),
                 }
@@ -223,9 +221,20 @@ impl Session {
         } else {
             glib::future_with_timeout(WAIT, response).await??
         };
+        // HashMap conversion assumes dictionary entries and can panic on other arrays.
         let (code, data) = body
-            .get::<(u32, Options)>()
+            .filter(Variant::is::<(u32, Options)>)
+            .and_then(|v| v.get::<(u32, Options)>())
             .ok_or("Invalid portal response")?;
+        for (key, ty) in [
+            ("session_handle", VariantTy::STRING),
+            ("devices", VariantTy::UINT32),
+            ("restore_token", VariantTy::STRING),
+        ] {
+            if data.get(key).is_some_and(|v| v.type_() != ty) {
+                return Err("Invalid portal response".into());
+            }
+        }
         if actual != path.as_str() || code != 0 {
             return Err("Remote desktop request cancelled or denied".into());
         }
