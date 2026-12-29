@@ -31,6 +31,9 @@ pub(super) struct X11 {
     pending: Vec<super::Choices<Atom>>,
     snapshot: Snapshot,
     timestamp: Timestamp,
+    selected: Instant,
+    observer: bool,
+    pub(super) privacy: super::Privacy,
 }
 
 struct Incoming {
@@ -119,7 +122,38 @@ impl X11 {
             pending: Vec::new(),
             snapshot: Snapshot::default(),
             timestamp: CURRENT_TIME,
+            selected: Instant::now(),
+            observer: false,
+            privacy: super::Privacy::default(),
         })
+    }
+
+    pub(super) fn observer() -> Option<Self> {
+        std::env::var_os("DISPLAY")?;
+        let mut x = Self::connect().ok()?;
+        x.observer = true;
+        Some(x)
+    }
+
+    pub(super) fn observe(observer: &mut Option<Self>, snapshot: &mut Snapshot) {
+        if observer.as_mut().is_some_and(|x| x.drain().is_err()) {
+            // Lose the pending classification, not the Wayland connection.
+            *observer = None;
+            snapshot.concealed |= !snapshot.from_clippy;
+            eprintln!("Clippy: lost X11 password hint monitoring");
+        }
+    }
+
+    pub(super) fn poll_fd(&self) -> PollFd<'_> {
+        PollFd::new(self.conn.stream(), PollFlags::IN)
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.read
+            .iter()
+            .map(|read| read.deadline)
+            .chain(self.privacy.recent.last().map(|(expiry, _)| *expiry))
+            .min()
     }
 
     fn set(&mut self, data: Offers) -> Result<()> {
@@ -189,6 +223,7 @@ impl X11 {
             }
             self.pending.pop();
         }
+        self.privacy.finish(Instant::now());
         Ok(())
     }
 
@@ -244,6 +279,9 @@ impl X11 {
                 .into_bytes();
         }
         if r.name == TARGETS {
+            if r.bytes.is_empty() || !r.bytes.len().is_multiple_of(4) {
+                return self.next();
+            }
             let targets = r.bytes.as_chunks::<4>().0;
             let lookup = |name: &str| {
                 let atom = self.atoms[name];
@@ -271,9 +309,29 @@ impl X11 {
             }
             let native = |s: &str| if s == TEXT[0] { variant } else { lookup(s) };
             self.pending = self.snapshot.select(native);
+            self.privacy.checking = self.snapshot.concealed && !self.snapshot.from_clippy;
+            if self.observer {
+                // The Wayland reader already handles the ordinary data.
+                self.pending.retain(|group| {
+                    self.privacy.checking
+                        && group.iter().any(|(s, _)| *s == HINT || TEXT.contains(s))
+                });
+            }
             self.pending.reverse();
         } else if self.snapshot.add(r.name, std::mem::take(&mut r.bytes)) {
             self.pending.pop();
+            if self.privacy.checking {
+                if !self.snapshot.concealed {
+                    self.privacy.checking = false;
+                } else if TEXT.contains(&r.name) {
+                    self.privacy.live = self.snapshot.fingerprint();
+                    self.privacy.checking = false;
+                }
+            }
+            if self.observer && !self.privacy.checking {
+                self.snapshot.contents.clear();
+                self.pending.clear();
+            }
         }
         self.next()
     }
@@ -403,6 +461,9 @@ impl X11 {
                     self.changes.advance();
                 }
                 self.cancel_read()?;
+                self.selected = Instant::now();
+                self.privacy.replace(self.selected);
+                self.privacy.checking = e.owner != NONE && e.owner != self.owner;
                 self.snapshot = Snapshot {
                     change: self.changes.current(),
                     from_clippy: e.owner == self.owner,
@@ -443,20 +504,30 @@ impl X11 {
         Ok(())
     }
 
+    fn drain(&mut self) -> Result<()> {
+        while let Some(event) = self.conn.poll_for_event_with_sequence()? {
+            self.event(event)?;
+        }
+        let now = Instant::now();
+        self.privacy.recent.retain(|(expiry, _)| *expiry > now);
+        if self.read.as_ref().is_some_and(|r| r.deadline <= now) {
+            self.next()?;
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
     pub(super) fn run(
         mut self,
         mut commands: Commands,
         callback: &mut dyn FnMut(Snapshot),
     ) -> Result<()> {
         loop {
-            while let Some(event) = self.conn.poll_for_event_with_sequence()? {
-                self.event(event)?;
-            }
+            self.drain()?;
             let now = Instant::now();
-            if self.read.as_ref().is_some_and(|r| r.deadline <= now) {
-                self.next()?;
-            }
             if self.read.is_none() && !self.snapshot.contents.is_empty() {
+                self.privacy
+                    .classify(&mut self.snapshot, self.selected, now);
                 callback(std::mem::take(&mut self.snapshot));
             }
             while let Some((&key, _)) = self.sends.iter().find(|(_, s)| s.deadline <= now) {
@@ -464,9 +535,8 @@ impl X11 {
             }
             self.conn.flush()?;
             let deadline = self
-                .read
-                .iter()
-                .map(|r| r.deadline)
+                .deadline()
+                .into_iter()
                 .chain(self.sends.values().map(|s| s.deadline))
                 .min();
             let mut fds = [
@@ -489,6 +559,85 @@ impl X11 {
 mod tests {
     use super::*;
     use crate::clipboard::offers;
+
+    #[test]
+    fn privacy_observer() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let mut x = X11::observer().unwrap();
+        for hint in [None, Some(b"public".as_slice()), Some(b"secret")] {
+            x.privacy.checking = true;
+            x.request(TARGETS, x.atoms[TARGETS])?;
+            let mut targets = vec![x.atoms["UTF8_STRING"], x.atoms["image/png"]];
+            if hint.is_some() {
+                targets.push(x.atoms[HINT]);
+            }
+            let r = x.read.as_ref().unwrap();
+            x.conn.change_property32(
+                PropMode::REPLACE,
+                r.window,
+                r.target,
+                AtomEnum::ATOM,
+                &targets,
+            )?;
+            x.receive()?;
+            if let Some(bytes) = hint {
+                let r = x.read.as_ref().unwrap();
+                assert_eq!(r.name, HINT);
+                x.conn
+                    .change_property8(PropMode::REPLACE, r.window, r.target, r.target, bytes)?;
+                x.receive()?;
+                if bytes == b"secret" {
+                    let r = x.read.as_ref().unwrap();
+                    assert_eq!(r.name, "UTF8_STRING");
+                    assert!(x.privacy.checking);
+                    x.conn.change_property8(
+                        PropMode::REPLACE,
+                        r.window,
+                        r.target,
+                        r.target,
+                        b"sample",
+                    )?;
+                    x.receive()?;
+                }
+            }
+            assert!(x.read.is_none() && !x.privacy.checking);
+            assert!(x.snapshot.contents.is_empty() && x.privacy.failed_until.is_none());
+            assert_eq!(x.privacy.live.is_some(), hint == Some(b"secret".as_slice()));
+        }
+        x.privacy.replace(Instant::now());
+        assert!(x.deadline().is_some());
+        x.privacy.checking = true;
+        x.request(TARGETS, x.atoms[TARGETS])?;
+        let r = x.read.as_ref().unwrap();
+        x.conn
+            .change_property32(PropMode::REPLACE, r.window, r.target, AtomEnum::ATOM, &[])?;
+        x.receive()?;
+        assert!(x.privacy.failed_until.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_observer_disconnect() -> Result<()> {
+        if !xvfb() {
+            return Ok(());
+        }
+        let (peer, _) = x11rb::connect(None)?;
+        for from_clippy in [false, true] {
+            let mut observer = X11::observer();
+            peer.kill_client(observer.as_ref().unwrap().owner)?
+                .check()?;
+            let mut s = Snapshot {
+                from_clippy,
+                ..Snapshot::default()
+            };
+            X11::observe(&mut observer, &mut s);
+            assert!(observer.is_none());
+            assert_eq!(s.concealed, !from_clippy);
+        }
+        Ok(())
+    }
 
     #[test]
     fn queued_owner_change_before_set() -> Result<()> {

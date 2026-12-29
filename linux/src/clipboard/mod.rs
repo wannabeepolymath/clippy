@@ -22,6 +22,8 @@ use std::{
 /// Deliberate ceiling per representation, including incremental transfers.
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+// Wayland selection dispatch preceded XFixes by up to 79 ms on KWin 6.3.
+const HOLD: Duration = Duration::from_millis(100);
 const MARKER: &str = "application/x-clippy-source";
 const HINT: &str = "x-kde-passwordManagerHint";
 const TEXT: &[&str] = &[
@@ -73,6 +75,15 @@ fn utf8_mime(name: &str) -> bool {
 }
 
 impl Snapshot {
+    fn fingerprint(&self) -> Option<blake3::Hash> {
+        let (_, bytes) = self
+            .contents
+            .iter()
+            .find(|(kind, _)| kind == "text/plain")?;
+        // X11 owners may include a C terminator that the bridge removes.
+        Some(blake3::hash(bytes.strip_suffix(&[0]).unwrap_or(bytes)))
+    }
+
     // Keep one successful variant per group. Treat an unreadable password
     // hint as private too, so an interrupted transfer cannot expose a secret.
     fn select<T>(&mut self, lookup: impl Fn(&str) -> Option<T>) -> Vec<Choices<T>> {
@@ -117,6 +128,49 @@ impl Snapshot {
         };
         self.contents.push((kind.to_owned(), bytes));
         true
+    }
+}
+
+// The live owner's fingerprint doesn't age out. Keep a small tail for
+// clipboard managers which immediately re-offer text after disconnection.
+#[derive(Default)]
+struct Privacy {
+    live: Option<blake3::Hash>,
+    recent: Vec<(Instant, blake3::Hash)>,
+    checking: bool,
+    failed_until: Option<Instant>,
+}
+
+impl Privacy {
+    fn replace(&mut self, now: Instant) {
+        if let Some(hash) = self.live.take() {
+            self.recent.insert(0, (now + Duration::from_secs(5), hash));
+            self.recent.truncate(16);
+        }
+        self.finish(now);
+    }
+
+    fn finish(&mut self, now: Instant) {
+        // Interrupted TARGETS or an unreadable private copy. Cover an offer
+        // already in flight as well as a replacement arriving just afterwards.
+        if std::mem::take(&mut self.checking) {
+            self.failed_until = Some(now + HOLD);
+        }
+    }
+
+    fn classify(&mut self, snapshot: &mut Snapshot, selected: Instant, now: Instant) {
+        self.recent.retain(|(expiry, _)| *expiry > now);
+        // Only recover missing hints. Respect an explicit public hint.
+        if snapshot.from_clippy || snapshot.concealed || snapshot.offered.iter().any(|s| s == HINT)
+        {
+            return;
+        }
+        snapshot.concealed = self.checking
+            || self.failed_until.is_some_and(|until| selected <= until)
+            || (self.live.is_some() || !self.recent.is_empty())
+                && snapshot.fingerprint().is_some_and(|hash| {
+                    self.live == Some(hash) || self.recent.iter().any(|(_, old)| *old == hash)
+                });
     }
 }
 
@@ -301,5 +355,61 @@ fn wait(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> io::Result<()> {
             Err(rustix::io::Errno::INTR) => continue,
             result => return result.map(|_| ()).map_err(Into::into),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_reoffers() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(60);
+        let mut original = Snapshot::default();
+        original.add("UTF8_STRING", b"sample\0".to_vec());
+        let mut p = Privacy {
+            live: original.fingerprint(),
+            ..Privacy::default()
+        };
+        let check = |p: &mut Privacy, now, bytes: &[u8]| {
+            let mut s = Snapshot::default();
+            s.add("text/plain", bytes.to_vec());
+            p.classify(&mut s, now, now);
+            s.concealed
+        };
+        assert!(check(&mut p, later, b"sample"));
+        assert!(!check(&mut p, later, b"different"));
+        assert!(!check(&mut p, later, b"sample\n"));
+        p.replace(later);
+        assert!(check(&mut p, later + TIMEOUT, b"sample"));
+        assert!(!check(&mut p, later + Duration::from_secs(5), b"sample"));
+        assert!(p.recent.is_empty());
+    }
+
+    #[test]
+    fn privacy_bound_and_explicit_hints() {
+        let now = Instant::now();
+        let mut p = Privacy::default();
+        for i in 0..17 {
+            p.live = Some(blake3::hash(&[i]));
+            p.replace(now);
+        }
+        assert_eq!(p.recent.len(), 16);
+        for (hint, concealed) in [("secret", true), ("public", false)] {
+            let mut s = Snapshot::default();
+            s.offered.push(HINT.into());
+            s.add(HINT, hint.as_bytes().to_vec());
+            s.add(TEXT[0], vec![16]);
+            p.classify(&mut s, now, now);
+            assert_eq!(s.concealed, concealed);
+        }
+        let mut own = Snapshot {
+            from_clippy: true,
+            ..Snapshot::default()
+        };
+        own.add(TEXT[0], vec![16]);
+        p.classify(&mut own, now, now);
+        assert!(!own.concealed);
     }
 }
