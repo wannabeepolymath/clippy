@@ -40,6 +40,7 @@ struct Fake {
     pending: bool,
     no_keyboard: bool,
     available: bool,
+    withdrawn: bool,
 }
 
 fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
@@ -69,6 +70,11 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                     f.keycode_calls.push(n);
                 }
                 match (f.fault, n) {
+                    ("withdraw" | "wanted", 1) => {
+                        thread::sleep(Duration::from_millis(85));
+                        f.withdrawn = f.fault == "withdraw";
+                        thread::sleep(Duration::from_millis(100));
+                    }
                     ("slow", 1) => thread::sleep(Duration::from_millis(600)),
                     ("closed" | "before V", 1) | ("closed at V", 2) => {
                         closed(&bus, sender.unwrap(), &f.session)
@@ -353,6 +359,19 @@ fn permission_and_paste() {
     let v = (118, 1);
     let up = |(key, _)| (key, 0);
     let take = || std::mem::take(&mut portal().keys);
+    for fault in ["wanted", "withdraw"] {
+        portal().fault = fault;
+        assert!(!portal().withdrawn);
+        let result = p.paste_until(Keys::CtrlV, Instant::now() + Duration::from_secs(1));
+        if fault == "withdraw" {
+            assert_eq!(take(), [ctrl, up(ctrl)]);
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
+        }
+    }
+    portal().fault = "";
     p.paste(Keys::CtrlV).unwrap();
     assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
     p.paste(Keys::CtrlShiftV).unwrap();
