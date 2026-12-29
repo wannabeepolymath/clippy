@@ -21,6 +21,7 @@ const XML: &str = r#"<node><interface name="org.freedesktop.portal.RemoteDesktop
   <method name="SelectDevices"><arg type="o"/><arg type="a{sv}"/><arg direction="out" type="o"/></method>
   <method name="Start"><arg type="o"/><arg type="s"/><arg type="a{sv}"/><arg direction="out" type="o"/></method>
   <method name="NotifyKeyboardKeysym"><arg type="o"/><arg type="a{sv}"/><arg type="i"/><arg type="u"/></method>
+  <method name="NotifyKeyboardKeycode"><arg type="o"/><arg type="a{sv}"/><arg type="i"/><arg type="u"/></method>
 </interface></node>"#;
 type Options = HashMap<String, Variant>;
 
@@ -30,6 +31,7 @@ struct Fake {
     fault: &'static str,
     client: String,
     keys: Vec<(i32, u32)>,
+    keycode_calls: Vec<usize>,
     session: String,
     grant: Option<&'static str>,
     restore: Option<String>,
@@ -40,6 +42,7 @@ struct Fake {
     available: bool,
     checks: usize,
     slow: bool,
+    withdrawn: bool,
 }
 
 fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
@@ -62,10 +65,18 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
             if method != "CreateSession" {
                 assert_eq!(args.child_value(0).str().unwrap(), f.session);
             }
-            if method == "NotifyKeyboardKeysym" {
+            if matches!(method, "NotifyKeyboardKeysym" | "NotifyKeyboardKeycode") {
                 f.keys.push((args.child_get(2), args.child_get(3)));
                 let n = f.keys.len();
+                if method == "NotifyKeyboardKeycode" {
+                    f.keycode_calls.push(n);
+                }
                 match (f.fault, n) {
+                    ("withdraw" | "wanted", 1) => {
+                        thread::sleep(Duration::from_millis(85));
+                        f.withdrawn = f.fault == "withdraw";
+                        thread::sleep(Duration::from_millis(100));
+                    }
                     ("slow", 1) => thread::sleep(Duration::from_millis(600)),
                     ("closed" | "before V", 1) | ("closed at V", 2) => {
                         closed(&bus, sender.unwrap(), &f.session)
@@ -147,6 +158,28 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
             {
                 return;
             }
+            match (method, f.fault) {
+                ("CreateSession", "path handle") => {
+                    let handle = ObjectPath::try_from(f.session.as_str()).unwrap();
+                    data.insert("session_handle".into(), handle.to_variant());
+                }
+                ("Start", "signed devices") => {
+                    data.insert("devices".into(), 1i32.to_variant());
+                }
+                ("Start", "boolean token") => {
+                    data.insert("restore_token".into(), true.to_variant());
+                }
+                ("Start", "path token") => {
+                    data.insert("restore_token".into(), path.to_variant());
+                }
+                _ => {}
+            }
+            let body = match (method, f.fault) {
+                ("Start", "array") => Some((code, vec!["bad"]).to_variant()),
+                ("Start", "trailing") => Some((code, data, true).to_variant()),
+                ("Start", "no body") => None,
+                _ => Some((code, data).to_variant()),
+            };
             bus.emit_signal(
                 sender,
                 if f.fault == "wrong path" {
@@ -156,7 +189,7 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                 },
                 "org.freedesktop.portal.Request",
                 "Response",
-                Some(&(code, data).to_variant()),
+                body.as_ref(),
             )
             .unwrap();
         })
@@ -309,6 +342,27 @@ fn permission_and_paste() {
     let first = "04fa1a52-0862-48f6-a612-63caeb5fa9e1";
     let next = "ef069193-6ae3-447a-9077-fd66b87fba33";
     portal().grant = Some(first);
+    for fault in [
+        "array",
+        "trailing",
+        "path handle",
+        "signed devices",
+        "boolean token",
+        "path token",
+        "no body",
+    ] {
+        portal().fault = fault;
+        let result = ctx.block_on(glib::future_with_timeout(
+            Duration::from_secs(2),
+            p.authorize(&dir),
+        ));
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "Invalid portal response", "{fault}");
+        assert!(p.needs_authorization());
+        assert!(portal().keys.is_empty());
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    }
+    portal().fault = "";
     portal().no_keyboard = true;
     assert!(ctx.block_on(p.authorize(&dir)).is_err());
     assert!(p.paste(Keys::CtrlV).is_err());
@@ -340,8 +394,19 @@ fn permission_and_paste() {
         assert_eq!(fs::read_to_string(file).unwrap().trim(), token);
         p
     };
-    fs::write(dir.join("paste-restore-token"), b"corrupt").unwrap();
+    let file = dir.join("paste-restore-token");
+    let before = portal().calls;
+    assert!(!Paster::saved_permission(&dir));
+    fs::create_dir(&file).unwrap(); // Reading fails even as root.
+    assert!(!Paster::saved_permission(&dir));
+    fs::remove_dir(&file).unwrap();
+    for invalid in ["", &format!("{first}\0"), "corrupt"] {
+        fs::write(&file, invalid).unwrap();
+        assert!(!Paster::saved_permission(&dir));
+    }
+    assert_eq!(portal().calls, before);
     drop(grant(first));
+    assert!(Paster::saved_permission(&dir));
     assert!(portal().restore.is_none());
     let p = grant(next);
     assert_eq!(portal().restore.as_deref(), Some(first));
@@ -350,10 +415,36 @@ fn permission_and_paste() {
     let v = (118, 1);
     let up = |(key, _)| (key, 0);
     let take = || std::mem::take(&mut portal().keys);
+    for fault in ["wanted", "withdraw"] {
+        portal().fault = fault;
+        assert!(!portal().withdrawn);
+        let result = p.paste_checked(Keys::CtrlV, None, &|| !portal().withdrawn);
+        if fault == "withdraw" {
+            assert_eq!(take(), [ctrl, up(ctrl)]);
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
+        }
+    }
+    portal().fault = "";
     p.paste(Keys::CtrlV).unwrap();
     assert_eq!(take(), [ctrl, v, up(v), up(ctrl)]);
     p.paste(Keys::CtrlShiftV).unwrap();
     assert_eq!(take(), [ctrl, shift, v, up(v), up(shift), up(ctrl)]);
+    assert!(portal().keycode_calls.is_empty());
+    let paste = |code| p.paste_checked(Keys::CtrlShiftV, Some(code), &|| true);
+    let before = portal().calls;
+    for code in [0, 8, 776, u32::MAX] {
+        assert!(paste(code).is_err());
+    }
+    assert_eq!(portal().calls, before);
+    for (code, evdev) in [(55, 47), (60, 52), (9, 1), (775, 767)] {
+        paste(code).unwrap();
+        let key = (evdev, 1);
+        assert_eq!(take(), [ctrl, shift, key, up(key), up(shift), up(ctrl)]);
+        assert_eq!(std::mem::take(&mut portal().keycode_calls), [3, 4]);
+    }
     let session = portal().session.clone();
     let client = portal().client.clone();
     let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT

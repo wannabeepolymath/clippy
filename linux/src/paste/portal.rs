@@ -1,7 +1,7 @@
 use super::{Keys, Result};
 use gtk::{
     gio::{self, prelude::*, DBusCallFlags, DBusConnection},
-    glib::{self, variant::ObjectPath, Variant},
+    glib::{self, variant::ObjectPath, Variant, VariantTy},
 };
 use std::{
     collections::HashMap,
@@ -9,13 +9,16 @@ use std::{
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
 const RD: &str = "org.freedesktop.portal.RemoteDesktop";
 const DBUS: &str = "org.freedesktop.DBus";
+const KEYSYM: &str = "NotifyKeyboardKeysym";
+const KEYCODE: &str = "NotifyKeyboardKeycode";
+const TOKEN: &str = "paste-restore-token";
 const WAIT: Duration = Duration::from_secs(3);
 type Options = HashMap<String, Variant>;
 
@@ -43,7 +46,7 @@ fn call(
     let reply = match method {
         "Get" => "(v)",
         "GetNameOwner" => "(s)",
-        "AddMatch" | "NotifyKeyboardKeysym" => "()",
+        "AddMatch" | KEYSYM | KEYCODE => "()",
         "CreateSession" | "SelectDevices" | "Start" => "(o)",
         _ => unreachable!(),
     };
@@ -71,6 +74,13 @@ pub(super) fn available() -> Result<()> {
         return Err("Keyboard unavailable".into());
     }
     Ok(())
+}
+
+pub(super) fn restore_token(directory: &Path) -> Option<String> {
+    // The portal rejects malformed UUIDs before it can show consent.
+    fs::read_to_string(directory.join(TOKEN))
+        .ok()
+        .filter(|t| !t.contains('\0') && glib::uuid_string_is_valid(t))
 }
 
 fn store(path: &Path, token: Option<&str>) -> io::Result<()> {
@@ -102,7 +112,7 @@ pub(super) struct Session {
     bus: DBusConnection,
     owner: String,
     handle: ObjectPath,
-    responses: async_channel::Receiver<(String, Variant)>,
+    responses: async_channel::Receiver<(String, Option<Variant>)>,
 }
 
 impl Session {
@@ -140,9 +150,7 @@ impl Session {
                         tx.close();
                     }
                     (Some("org.freedesktop.portal.Request"), Some("Response")) if portal => {
-                        if let Some(body) = msg.body() {
-                            let _ = tx.try_send((path.to_string(), body));
-                        }
+                        let _ = tx.try_send((path.to_string(), msg.body()));
                     }
                     _ => (),
                 }
@@ -171,16 +179,13 @@ impl Session {
         if data.get("session_handle").and_then(Variant::str) != Some(s.handle.as_str()) {
             return Err("Unexpected portal session".into());
         }
-        let file = directory.join("paste-restore-token");
+        let file = directory.join(TOKEN);
         let mut select = Options::new();
         select.insert("handle_token".into(), "select".to_variant());
         select.insert("types".into(), 1u32.to_variant());
         select.insert("persist_mode".into(), 2u32.to_variant());
-        // xdg-desktop-portal rejects malformed UUIDs before it can show consent.
-        if let Ok(token) = fs::read_to_string(&file) {
-            if !token.contains('\0') && glib::uuid_string_is_valid(&token) {
-                select.insert("restore_token".into(), token.to_variant());
-            }
+        if let Some(token) = restore_token(directory) {
+            select.insert("restore_token".into(), token.to_variant());
         }
         s.request("SelectDevices", (&s.handle, select)).await?;
         let start = HashMap::from([("handle_token", "start".to_variant())]);
@@ -197,7 +202,7 @@ impl Session {
             d.split(':')
                 .any(|n| matches!(n.to_ascii_lowercase().as_str(), "kde" | "plasma"))
         }) {
-            s.key(0, 0)?;
+            s.key((KEYSYM, 0), 0)?;
         }
         Ok(s)
     }
@@ -216,9 +221,20 @@ impl Session {
         } else {
             glib::future_with_timeout(WAIT, response).await??
         };
+        // HashMap conversion assumes dictionary entries and can panic on other arrays.
         let (code, data) = body
-            .get::<(u32, Options)>()
+            .filter(Variant::is::<(u32, Options)>)
+            .and_then(|v| v.get::<(u32, Options)>())
             .ok_or("Invalid portal response")?;
+        for (key, ty) in [
+            ("session_handle", VariantTy::STRING),
+            ("devices", VariantTy::UINT32),
+            ("restore_token", VariantTy::STRING),
+        ] {
+            if data.get(key).is_some_and(|v| v.type_() != ty) {
+                return Err("Invalid portal response".into());
+            }
+        }
         if actual != path.as_str() || code != 0 {
             return Err("Remote desktop request cancelled or denied".into());
         }
@@ -229,29 +245,39 @@ impl Session {
         self.bus.is_closed() || self.responses.is_closed()
     }
 
-    fn key(&self, sym: i32, state: u32) -> Result<()> {
-        let args = (&self.handle, Options::new(), sym, state);
-        call(&self.bus, &self.owner, RD, "NotifyKeyboardKeysym", args)?;
+    fn key(&self, (method, value): (&str, i32), state: u32) -> Result<()> {
+        let args = (&self.handle, Options::new(), value, state);
+        call(&self.bus, &self.owner, RD, method, args)?;
         Ok(())
     }
 
-    pub(super) fn paste(&self, keys: Keys, deadline: Option<Instant>) -> Result<()> {
-        // Lowercase v lets the compositor resolve the physical key on this layout.
-        let chord: &[i32] = match keys {
-            Keys::CtrlV => &[0xffe3, 118],
-            Keys::CtrlShiftV => &[0xffe3, 0xffe1, 118],
+    pub(super) fn paste(
+        &self,
+        keys: Keys,
+        proceed: &dyn Fn() -> bool,
+        v_keycode: Option<u32>,
+    ) -> Result<()> {
+        let v = match v_keycode {
+            None => (KEYSYM, 118),
+            // Linux evdev 1..=KEY_MAX, excluding KEY_RESERVED.
+            Some(code @ 9..=775) => (KEYCODE, code as i32 - 8),
+            Some(_) => return Err("Invalid hardware keycode for V".into()),
+        };
+        let chord: &[(&str, i32)] = match keys {
+            Keys::CtrlV => &[(KEYSYM, 0xffe3), v],
+            Keys::CtrlShiftV => &[(KEYSYM, 0xffe3), (KEYSYM, 0xffe1), v],
         };
         let mut attempted = 0;
         let mut result = chord.iter().try_for_each(|&key| {
-            super::check_deadline(deadline)?;
+            super::check(proceed)?;
             if self.closed() {
                 return Err("Portal session closed".into());
             }
             attempted += 1;
             // ponytail: The portal can reorder concurrent calls. Waiting for
-            // V-down's reply past the key repeat delay repeats the paste. A
-            // layout change before V-up can leave V down until the next chord
-            // or session end. ConnectToEIS can send both in one ordered frame.
+            // V-down's reply past the repeat delay repeats the paste. Only
+            // the keysym fallback can leave V down after a layout switch.
+            // ConnectToEIS can send both edges in one ordered frame.
             self.key(key, 1)
         });
         // A timed-out press may have taken effect. Attempt all releases even
@@ -272,6 +298,6 @@ impl Session {
         if self.closed() {
             return Err("Portal session closed".into());
         }
-        super::check_deadline(deadline)
+        super::check(proceed)
     }
 }
