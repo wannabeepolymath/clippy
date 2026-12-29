@@ -10,7 +10,7 @@ use gtk::{accessible::Property, gdk, glib, prelude::*, Orientation::*};
 use std::{cell::RefCell, rc::Rc};
 use strings::*;
 
-pub struct SettingsWindow(gtk::ApplicationWindow);
+pub struct SettingsWindow(gtk::ApplicationWindow, gtk::Switch);
 
 struct Editor {
     config: RefCell<Config>,
@@ -104,7 +104,7 @@ impl SettingsWindow {
         body.append(&stack);
         editor.general(&general, &initial, login_error);
         editor.history(&history, &initial);
-        editor.privacy(&privacy, &initial);
+        let next = editor.privacy(&privacy, &initial);
 
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed(move |keys, key, _, _| {
@@ -152,7 +152,12 @@ impl SettingsWindow {
             glib::Propagation::Stop
         });
         window.add_controller(keys);
-        Self(window)
+        Self(window, next)
+    }
+
+    /// The engine consumed the one-copy pause. Persist it like a manual edit.
+    pub fn resume_recording(&self) {
+        self.1.set_active(false);
     }
 
     pub fn present(&self) {
@@ -296,6 +301,33 @@ impl Editor {
         });
         row(&rows, HEIGHT, "", &height);
 
+        let rows = group(page, PASTE);
+        let settings = &initial.linux;
+        self.bind(
+            &toggle(&rows, PASTE_DEFAULT, "", settings.paste_by_default),
+            |c, value| c.linux.paste_by_default = value,
+        );
+        self.choice(
+            &rows,
+            PASTE_KEYS,
+            &[(false, "Ctrl+V"), (true, "Ctrl+Shift+V")],
+            settings.paste_with_shift,
+            |c, value| c.linux.paste_with_shift = value,
+        );
+
+        let rows = group(page, PREVIEW);
+        self.bind(
+            &toggle(&rows, AUTOMATIC, "", settings.preview_automatic),
+            |c, value| c.linux.preview_automatic = value,
+        );
+        let editor = self.clone();
+        let delay = spin(
+            settings.preview_delay_ms.into(),
+            u16::MAX.into(),
+            move |n| editor.change(|c| c.linux.preview_delay_ms = n as u16),
+        );
+        row(&rows, DELAY, "", &delay);
+
         let rows = group(page, SHORTCUT);
         let content = gtk::Box::new(Vertical, 8);
         content.add_css_class("preference");
@@ -328,6 +360,14 @@ impl Editor {
         self.choice(&rows, SORT, &ORDER, initial.history.sort_by, |c, value| {
             c.history.sort_by = value
         });
+        use clippy_core::PinTo;
+        self.choice(
+            &rows,
+            POSITION,
+            &[(PinTo::Top, "Top"), (PinTo::Bottom, "Bottom")],
+            initial.history.pin_to,
+            |c, value| c.history.pin_to = value,
+        );
         self.bind(
             &toggle(
                 &rows,
@@ -347,7 +387,7 @@ impl Editor {
         }
     }
 
-    fn privacy(self: &Rc<Self>, page: &gtk::Box, initial: &Config) {
+    fn privacy(self: &Rc<Self>, page: &gtk::Box, initial: &Config) -> gtk::Switch {
         let rows = group(page, RECORDING);
         let paused = initial.history.ignore_events;
         let once = paused && initial.history.ignore_only_next_event;
@@ -372,6 +412,7 @@ impl Editor {
             });
         }
         ignore::lists(page, self, &initial.history);
+        next
     }
 }
 

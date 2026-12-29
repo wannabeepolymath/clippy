@@ -23,6 +23,10 @@ pub struct Linux {
     pub remove_formatting_by_default: bool,
     pub clear_system_clipboard: bool,
     pub thumbnail_height: u16,
+    pub paste_by_default: bool,
+    pub paste_with_shift: bool,
+    pub preview_automatic: bool,
+    pub preview_delay_ms: u16,
 }
 
 impl Default for Linux {
@@ -31,6 +35,10 @@ impl Default for Linux {
             remove_formatting_by_default: false,
             clear_system_clipboard: false,
             thumbnail_height: 56,
+            paste_by_default: false,
+            paste_with_shift: false,
+            preview_automatic: true,
+            preview_delay_ms: 1500,
         }
     }
 }
@@ -83,7 +91,6 @@ pub fn read() -> Config {
 }
 
 /// Keep the editable defaults and a content-free reason for Preferences.
-#[allow(dead_code)]
 pub fn read_with_reason() -> (Config, Option<String>) {
     load().unwrap_or_else(|e| (Config::default(), Some(e.to_string())))
 }
@@ -169,8 +176,6 @@ fn load_from(file: &Path) -> Result<(Config, Option<String>)> {
     Ok((table.try_into()?, reason))
 }
 
-// The binary still compiles config separately until Preferences is wired up.
-#[allow(dead_code)]
 pub fn save(config: &Config) -> Result<()> {
     save_to(&path(), config)
 }
@@ -271,10 +276,7 @@ fn create_defaults(file: &Path) -> Result<()> {
         "# Uncomment settings to change them. Restart Clippy to apply changes."
     )?;
     for line in toml::to_string(&Config::default())?.lines() {
-        // Popup::set_rows always puts the pinned section first on Linux.
-        if !line.starts_with("pin_to =") {
-            writeln!(output, "# {line}")?;
-        }
+        writeln!(output, "# {line}")?;
     }
     Ok(())
 }

@@ -832,6 +832,7 @@ impl Session {
                 "xdotool",
                 &[
                     "search",
+                    "--sync",
                     "--onlyvisible",
                     "--name",
                     name,
@@ -997,19 +998,44 @@ fn bottom_pins_on_startup() {
 fn live_preferences_survive_restart() {
     desktop(|s| {
         pin_fixture(s);
+        fs::write(s.config(), "size = 2").unwrap();
         let mut app = s.start(&[]);
         s.popup(&app);
         s.key("ctrl+comma");
         app.event("preferences");
-        s.focus_target("Clippy Preferences");
-        for key in ["ctrl+Page_Down", "ctrl+a", "1", "Return"] {
-            s.key(key);
+        if s.wayland {
+            let start = Instant::now();
+            while !String::from_utf8_lossy(
+                &Command::new("swaymsg")
+                    .args(["-t", "get_tree"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .contains("Clippy Preferences")
+            {
+                assert!(start.elapsed() < TIMEOUT);
+                thread::sleep(Duration::from_millis(50));
+            }
         }
+        s.focus_target("Clippy Preferences");
+        s.key("ctrl+Page_Down");
+        // Let the stack finish moving focus to the sort dropdown.
+        thread::sleep(Duration::from_millis(400));
+        s.key(if s.wayland {
+            "shift+ISO_Left_Tab"
+        } else {
+            "shift+Tab"
+        });
+        s.key("Down");
         app.event("applied");
         assert_eq!(s.titles(), ["new"]);
-        for key in ["Tab", "Tab", "space", "Down", "Return"] {
+        for key in ["Tab", "Tab", "space"] {
             s.key(key);
         }
+        thread::sleep(Duration::from_millis(300));
+        s.key("Down");
+        s.enter();
         app.event("applied");
         s.key("Escape");
         check_bottom(s, &app);
@@ -1090,6 +1116,8 @@ fn text_and_image_previews() {
 
 fn benchmark_actions(s: &Session, app: &Resident) {
     let source = Clipboard::connect(|_| {}).unwrap();
+    s.copy(&"Release notes for this week. Check the next item.\n".repeat(40));
+    app.event("committed");
     for kind in ["text", "image"] {
         if kind == "image" {
             image_copy(&source, 4000, 3000);

@@ -1,18 +1,20 @@
-use crate::config::{self, Linux};
 use clippy::{
     clipboard::{Clipboard, Snapshot},
-    ui::{Action, Popup, Row, SelectMode},
+    paste::{Keys, Paster},
+    settings::{config, Config, SettingsWindow},
+    ui::{Action, Popup, Preview, PreviewContent, Row, SelectMode},
 };
 use clippy_core::{without_formatting, Content, History, Item, Result};
 use gtk::{gdk, gdk_pixbuf::PixbufLoader, gio, glib, prelude::*};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        LazyLock,
+        Arc, LazyLock,
     },
+    time::Duration,
 };
 
 // The headless benchmark uses the same monotonic clock as GLib. No clip data.
@@ -25,13 +27,19 @@ fn mark(event: &str) {
 }
 
 pub struct App {
-    history: RefCell<History>,
-    clipboard: Clipboard,
-    settings: Linux,
+    history: (
+        async_channel::Sender<History>,
+        async_channel::Receiver<History>,
+    ),
+    clipboard: Arc<Clipboard>,
+    config: RefCell<Config>,
+    preferences: OnceCell<SettingsWindow>,
+    paste: OnceCell<std::sync::mpsc::Sender<Keys>>,
+    preview: Cell<Option<i64>>,
     popup: Popup,
     query: RefCell<String>,
     stale: Cell<bool>,
-    thumbnails: async_channel::Sender<i64>,
+    images: async_channel::Sender<(i64, bool)>,
     window: gtk::Window,
     _resident_lock: std::fs::File,
 }
@@ -44,8 +52,16 @@ impl App {
         lock.try_lock().map_err(|e| {
             format!("Cannot contact the resident over D-Bus or lock its data directory: {e}")
         })?;
-        let config = config::read();
-        let history = History::open(&database, config.history)?;
+        let mut config = config::read();
+        let history = async_channel::bounded(1);
+        history
+            .0
+            .try_send(History::open(&database, config.history.clone())?)
+            .unwrap();
+        // The no-eviction limit on a failed read is only for the engine.
+        if config.history.size == usize::MAX {
+            config.history.size = Config::default().history.size;
+        }
         const MAX_PENDING_COPIES: usize = 4;
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
         let (tx, snapshots) = async_channel::bounded(MAX_PENDING_COPIES);
@@ -55,30 +71,49 @@ impl App {
             }
         })?;
         mark("ready");
-        let (thumbnails, requests) = async_channel::unbounded();
+        let (images, requests) = async_channel::unbounded();
         let app = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
             let weak = weak.clone();
             let popup = Popup::new(application, move |action| {
                 if let Some(app) = weak.upgrade() {
-                    if let Err(e) = app.handle(action) {
-                        eprintln!("Clippy: {e}");
+                    if action == Action::Closed {
+                        app.preview.set(None);
+                        mark("closed");
+                        return;
                     }
+                    glib::spawn_future_local(async move {
+                        if app.handle(action).await.is_err() {
+                            eprintln!("Clippy: could not perform clipboard action");
+                        }
+                    });
                 }
             });
             Self {
-                history: history.into(),
-                clipboard,
-                settings: config.linux,
+                history,
+                clipboard: Arc::new(clipboard),
+                config: config.into(),
+                preferences: OnceCell::new(),
+                paste: OnceCell::new(),
+                preview: Cell::default(),
                 popup,
                 query: RefCell::default(),
                 stale: Cell::new(true),
-                thumbnails,
+                images,
                 window: application
                     .windows()
                     .into_iter()
                     .find(|w| w.is::<gtk::ApplicationWindow>())
                     .expect("popup window"),
                 _resident_lock: lock,
+            }
+        });
+        app.configure();
+        let weak = Rc::downgrade(&app);
+        app.popup.on_preview_request(move |_, id| {
+            if let Some(app) = weak.upgrade() {
+                mark("preview-request");
+                app.preview.set(Some(id));
+                let _ = app.images.try_send((id, true));
             }
         });
         let weak = Rc::downgrade(&app);
@@ -88,44 +123,74 @@ impl App {
                 let batch = std::iter::once(snapshot)
                     .chain(std::iter::from_fn(|| snapshots.try_recv().ok()));
                 for copy in batch.take(MAX_PENDING_COPIES) {
-                    if let Err(e) = app.record(copy) {
-                        eprintln!("Clippy: cannot save clipboard entry: {e}");
+                    if app.record(copy).await.is_err() {
+                        eprintln!("Clippy: cannot save clipboard entry");
+                    }
+                    let lost = DROPPED.swap(0, Ordering::Relaxed);
+                    if lost > 0 {
+                        eprintln!("Clippy: dropped {lost} clipboard changes while busy");
                     }
                 }
                 // Even a rejected copy may have evicted a newly unpinned entry.
-                app.changed();
-                let lost = DROPPED.swap(0, Ordering::Relaxed);
-                if lost > 0 {
-                    eprintln!("Clippy: dropped {lost} clipboard changes while busy");
-                }
+                app.changed().await;
                 if !snapshots.is_empty() {
                     drop(app);
                     glib::timeout_future(std::time::Duration::ZERO).await;
                 }
             }
         });
-        app.load_thumbnails(requests);
+        app.load_images(requests);
         Ok(app)
     }
 
-    fn record(&self, snapshot: Snapshot) -> Result<()> {
+    // Hand the single connection to a worker. Other operations await its
+    // return without blocking GTK, including while a large blob is being read.
+    async fn db<T: Send + 'static>(&self, f: impl FnOnce(&mut History) -> T + Send + 'static) -> T {
+        let mut history = self.history.1.recv().await.unwrap();
+        let (history, result) = gio::spawn_blocking(move || {
+            let result = f(&mut history);
+            (history, result)
+        })
+        .await
+        .unwrap();
+        self.history.0.try_send(history).unwrap();
+        result
+    }
+
+    async fn record(&self, snapshot: Snapshot) -> Result<()> {
         // Include our own writes so selecting an old entry moves it to the top.
         let contents = snapshot
             .contents
             .into_iter()
             .map(|(kind, data)| Content { kind, data })
             .collect();
-        let added = self
-            .history
-            .borrow_mut()
-            .add(contents, None, glib::real_time() / 1000)?;
-        if added.is_some() {
+        let (added, resumed) = self
+            .db(move |history| {
+                let once = history.settings().ignore_only_next_event;
+                let added = history.add(contents, None, glib::real_time() / 1000);
+                (added, once && !history.settings().ignore_only_next_event)
+            })
+            .await;
+        if resumed {
+            if let Some(window) = self.preferences.get() {
+                window.resume_recording();
+            } else {
+                let mut config = self.config.borrow_mut();
+                config.history.ignore_events = false;
+                config.history.ignore_only_next_event = false;
+                config::save(&config)?;
+            }
+        }
+        if let Some(id) = added? {
             mark("committed");
+            if self.preview.get() == Some(id) {
+                self.images.try_send((id, true))?;
+            }
         }
         Ok(())
     }
 
-    pub fn show(&self, toggle: bool) {
+    pub async fn show(&self, toggle: bool) {
         // GtkAlertDialog owns the modal surface until its response arrives.
         if let Some(dialog) = gtk::Window::list_toplevels()
             .into_iter()
@@ -143,10 +208,14 @@ impl App {
             return;
         }
         if !self.query.take().is_empty() || self.stale.get() {
-            self.refresh();
+            self.refresh().await;
         }
         self.popup.show();
         mark("present");
+        self.after_paint("paint");
+    }
+
+    fn after_paint(&self, event: &'static str) {
         if *TIMING {
             if let Some(clock) = self.window.frame_clock() {
                 let handler = Rc::new(Cell::new(None));
@@ -154,7 +223,7 @@ impl App {
                     #[strong]
                     handler,
                     move |clock| {
-                        mark("paint");
+                        mark(event);
                         if let Some(id) = handler.take() {
                             clock.disconnect(id);
                         }
@@ -165,60 +234,105 @@ impl App {
         }
     }
 
-    fn changed(&self) {
+    async fn changed(&self) {
         if self.popup.is_visible() {
-            self.refresh();
+            self.refresh().await;
         } else {
             self.stale.set(true);
         }
     }
 
-    fn refresh(&self) {
-        let history = self.history.borrow();
-        let query = self.query.borrow();
-        let (pins, clips) = rows(&history, &query);
+    async fn refresh(&self) {
+        let query = self.query.borrow().clone();
+        let (pins, clips) = self.db(move |history| rows(history, &query)).await;
         self.popup.set_rows(pins, clips);
         self.stale.set(false);
         mark("rows");
     }
 
-    fn handle(self: &Rc<Self>, action: Action) -> Result<()> {
+    async fn handle(self: &Rc<Self>, action: Action) -> Result<()> {
         match action {
             Action::Query(query) => {
                 if query != *self.query.borrow() {
                     mark("query");
                     self.query.replace(query);
-                    self.refresh();
+                    self.refresh().await;
                 }
             }
             Action::Select { id, mode } => {
-                let mut contents = self.history.borrow().contents(id)?;
-                if contents.is_empty() {
-                    self.refresh();
+                let settings = self.config.borrow().linux.clone();
+                let paste = matches!(mode, SelectMode::Paste | SelectMode::PasteWithoutFormatting)
+                    || (mode == SelectMode::Default && settings.paste_by_default);
+                if paste {
+                    mark("paste-request");
+                }
+                let clipboard = self.clipboard.clone();
+                let copied = self
+                    .db(move |history| -> Result<bool> {
+                        let mut contents = history.contents(id)?;
+                        if contents.is_empty() {
+                            return Ok(false);
+                        }
+                        if settings.remove_formatting_by_default
+                            || mode == SelectMode::PasteWithoutFormatting
+                        {
+                            contents = without_formatting(contents);
+                        }
+                        clipboard.set(contents.into_iter().map(|c| (c.kind, c.data)).collect())?;
+                        Ok(true)
+                    })
+                    .await?;
+                if !copied {
+                    self.refresh().await;
                     return Ok(());
                 }
-                if self.settings.remove_formatting_by_default
-                    || mode == SelectMode::PasteWithoutFormatting
-                {
-                    contents = without_formatting(contents);
-                }
-                // Paste modes copy for now. Synthesizing a paste keystroke comes later.
-                self.clipboard
-                    .set(contents.into_iter().map(|c| (c.kind, c.data)).collect())?;
                 self.popup.hide();
+                if paste {
+                    self.paste(if settings.paste_with_shift {
+                        Keys::CtrlShiftV
+                    } else {
+                        Keys::CtrlV
+                    });
+                }
             }
             Action::Delete(id) => {
-                self.history.borrow_mut().delete(id)?;
-                self.refresh();
+                self.db(move |h| h.delete(id)).await?;
+                self.refresh().await;
             }
             Action::TogglePin(id) => {
-                self.history.borrow_mut().toggle_pin(id)?;
-                self.refresh();
+                self.db(move |h| h.toggle_pin(id)).await?;
+                self.refresh().await;
             }
             Action::Clear | Action::ClearAll => self.confirm_clear(action == Action::ClearAll),
             Action::Preferences => {
                 self.popup.hide();
-                config::edit()?;
+                let preferences = self.preferences.get_or_init(|| {
+                    let weak = Rc::downgrade(self);
+                    let (_, reason) = config::read_with_reason();
+                    SettingsWindow::new(
+                        &self.window.application().unwrap(),
+                        self.config.borrow().clone(),
+                        reason,
+                        move |config| {
+                            if let Some(app) = weak.upgrade() {
+                                app.config.replace(config.clone());
+                                app.configure();
+                                let settings = config.history.clone();
+                                glib::spawn_future_local(async move {
+                                    if app.db(move |h| h.set_settings(settings)).await.is_err() {
+                                        eprintln!(
+                                            "Clippy: could not update clipboard history settings"
+                                        );
+                                    }
+                                    app.changed().await;
+                                    mark("applied");
+                                });
+                            }
+                        },
+                    )
+                });
+                preferences.present();
+                mark("preferences");
             }
             Action::About => {
                 self.popup.hide();
@@ -234,10 +348,47 @@ impl App {
                     app.quit();
                 }
             }
-            Action::Closed => mark("closed"),
-            Action::NeedThumbnail(id) => self.thumbnails.try_send(id)?,
+            Action::Closed => unreachable!(),
+            Action::NeedThumbnail(id) => self.images.try_send((id, false))?,
         }
         Ok(())
+    }
+
+    fn configure(&self) {
+        let config = self.config.borrow();
+        self.popup.set_pins_position(config.history.pin_to);
+        self.popup.set_preview_options(
+            config.linux.preview_automatic,
+            Duration::from_millis(config.linux.preview_delay_ms.into()),
+        );
+    }
+
+    fn paste(&self, keys: Keys) {
+        // Let the compositor restore keyboard focus to the previous window.
+        const FOCUS_DELAY: Duration = Duration::from_millis(80);
+        let sender = self
+            .paste
+            .get_or_init(|| {
+                let (sender, requests) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let Ok(paster) = Paster::connect() else {
+                        eprintln!("Clippy: Automatic paste unavailable. Paste manually instead.");
+                        return;
+                    };
+                    for keys in requests {
+                        if paster.paste(keys).is_ok() {
+                            mark("pasted");
+                        } else {
+                            eprintln!("Clippy: could not send paste shortcut");
+                        }
+                    }
+                });
+                sender
+            })
+            .clone();
+        glib::timeout_add_local_once(FOCUS_DELAY, move || {
+            let _ = sender.send(keys);
+        });
     }
 
     fn confirm_clear(self: &Rc<Self>, all: bool) {
@@ -258,93 +409,163 @@ impl App {
         let weak = Rc::downgrade(self);
         dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |result| {
             if let (Ok(1), Some(app)) = (result, weak.upgrade()) {
-                if let Err(e) = app.clear(all) {
-                    eprintln!("Clippy: cannot clear history: {e}");
-                }
+                glib::spawn_future_local(async move {
+                    if app.clear(all).await.is_err() {
+                        eprintln!("Clippy: cannot clear history");
+                    }
+                });
             }
         });
     }
 
-    fn clear(&self, all: bool) -> Result<()> {
-        if all {
-            self.history.borrow_mut().clear_all()?;
-        } else {
-            self.history.borrow_mut().clear()?;
-        }
-        self.changed();
-        if self.settings.clear_system_clipboard {
-            self.clipboard.clear()?;
-        }
+    async fn clear(&self, all: bool) -> Result<()> {
+        let clipboard = self.clipboard.clone();
+        let clear = self.config.borrow().linux.clear_system_clipboard;
+        self.db(move |h| -> Result<()> {
+            if all {
+                h.clear_all()?;
+            } else {
+                h.clear()?;
+            }
+            if clear {
+                clipboard.clear()?;
+            }
+            Ok(())
+        })
+        .await?;
+        self.changed().await;
         Ok(())
     }
 
-    fn load_thumbnails(self: &Rc<Self>, requests: async_channel::Receiver<i64>) {
+    fn load_images(self: &Rc<Self>, requests: async_channel::Receiver<(i64, bool)>) {
         let weak = Rc::downgrade(self);
-        let height = i32::from(self.settings.thumbnail_height.clamp(1, 512));
-        // Queue only IDs. At most one full-sized image is waiting on the decoder.
+        // Queue IDs only. Previews and thumbnails share one serial decoder.
         glib::spawn_future_local(async move {
-            let mut cache = VecDeque::<(i64, gdk::Texture)>::new();
-            while let Ok(id) = requests.recv().await {
+            let mut cache = VecDeque::<((i64, i32), gdk::Texture)>::new();
+            while let Ok((id, preview)) = requests.recv().await {
                 let Some(app) = weak.upgrade() else { break };
-                if let Some((_, texture)) = cache.iter().find(|(key, _)| *key == id) {
+                if !app.popup.is_visible() || (preview && app.preview.get() != Some(id)) {
+                    continue;
+                }
+                let height = if preview {
+                    1024
+                } else {
+                    i32::from(app.config.borrow().linux.thumbnail_height.clamp(1, 512))
+                };
+                if let Some((_, texture)) = cache.iter().find(|(key, _)| *key == (id, height)) {
                     app.popup.set_thumbnail(id, texture);
                     continue;
                 }
-                let contents = app.history.borrow().contents(id);
-                drop(app);
-                let Ok(contents) = contents else { continue };
-                let Some(image) = contents.into_iter().find(|c| c.kind.starts_with("image/"))
-                else {
-                    continue;
-                };
-                let Ok(Some((w, h, format, bytes, stride))) = gio::spawn_blocking(move || {
-                    // A full RGBA source at this limit costs 32 MiB transiently.
-                    const MAX_SOURCE_PIXELS: i64 = 8 * 1024 * 1024;
-                    let loader = PixbufLoader::new();
-                    let allowed = Rc::new(Cell::new(false));
-                    let accept = allowed.clone();
-                    loader.connect_size_prepared(move |loader, w, h| {
-                        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_SOURCE_PIXELS {
-                            loader.set_size(0, 0);
-                            return;
-                        }
-                        accept.set(true);
-                        let ratio = f64::from(height) / f64::from(w.max(h));
-                        let scale = |n: i32| ((f64::from(n) * ratio).round() as i32).max(1);
-                        loader.set_size(scale(w), scale(h));
-                    });
-                    let written = loader.write(&image.data);
-                    written.and(loader.close()).ok()?;
-                    if !allowed.get() {
-                        return None;
-                    }
-                    let pixels = loader.pixbuf()?;
-                    let format = if pixels.has_alpha() {
-                        gdk::MemoryFormat::R8g8b8a8
+                let (item, data) = app
+                    .db(move |history| {
+                        let item = if preview {
+                            history
+                                .pinned()
+                                .iter()
+                                .chain(history.unpinned())
+                                .find(|i| i.id == id)
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        (item, history.contents(id).unwrap_or_default())
+                    })
+                    .await;
+                let content =
+                    if let Some(image) = data.iter().position(|c| c.kind.starts_with("image/")) {
+                        decode(data.into_iter().nth(image).unwrap(), height)
+                            .await
+                            .map(PreviewContent::Image)
                     } else {
-                        gdk::MemoryFormat::R8g8b8
+                        data.into_iter()
+                            .find(|c| {
+                                matches!(c.kind.as_str(), clippy_core::TEXT | clippy_core::URI_LIST)
+                            })
+                            .and_then(|c| String::from_utf8(c.data).ok())
+                            .map(PreviewContent::Text)
                     };
-                    Some((
-                        pixels.width(),
-                        pixels.height(),
-                        format,
-                        pixels.read_pixel_bytes(),
-                        pixels.rowstride() as usize,
-                    ))
-                })
-                .await
-                else {
-                    continue;
-                };
-                let Some(app) = weak.upgrade() else { break };
-                let texture = gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast();
-                app.popup.set_thumbnail(id, &texture);
-                mark("thumbnail");
-                cache.push_front((id, texture));
-                cache.truncate(32);
+                if preview {
+                    if app.preview.get() != Some(id) {
+                        continue;
+                    }
+                    let content = match content {
+                        Some(text @ PreviewContent::Text(_)) => {
+                            mark("preview-text");
+                            text
+                        }
+                        Some(image @ PreviewContent::Image(_)) => {
+                            mark("preview-image");
+                            image
+                        }
+                        None => unavailable_preview(),
+                    };
+                    app.popup.set_preview(
+                        id,
+                        Preview {
+                            content,
+                            application: item.as_ref().and_then(|i| i.application.clone()),
+                            first_copied_at: item.as_ref().map_or(i64::MAX, |i| i.first_copied_at),
+                            last_copied_at: item.as_ref().map_or(i64::MAX, |i| i.last_copied_at),
+                            number_of_copies: item.map_or(0, |i| i.number_of_copies),
+                        },
+                    );
+                    app.after_paint("preview-painted");
+                } else if let Some(PreviewContent::Image(texture)) = content {
+                    app.popup.set_thumbnail(id, &texture);
+                    mark("thumbnail");
+                    cache.push_front(((id, height), texture));
+                    cache.truncate(32);
+                }
             }
         });
     }
+}
+
+// Replace this fallback with the dedicated unavailable case when the pane supports it.
+fn unavailable_preview() -> PreviewContent {
+    mark("preview-unavailable");
+    PreviewContent::Text("Preview unavailable".into())
+}
+
+async fn decode(image: Content, height: i32) -> Option<gdk::Texture> {
+    let (w, h, format, bytes, stride) = gio::spawn_blocking(move || {
+        // About 96 MiB of transient RGBA at the limit, one decode at a time.
+        const MAX_SOURCE_PIXELS: i64 = 24_000_000;
+        let loader = PixbufLoader::new();
+        let allowed = Rc::new(Cell::new(false));
+        let accept = allowed.clone();
+        loader.connect_size_prepared(move |loader, w, h| {
+            if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_SOURCE_PIXELS {
+                loader.set_size(0, 0);
+                return;
+            }
+            accept.set(true);
+            let ratio = f64::from(height) / f64::from(w.max(h));
+            let scale = |n: i32| ((f64::from(n) * ratio).round() as i32).max(1);
+            loader.set_size(scale(w), scale(h));
+        });
+        let written = loader.write(&image.data);
+        written.and(loader.close()).ok()?;
+        if !allowed.get() {
+            return None;
+        }
+        let pixels = loader.pixbuf()?;
+        let format = if pixels.has_alpha() {
+            gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gdk::MemoryFormat::R8g8b8
+        };
+        Some((
+            pixels.width(),
+            pixels.height(),
+            format,
+            pixels.read_pixel_bytes(),
+            pixels.rowstride() as usize,
+        ))
+    })
+    .await
+    .ok()??;
+    Some(gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast())
 }
 
 fn rows(history: &History, query: &str) -> (Vec<Row>, Vec<Row>) {

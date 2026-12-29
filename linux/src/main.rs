@@ -1,5 +1,4 @@
 mod app;
-mod config;
 
 use app::App;
 use gtk::{gio, glib, prelude::*};
@@ -51,7 +50,9 @@ fn run() -> glib::ExitCode {
         match resident.get_or_init(|| App::start(application)) {
             Ok(app) => {
                 if action == Some("toggle") || command.is_remote() {
-                    app.show(action == Some("toggle"));
+                    let app = app.clone();
+                    let toggle = action == Some("toggle");
+                    glib::spawn_future_local(async move { app.show(toggle).await });
                 }
             }
             Err(e) => {
