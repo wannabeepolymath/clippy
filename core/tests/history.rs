@@ -771,7 +771,8 @@ fn ignore_final_terminator() -> Result<()> {
             .add(vec![plain(&format!("OTP: 123456{end}"))], None, 1)?
             .is_none());
     }
-    for valid in ["OTP: 123456\ncontinued", "OTP: 123456\n\n", "code: 123"] {
+    assert!(h.add(vec![plain("code: 123")], None, 1)?.is_none());
+    for valid in ["OTP: 123456\ncontinued", "OTP: 123456\n\n", "code: pending"] {
         add(&mut h, valid, 2);
     }
     Ok(())
@@ -837,7 +838,7 @@ fn pathological_grapheme_has_a_byte_ceiling() -> Result<()> {
 
 #[test]
 fn unsupported_ignore_has_diagnostic() {
-    let bad = r"(?<=OTP: )\d{6}";
+    let bad = "(";
     let s = Settings {
         ignore_regexp: vec![bad.into(), r"^OTP: \d{6}$".into()],
         ..Settings::default()
@@ -845,7 +846,7 @@ fn unsupported_ignore_has_diagnostic() {
     let errors = s.invalid_ignore_patterns();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].0, bad);
-    assert!(!errors[0].1.is_empty());
+    assert!(errors[0].1.ends_with("unclosed group"));
 }
 
 #[test]
@@ -943,6 +944,111 @@ fn blank_ignore_patterns_do_not_disable_recording() -> Result<()> {
             .add(vec![plain(&format!("hello{blank}world"))], None, 1)?
             .is_some());
         assert!(h.add(vec![plain("secret code")], None, 2)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn advanced_ignore_rules_filter_only_matching_copies() -> Result<()> {
+    let settings = Settings {
+        ignore_regexp: vec![
+            r"^ref (?=\d)".into(),
+            r"^(\w+):\1$".into(),
+            "^draft$".into(),
+        ],
+        ..Settings::default()
+    };
+    assert!(settings.invalid_ignore_patterns().is_empty());
+    let mut h = History::in_memory(settings)?;
+    for clip in [
+        plain("ref 1\0"),
+        part(HTML, "<b>ref 3</b>"),
+        plain("abc:abc\r\n"),
+        plain("draft"),
+    ] {
+        assert!(h.add(vec![clip], None, 1)?.is_none());
+    }
+    for allowed in ["ref pending", "abc:def", "draft 2"] {
+        add(&mut h, allowed, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn ignore_backtrack_limit_suppresses_the_whole_copy() -> Result<()> {
+    let mut h = History::in_memory(Settings {
+        ignore_regexp: vec![r"^(a|aa)+(?=b)".into()],
+        ..Settings::default()
+    })?;
+    let clip = plain(&format!("{}{}", "a".repeat(24), "x".repeat(100_000)));
+    assert!(h
+        .add(vec![clip, part(RTF, r"{\rtf1 note}")], None, 1)?
+        .is_none());
+    assert!(h.unpinned().is_empty());
+    add(&mut h, "aaaa pending", 2);
+    Ok(())
+}
+
+#[test]
+fn rtf_title_decodes_visible_text_and_preserves_formats() -> Result<()> {
+    let mut h = memory();
+    let rtf = part(
+        RTF,
+        concat!(
+            r"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\colortbl;}{\stylesheet hidden}",
+            r"{\info{\author Writer}}{\pict 1234}{\*\unknown ignored}",
+            r"{\b Caf\'e9}\tab \'80\par{\uc2\u233\'65?}\line\u-10179?\u-8704? \{ok\}\\}"
+        ),
+    );
+    let id = h.add(vec![rtf.clone()], None, 1)?.unwrap();
+    assert!(h.unpinned()[0].title == "Café⇥€⏎é⏎😀 {ok}\\");
+    assert_eq!(hits(&h, "Café"), [id]);
+    assert!(h.contents(id)? == [rtf.clone()]);
+    h.add(vec![part(RTF, r"{\rtf1{\fonttbl{\f0 Arial;}}}")], None, 2)?;
+    assert!(h.unpinned()[0].title.is_empty());
+    h.add(vec![rtf.clone(), part(HTML, "<b>HTML</b>")], None, 3)?;
+    assert!(h.unpinned()[0].title == "HTML");
+    h.add(vec![rtf, plain("plain")], None, 4)?;
+    assert!(h.unpinned()[0].title == "plain");
+    Ok(())
+}
+
+#[test]
+fn rtf_title_limits_input_bytes_and_output_graphemes() -> Result<()> {
+    let mut h = memory();
+    let clip = part(RTF, format!(r"{{\rtf1 {}tail}}", "a".repeat(1000)));
+    h.add(vec![clip], None, 1)?;
+    assert!(h.unpinned()[0].title == "a".repeat(1000));
+    let clip = part(
+        RTF,
+        format!(r"{{\rtf1 prefix{{\pict {}}}tail}}", "0".repeat(16_384)),
+    );
+    h.add(vec![clip], None, 2)?;
+    assert!(h.unpinned()[0].title == "prefix");
+    Ok(())
+}
+
+#[test]
+fn canonical_search_highlights_original_bytes_in_both_directions() -> Result<()> {
+    for search_mode in [SearchMode::Exact, SearchMode::Mixed] {
+        let mut h = History::in_memory(Settings {
+            search_mode,
+            ..Settings::default()
+        })?;
+        let a = add(&mut h, "e\u{301} 🦊 Cafe\u{301} Café", 1);
+        let b = add(&mut h, "🦊 CAFÉ", 2);
+        for query in ["café", "cafe\u{301}"] {
+            let results = h.search(query);
+            assert_eq!(hits(&h, query), [b, a]);
+            assert_eq!(results[0].ranges[0], 5..10);
+            assert_eq!(results[1].ranges[0], 9..15);
+        }
+        assert_eq!(h.search("CAF")[1].ranges[0], 9..12);
+        h.set_settings(Settings {
+            search_mode: SearchMode::Regexp,
+            ..Settings::default()
+        })?;
+        assert_eq!(h.search("Café")[0].ranges[0], 16..21);
     }
     Ok(())
 }
