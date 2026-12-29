@@ -8,7 +8,7 @@ real = desktop in ("gnome", "kde")
 if len(sys.argv) == 2:
     assert desktop in ("wayland", "x11", "gnome", "kde")
     subprocess.run(["cargo", "test", "--locked", "-p", "clippy", "--test", "app", "--no-run"], check=True)
-    with tempfile.TemporaryDirectory() as home:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
         prefix = pathlib.Path(home) / ".local"
         (prefix / "bin").mkdir(parents=True)
         shutil.copy2("/target/debug/clippy", prefix / "bin/clippy")
