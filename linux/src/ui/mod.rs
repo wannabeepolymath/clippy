@@ -316,6 +316,7 @@ impl Inner {
         self.pins.connect(self, true);
         self.history.connect(self, false);
         self.connect_keys();
+        self.connect_preview_keys();
 
         // ListView binds a look-ahead buffer. Only after layout can we
         // distinguish those items from images inside the actual viewport.

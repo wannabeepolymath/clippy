@@ -517,11 +517,22 @@ fn preview_waits_for_rest_and_respects_manual_close() {
             received.borrow_mut().push(id);
             popup.set_preview(id, preview("Ready"));
         });
-        popup.set_preview_options(true, Duration::from_millis(180));
+        popup.set_preview_options(true, Duration::from_millis(450));
+        // Simulate a busy main loop during the first wait.
+        glib::timeout_add_local_once(Duration::from_millis(40), || {
+            std::thread::sleep(Duration::from_millis(180))
+        });
         keys("Down");
         assert!(requests.borrow().is_empty());
-        settle();
+        for _ in 0..20 {
+            settle();
+            if !requests.borrow().is_empty() {
+                break;
+            }
+        }
         assert_eq!(*requests.borrow(), [2]);
+        // A short delay now makes suppression and cancellation observable.
+        popup.set_preview_options(true, Duration::from_millis(40));
         keys("F4");
         popup.set_rows(vec![], (1..=20).map(row).collect());
         settle();
@@ -531,10 +542,126 @@ fn preview_waits_for_rest_and_respects_manual_close() {
         assert_eq!(*requests.borrow(), [2, 3]);
         popup.hide();
         popup.show();
-        settle();
         assert_eq!(*requests.borrow(), [2, 3]);
         popup.hide();
         settle();
         assert_eq!(*requests.borrow(), [2, 3]);
+    });
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb or headless sway"]
+fn preview_fits_display() {
+    let app = application();
+    let popup = Popup::new(&app, |_| {});
+    let ui = &popup.0;
+    let display = ui.body.display();
+    let x11 = display.backend().is_x11();
+    assert!(
+        std::env::var("XAUTHORITY").is_ok_and(|path| path.contains("/xvfb-run."))
+            || std::env::var("WLR_BACKENDS").as_deref() == Ok("headless")
+    );
+    let send = |key| {
+        if x11 {
+            keys(key)
+        } else {
+            run(&format!("wtype -k {key}"))
+        }
+    };
+    popup.set_preview_options(false, Duration::ZERO);
+    popup.on_preview_request(|popup, id| popup.set_preview(id, preview(&format!("Clip {id}"))));
+    popup.set_rows(vec![], (1..=20).map(row).collect());
+    if x11 {
+        // On small Xvfb displays the pointer starts over a row.
+        run("xdotool mousemove 0 0");
+    }
+    popup.show();
+    settle();
+    let screen = display
+        .monitor_at_surface(&ui.window.surface().unwrap())
+        .unwrap()
+        .geometry();
+    let centered = (screen.width() - 450) / 2;
+    let x = if x11 && std::env::var_os("CLIPPY_TEST_LEFT").is_some() {
+        0
+    } else {
+        centered
+    };
+    let y = if x11 {
+        40
+    } else {
+        (screen.height() - ui.window.height()) / 2
+    };
+    if x11 {
+        run(&format!(
+            "xdotool search --onlyvisible --name ^Clippy$ windowmove {x} {y} windowfocus"
+        ));
+    }
+    send("F4");
+    settle();
+    let pane = descendant::<gtk::Popover>(&ui.window).expect("preview visible");
+    let surface = pane.surface().and_downcast::<gdk::Popup>().unwrap();
+    let (px, py) = (x + surface.position_x(), y + surface.position_y());
+    assert!(pane.is_mapped() && px >= 0 && py >= 0);
+    assert!(px + surface.width() <= screen.width() && py + surface.height() <= screen.height());
+    let details = descendant::<gtk::Grid>(&pane).unwrap();
+    let mut label = details.first_child();
+    while let Some(value) = label.and_downcast::<gtk::Label>() {
+        assert!(!value.layout().is_ellipsized(), "{}", value.text());
+        label = value.next_sibling();
+    }
+    let room = if x11 {
+        screen.width() - x - 450
+    } else {
+        centered
+    };
+    if room < 206 {
+        assert_eq!((px, surface.width()), (x, 450));
+        let search = ui.search.compute_bounds(&ui.window).unwrap();
+        assert!(py >= y + (search.y() + search.height()) as i32);
+        send("Down");
+        assert_eq!(ui.row_id(ui.position()), Some(2));
+        let buf = descendant::<gtk::TextView>(&pane).unwrap().buffer();
+        assert_eq!(buf.text(&buf.start_iter(), &buf.end_iter(), true), "Clip 2");
+        send("Escape");
+        assert!(popup.is_visible() && !pane.is_mapped());
+        send("F4");
+        send("F4");
+        assert!(descendant::<gtk::Popover>(&ui.window).is_none());
+    } else {
+        assert_eq!(surface.width(), (room - 6).min(400));
+        assert!(px >= x + 450 || px + surface.width() <= x);
+    }
+    popup.hide();
+    ui.window.destroy();
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb"]
+fn unanswered_preview_has_a_message_and_accepts_a_reply() {
+    check(|popup, _| {
+        popup.on_preview_request(|_, _| {});
+        keys("F4");
+        let pane = descendant::<gtk::Popover>(&popup.0.window).unwrap();
+        assert_eq!(
+            descendant::<gtk::Label>(&pane).unwrap().text(),
+            "Preview unavailable"
+        );
+        assert!(descendant::<gtk::Grid>(&pane).is_none());
+        popup.set_preview(1, preview("Fresh clip"));
+        settle();
+        assert!(descendant::<gtk::Grid>(&pane).is_some());
+        popup.set_preview(
+            1,
+            Preview {
+                content: PreviewContent::Unavailable,
+                ..preview("")
+            },
+        );
+        assert_eq!(
+            descendant::<gtk::Label>(&pane).unwrap().text(),
+            "Preview unavailable"
+        );
+        assert!(descendant::<gtk::Grid>(&pane).is_none());
     });
 }
