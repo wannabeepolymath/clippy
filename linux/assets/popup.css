@@ -26,9 +26,14 @@ window.clippy-popup {
 }
 
 .clippy-popup row {
-  padding: 0 11px;
+  padding: 0;
   border-radius: 8px;
   transition: none;
+}
+
+/* Inside the row's child, so that its pointer controller covers the whole row. */
+.clippy-popup row > box {
+  padding: 0 11px;
 }
 
 .clippy-popup row:selected,

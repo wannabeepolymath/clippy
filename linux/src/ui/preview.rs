@@ -17,7 +17,9 @@ const FRAME: i32 = 26;
 /// Limits of the text shown, in characters except for the lines.
 const MAX_TEXT: usize = 2048;
 const MAX_LINES: usize = 96;
-const MAX_WORD: usize = 256;
+/// Longer runs without spaces may break after every few characters.
+const LONG_RUN: usize = 50;
+const BREAK_EVERY: usize = 8;
 const LINE_BREAKS: [char; 7] = [
     '\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
 ];
@@ -52,6 +54,8 @@ pub(super) struct Pane {
     /// Closed by hand. Stay closed until another clip is highlighted.
     dismissed: Cell<bool>,
     popover: RefCell<Option<gtk::Popover>>,
+    /// Alive while the pane is open or about to reopen at another width.
+    content: glib::WeakRef<gtk::Box>,
 }
 
 impl Default for Pane {
@@ -64,14 +68,21 @@ impl Default for Pane {
             selected: Cell::default(),
             dismissed: Cell::default(),
             popover: RefCell::default(),
+            content: glib::WeakRef::default(),
         }
     }
 }
 
 impl Pane {
     /// The compositor may have dismissed the popover on its own.
-    fn shown(&self) -> Option<gtk::Popover> {
-        self.popover.borrow().clone().filter(|p| p.is_visible())
+    fn shown(&self) -> Option<gtk::Box> {
+        self.content.upgrade()
+    }
+
+    fn covers_list(&self) -> bool {
+        let popover = self.popover.borrow();
+        let position = popover.as_ref().map(|popover| popover.position());
+        self.shown().is_some() && position == Some(gtk::PositionType::Bottom)
     }
 
     fn cancel(&self) {
@@ -101,8 +112,9 @@ impl Popup {
     /// owner must deliver replies for the same id in order, as the last one wins.
     pub fn set_preview(&self, id: i64, preview: Preview) {
         if self.0.preview.selected.get() == Some(id) {
-            if let Some(popover) = self.0.preview.shown() {
-                fill(&clear(&popover), preview);
+            if let Some(content) = self.0.preview.shown() {
+                clear(&content);
+                fill(&content, preview);
             }
         }
     }
@@ -120,8 +132,8 @@ impl Inner {
         }
         self.preview.dismissed.set(false);
         match (id, self.preview.shown()) {
-            (Some(id), Some(popover)) => {
-                clear(&popover);
+            (Some(id), Some(content)) => {
+                clear(&content);
                 self.request_preview(id);
             }
             _ => {
@@ -179,8 +191,7 @@ impl Inner {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, _| {
-                let pane = ui.preview.shown();
-                let covering = pane.is_some_and(|p| p.position() == gtk::PositionType::Bottom);
+                let covering = ui.preview.covers_list();
                 (key == gdk::Key::Escape && covering && ui.toggle_preview()).into()
             }
         ));
@@ -199,17 +210,20 @@ impl Inner {
             .map_or(WIDTH, |monitor| {
                 ((monitor.geometry().width() - self.window.width()) / 2 - GAP).min(WIDTH)
             });
-        self.open_preview_at(width);
+        self.open_preview_at(width, None);
     }
 
-    /// Below the minimum width the pane covers the list instead.
-    fn open_preview_at(self: &Rc<Self>, width: i32) {
+    /// Below the minimum width the pane covers the list instead. Another
+    /// attempt keeps the content, so each clip is requested only once.
+    fn open_preview_at(self: &Rc<Self>, width: i32, previous: Option<gtk::Box>) {
         self.preview.cancel();
         self.close_preview();
         let Some(id) = self.preview.selected.get() else {
             return;
         };
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let retry = previous.is_some();
+        let content = previous.unwrap_or_else(|| gtk::Box::new(gtk::Orientation::Vertical, 0));
+        self.preview.content.set(Some(&content));
         let popover = gtk::Popover::builder()
             .accessible_role(gtk::AccessibleRole::Region)
             .autohide(false)
@@ -239,7 +253,9 @@ impl Inner {
         popover.set_parent(&self.body);
         self.preview.popover.replace(Some(popover.clone()));
         popover.popup();
-        self.request_preview(id);
+        if !retry {
+            self.request_preview(id);
+        }
     }
 
     /// The bottom pixel row of the search, as wide as the panel, and the height
@@ -284,7 +300,8 @@ impl Inner {
                         glib::idle_add_local_once(move || {
                             let current = ui.preview.popover.borrow().clone();
                             if current == Some(popover) {
-                                ui.open_preview_at(if width > MIN_WIDTH { MIN_WIDTH } else { 0 });
+                                let width = if width > MIN_WIDTH { MIN_WIDTH } else { 0 };
+                                ui.open_preview_at(width, Some(content));
                             }
                         });
                     }
@@ -299,8 +316,7 @@ impl Inner {
             request(&Popup(self.clone()), id);
         }
         // The callback may have replied, moved on or closed the pane.
-        let pane = self.preview.shown().and_then(|popover| popover.child());
-        if let Some(content) = pane.and_downcast::<gtk::Box>() {
+        if let Some(content) = self.preview.shown() {
             if content.first_child().is_none() {
                 show_unavailable(&content);
             }
@@ -308,6 +324,10 @@ impl Inner {
     }
 
     pub(super) fn close_preview(&self) {
+        if self.preview.covers_list() {
+            self.ignore_pointer_entry();
+        }
+        self.preview.content.set(None);
         if let Some(popover) = self.preview.popover.take() {
             popover.popdown();
             popover.unparent();
@@ -323,12 +343,10 @@ impl Inner {
 }
 
 /// Drop the previous clip at once. The empty pane keeps its size.
-fn clear(popover: &gtk::Popover) -> gtk::Box {
-    let content: gtk::Box = popover.child().and_downcast().expect("preview content");
+fn clear(content: &gtk::Box) {
     while let Some(child) = content.first_child() {
         content.remove(&child);
     }
-    content
 }
 
 fn show_unavailable(content: &gtk::Box) {
@@ -412,14 +430,14 @@ fn date(ms: i64) -> String {
         .map_or_else(|_| "Unknown".to_string(), String::from)
 }
 
-/// Laying out a long text, many lines or one huge word would block the popup.
+/// Laying out a long text, many lines or a long run without line breaks would
+/// block the popup.
 fn display_text(text: &str) -> String {
-    let (mut lines, mut word, mut last) = (0, 0, ' ');
+    let (mut lines, mut last) = (0, ' ');
     let mut end = None;
     for (count, (at, ch)) in text.char_indices().enumerate() {
         let crlf = last == '\r' && ch == '\n';
-        word = if ch.is_whitespace() { 0 } else { word + 1 };
-        if count == MAX_TEXT || word > MAX_WORD || (lines == MAX_LINES && !crlf) {
+        if count == MAX_TEXT || (lines == MAX_LINES && !crlf) {
             end = Some(at);
             break;
         }
@@ -429,10 +447,24 @@ fn display_text(text: &str) -> String {
         last = ch;
     }
     // GtkTextBuffer rejects NUL.
-    match end {
+    let text = match end {
         Some(end) => text[..end].trim_end_matches(LINE_BREAKS).replace('\0', " ") + "…",
         None => text.replace('\0', " "),
+    };
+    // Only Latin text and symbols need this. Chinese and Japanese already wrap
+    // anywhere, and breaks would split combined or joined characters.
+    let mut shown = String::with_capacity(text.len() * 2);
+    for run in text.split_inclusive(|c: char| c.is_whitespace() || c >= '\u{300}') {
+        // Usually includes the character that ends the run.
+        let count = run.chars().count();
+        for (at, ch) in run.chars().enumerate() {
+            if count > LONG_RUN + 1 && at > 0 && at % BREAK_EVERY == 0 && at + 1 < count {
+                shown.push('\u{200b}');
+            }
+            shown.push(ch);
+        }
     }
+    shown
 }
 
 #[cfg(test)]

@@ -54,6 +54,8 @@ impl Section {
                     .downcast_ref::<gtk::ListItem>()
                     .expect("ListView item");
                 item.set_focusable(false);
+                // Otherwise GTK also selects rows that move under a resting pointer.
+                item.set_selectable(false);
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 9);
                 line.set_height_request(HEIGHT);
                 let title = gtk::Label::builder()
@@ -76,8 +78,17 @@ impl Section {
                         if motion.current_event_time() == 0 {
                             return;
                         }
-                        if item.position() != gtk::INVALID_LIST_POSITION {
-                            ui.highlight(ui.offset(pinned) + item.position(), false);
+                        ui.point_at(&item, pinned);
+                    }
+                ));
+                motion.connect_enter(glib::clone!(
+                    #[weak]
+                    ui,
+                    #[weak]
+                    item,
+                    move |_, _, _| {
+                        if ui.pointer_entered.take() {
+                            ui.point_at(&item, pinned);
                         }
                     }
                 ));
@@ -281,6 +292,14 @@ impl Section {
                     emit(Action::NeedThumbnail(id));
                 }
             }
+        }
+    }
+}
+
+impl Inner {
+    fn point_at(self: &Rc<Self>, item: &gtk::ListItem, pinned: bool) {
+        if item.position() != gtk::INVALID_LIST_POSITION {
+            self.highlight(self.offset(pinned) + item.position(), false);
         }
     }
 }

@@ -113,6 +113,10 @@ struct Inner {
     buttons: Vec<gtk::Button>,
     footer_selection: Cell<Option<usize>>,
     query_changed: Cell<bool>,
+    /// The pointer moved into the window and has not reached a row yet.
+    pointer_entered: Cell<bool>,
+    /// Until this monotonic time the popup itself may cause pointer entries.
+    entry_ignored_until: Cell<i64>,
     preview: preview::Pane,
     emit: Box<dyn Fn(Action)>,
 }
@@ -192,6 +196,8 @@ impl Popup {
             buttons,
             footer_selection: Cell::new(None),
             query_changed: Cell::new(false),
+            pointer_entered: Cell::new(false),
+            entry_ignored_until: Cell::new(0),
             preview: preview::Pane::default(),
             emit: Box::new(on_action),
         });
@@ -238,6 +244,7 @@ impl Popup {
     pub fn show(&self) {
         self.0.search.set_text("");
         self.0.reset(None);
+        self.0.ignore_pointer_entry();
         self.0.window.present();
         self.0.search.grab_focus();
         self.0.follow_selection();
@@ -318,6 +325,21 @@ impl Inner {
         self.connect_keys();
         self.connect_preview_keys();
 
+        // Wayland can report the first movement only as an entry without a time.
+        // It reports a resting pointer the same way when a surface opens or
+        // closes, so only the delay tells them apart.
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter(glib::clone!(
+            #[weak(rename_to = ui)]
+            self,
+            move |_, _, _| {
+                let moved = ui.body.display().backend().is_wayland()
+                    && glib::monotonic_time() > ui.entry_ignored_until.get();
+                ui.pointer_entered.set(moved);
+            }
+        ));
+        self.window.add_controller(pointer);
+
         // ListView binds a look-ahead buffer. Only after layout can we
         // distinguish those items from images inside the actual viewport.
         let handler = Cell::new(None);
@@ -349,6 +371,11 @@ impl Inner {
                 clock.disconnect(id);
             }
         });
+    }
+
+    fn ignore_pointer_entry(&self) {
+        let until = glib::monotonic_time() + 200_000;
+        self.entry_ignored_until.set(until);
     }
 
     /// Wayland popups must close before their parent.
