@@ -27,6 +27,17 @@ fn mark(event: &str) {
     }
 }
 
+#[derive(Debug)]
+pub struct ClipboardUnavailable(std::io::Error);
+
+impl std::fmt::Display for ClipboardUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ClipboardUnavailable {}
+
 pub struct App {
     pub disconnected: Cell<bool>,
     history: RefCell<History>,
@@ -78,7 +89,8 @@ impl App {
             if !snapshot.concealed && tx.try_send(snapshot).is_err() {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
-        })?;
+        })
+        .map_err(ClipboardUnavailable)?;
         mark("ready");
         let (images, requests) = async_channel::unbounded();
         let app = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
@@ -330,6 +342,7 @@ impl App {
                 self.popup.hide();
                 gtk::AboutDialog::builder()
                     .program_name("Clippy")
+                    .logo_icon_name("io.github.wannabeepolymath.Clippy")
                     .version(env!("CARGO_PKG_VERSION"))
                     .website("https://clippy-olive.vercel.app")
                     .build()

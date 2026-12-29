@@ -125,6 +125,7 @@ impl Popup {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title(TITLE)
+            .icon_name("io.github.wannabeepolymath.Clippy")
             .decorated(false)
             .resizable(false)
             .default_width(450)
