@@ -115,10 +115,7 @@ fn pending_confirmation_is_presented() {
     dialog.close();
 }
 
-#[gtk::test]
-#[ignore = "isolated desktop"]
-fn paste_cancelled_during_connection() {
-    let app = start();
+fn paste_target() -> (gtk::Window, gtk::Entry) {
     let entry = gtk::Entry::new();
     let window = gtk::Window::builder()
         .title("PasteTarget")
@@ -127,6 +124,11 @@ fn paste_cancelled_during_connection() {
     window.present();
     entry.grab_focus();
     settle();
+    focus_target();
+    (window, entry)
+}
+
+fn focus_target() {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         assert!(std::process::Command::new("xdotool")
             .args([
@@ -141,6 +143,64 @@ fn paste_cancelled_during_connection() {
             .unwrap()
             .success());
     }
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn reopening_cancels_paste() {
+    // On headless sway the first virtual keyboard can give the target focus
+    // too late for its first paste. Keep the seat populated as on a desktop.
+    let _seat = (std::env::var("WLR_BACKENDS").as_deref() == Ok("headless"))
+        .then(|| Paster::connect().unwrap());
+    let app = start();
+    let (window, entry) = paste_target();
+    app.record(Snapshot {
+        contents: vec![(clippy_core::TEXT.into(), b"sample".to_vec())],
+        ..Default::default()
+    })
+    .unwrap();
+    let id = app.history.borrow().unpinned()[0].id;
+    let connects = Arc::new(AtomicUsize::new(0));
+    let count = connects.clone();
+    app.worker(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Paster::connect()
+    });
+    let select = || {
+        app.handle(Action::Select {
+            id,
+            mode: SelectMode::Paste,
+        })
+        .unwrap()
+    };
+    app.show(true);
+    select();
+    assert!(!app.popup.is_visible());
+    // No main loop iteration can dispatch the paste before this toggle.
+    app.show(true);
+    assert!(app.popup.is_visible());
+    settle();
+    assert_eq!(connects.load(Ordering::SeqCst), 0);
+    assert!(entry.text().is_empty());
+    select();
+    focus_target();
+    // The worker can still be sending after a busy 300 ms GTK turn.
+    let end = Instant::now() + Duration::from_secs(3);
+    while entry.text().is_empty() && Instant::now() < end {
+        if !glib::MainContext::default().iteration(false) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+    assert_eq!(entry.text(), "sample");
+    window.close();
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn paste_cancelled_during_connection() {
+    let app = start();
+    let (window, entry) = paste_target();
     let change = app
         .clipboard
         .set_and_track(vec![(clippy_core::TEXT.into(), b"sample".to_vec())])
@@ -179,4 +239,74 @@ fn native_paste_needs_no_permission_row() {
     assert!(!labels.iter().any(|l| l.text().contains("Keyboard access")
         || l.text().contains("unavailable in this session")));
     window.close();
+}
+
+#[gtk::test]
+#[ignore = "isolated desktop"]
+fn closing_preferences_stops_checks() {
+    let app = start();
+    let prefs = SettingsWindow::new(
+        &app.window.application().unwrap(),
+        Config::default(),
+        None,
+        |_| {},
+    );
+    let count = Rc::new(Cell::new(0));
+    let seen = count.clone();
+    prefs.on_access(|| {}, move |_, _| seen.set(seen.get() + 1));
+    prefs.present();
+    settle();
+    settle();
+    assert!(count.get() >= 2);
+    app.window
+        .application()
+        .unwrap()
+        .active_window()
+        .unwrap()
+        .close();
+    let before = count.get();
+    settle();
+    settle();
+    assert_eq!(count.get(), before);
+}
+
+#[gtk::test]
+#[ignore = "isolated sway with wtype"]
+fn portal_waits_for_each_modifier() {
+    if std::env::var("WLR_BACKENDS").as_deref() != Ok("headless") {
+        eprintln!("Skipping Wayland modifiers outside headless sway");
+        return;
+    }
+    let app = start();
+    // Xvfb reports Super as Mod4. Exercise the portal path with a real Wayland
+    // keyboard and inspect the requests at the paste worker boundary.
+    app.access.set(Access::Allowed);
+    let (tx, rx) = std::sync::mpsc::channel();
+    assert!(app.paste.set(tx).is_ok());
+    for modifier in ["shift", "logo"] {
+        app.show(true);
+        let mut held = std::process::Command::new("wtype")
+            .args(["-M", modifier, "-s", "550", "-m", modifier, "-s", "400"])
+            .spawn()
+            .unwrap();
+        settle();
+        let change = app
+            .clipboard
+            .set_and_track(vec![(clippy_core::TEXT.into(), b"sample".to_vec())])
+            .unwrap();
+        let ticket = app.generation.load(Ordering::SeqCst);
+        app.paste(ticket, change, Instant::now(), Keys::CtrlV, Paster::connect);
+        glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(150)));
+        assert!(
+            app.popup.is_visible() && rx.try_recv().is_err(),
+            "{modifier}"
+        );
+        settle();
+        assert!(held.wait().unwrap().success());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Paste::Send(_, _, _, Keys::CtrlV, _))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
 }

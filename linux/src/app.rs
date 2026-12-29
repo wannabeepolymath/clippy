@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, LazyLock,
     },
     time::{Duration, Instant},
@@ -41,8 +41,8 @@ impl std::error::Error for ClipboardUnavailable {}
 
 const DEADLINE: Duration = Duration::from_millis(350);
 enum Paste {
-    Send(usize, u64, Instant, Keys),
-    Check,
+    Send(usize, u64, Instant, Keys, Option<u32>),
+    Check(std::sync::Weak<()>),
     Authorize,
 }
 
@@ -60,6 +60,8 @@ pub struct App {
     paste: OnceCell<std::sync::mpsc::Sender<Paste>>,
     directory: std::path::PathBuf,
     access: Cell<Access>,
+    waiting: Cell<Option<usize>>,
+    checking: Arc<AtomicBool>,
     explained: Cell<bool>,
     popup: Popup,
     query: RefCell<String>,
@@ -129,6 +131,8 @@ impl App {
                 paste: OnceCell::new(),
                 directory: database.parent().unwrap().to_owned(),
                 access: Cell::new(Access::Native),
+                waiting: Cell::default(),
+                checking: Arc::default(),
                 explained: Cell::new(false),
                 popup,
                 query: RefCell::default(),
@@ -145,7 +149,7 @@ impl App {
         });
         app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
         app.configure();
-        if app.directory.join("paste-restore-token").is_file() {
+        if Paster::saved_permission(&app.directory) {
             app.authorize();
         }
         let weak = Rc::downgrade(&app);
@@ -261,6 +265,7 @@ impl App {
             self.popup.hide();
             return;
         }
+        self.waiting.set(None);
         self.generation.fetch_add(1, Ordering::SeqCst);
         if !self.query.take().is_empty() || self.stale.get() {
             self.refresh();
@@ -313,6 +318,7 @@ impl App {
                     self.refresh();
                 }
             }
+            Action::Select { .. } if self.waiting.get().is_some() => {}
             Action::Select { id, mode } => {
                 let start = Instant::now();
                 let ticket = self
@@ -378,7 +384,10 @@ impl App {
                     app.quit();
                 }
             }
-            Action::Closed => mark("closed"),
+            Action::Closed => {
+                self.waiting.set(None);
+                mark("closed");
+            }
             Action::NeedThumbnail(id) => self.images.try_send((id, None))?,
         }
         Ok(())
@@ -425,15 +434,24 @@ impl App {
                 },
             );
             let weak = Rc::downgrade(self);
-            window.on_access(move |allow| {
-                if let Some(app) = weak.upgrade() {
-                    if allow {
+            let owner = weak.clone();
+            window.on_access(
+                move || {
+                    if let Some(app) = owner.upgrade() {
                         app.authorize();
-                    } else if app.access.get() != Access::Pending {
-                        let _ = app.worker(Paster::connect).send(Paste::Check);
                     }
-                }
-            });
+                },
+                move |opening, mapped| {
+                    let Some(app) = weak.upgrade() else { return };
+                    let access = app.access.get();
+                    if access != Access::Pending
+                        && (opening || access == Access::Allowed)
+                        && !app.checking.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = app.worker(Paster::connect).send(Paste::Check(mapped));
+                    }
+                },
+            );
             window.paste_access(self.access.get());
             window.shortcut_state(self.shortcut_state.borrow().as_ref());
             self.history_notice(&window, false);
@@ -548,9 +566,13 @@ impl App {
             self.popup.hide();
             return;
         }
-        if access != Access::Allowed {
+        let code = if access == Access::Allowed {
+            self.waiting.set(Some(ticket));
+            self.popup.paste_keycode()
+        } else {
             self.popup.hide();
-        }
+            None
+        };
         let sender = self.worker(connect).clone();
         let app = self.clone();
         glib::spawn_future_local(async move {
@@ -562,10 +584,10 @@ impl App {
                     .and_then(|s| s.keyboard());
                 let limit = Instant::now() + Duration::from_millis(500);
                 loop {
-                    if !app.popup.is_visible() || app.generation.load(Ordering::SeqCst) != ticket {
+                    if app.waiting.get() != Some(ticket) {
                         return;
                     }
-                    if Instant::now() >= limit {
+                    if app.generation.load(Ordering::SeqCst) != ticket || Instant::now() >= limit {
                         app.popup.hide();
                         return;
                     }
@@ -583,7 +605,7 @@ impl App {
             drop(app);
             // Give the compositor time to restore keyboard focus.
             glib::timeout_future(Duration::from_millis(80)).await;
-            let _ = sender.send(Paste::Send(ticket, change, start, keys));
+            let _ = sender.send(Paste::Send(ticket, change, start, keys, code));
         });
     }
 
@@ -640,12 +662,13 @@ impl App {
             let current = self.generation.clone();
             let changes = self.clipboard.changes.clone();
             let directory = self.directory.clone();
+            let checking = self.checking.clone();
             std::thread::spawn(move || {
                 let mut keyboard = None;
                 let mut warned = false;
                 for request in requests {
                     let stale = || match request {
-                        Paste::Send(ticket, change, start, _) => {
+                        Paste::Send(ticket, change, start, ..) => {
                             changes.current() != change
                                 || current.load(Ordering::SeqCst) != ticket
                                 || start.elapsed() >= DEADLINE
@@ -655,9 +678,18 @@ impl App {
                     if stale() {
                         continue;
                     }
+                    if let Paste::Check(mapped) = &request {
+                        if mapped.upgrade().is_none() {
+                            checking.store(false, Ordering::SeqCst);
+                            continue;
+                        }
+                    }
                     let grant = matches!(request, Paste::Authorize);
                     if keyboard.is_none() {
                         keyboard = connect().ok();
+                    }
+                    if matches!(request, Paste::Check(_)) {
+                        checking.store(false, Ordering::SeqCst);
                     }
                     let Some(paster) = &mut keyboard else {
                         let _ = tx.try_send((Access::Unavailable, false, grant));
@@ -676,12 +708,12 @@ impl App {
                         continue;
                     }
                     let mut prompt = false;
-                    if let Paste::Send(_, _, start, keys) = request {
+                    if let Paste::Send(_, _, _, keys, code) = request {
                         if paster.needs_authorization() {
                             prompt = true;
-                        } else if paster.paste_until(keys, start + DEADLINE).is_ok() {
+                        } else if paster.paste_checked(keys, code, &|| !stale()).is_ok() {
                             mark("pasted");
-                        } else {
+                        } else if !stale() {
                             eprintln!("Clippy: could not send paste shortcut");
                             if paster.backend() != Backend::RemoteDesktop {
                                 keyboard = None;

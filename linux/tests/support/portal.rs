@@ -40,6 +40,8 @@ struct Fake {
     pending: bool,
     no_keyboard: bool,
     available: bool,
+    checks: usize,
+    slow: bool,
     withdrawn: bool,
 }
 
@@ -49,7 +51,7 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
     let devices = state.clone();
     bus.register_object(PATH, &node.lookup_interface(RD).unwrap())
         .property(move |_, _, _, _, key| {
-            let keyboard = key == "AvailableDeviceTypes" && devices.lock().unwrap().available;
+            let keyboard = key == "AvailableDeviceTypes" && probe_keyboard(&devices);
             (2 | u32::from(keyboard)).to_variant()
         })
         .method_call(move |bus, sender, _, _, method, args, reply| {
@@ -70,6 +72,11 @@ fn serve(state: Arc<Mutex<Fake>>) -> gio::DBusConnection {
                     f.keycode_calls.push(n);
                 }
                 match (f.fault, n) {
+                    ("in flight", 1) => {
+                        drop(f);
+                        thread::sleep(Duration::from_millis(185));
+                        f = state.lock().unwrap();
+                    }
                     ("withdraw" | "wanted", 1) => {
                         thread::sleep(Duration::from_millis(85));
                         f.withdrawn = f.fault == "withdraw";
@@ -578,9 +585,93 @@ fn permission_and_paste() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn probe_keyboard(devices: &Mutex<Fake>) -> bool {
+    let mut f = devices.lock().unwrap();
+    f.checks += 1;
+    let slow = f.slow;
+    drop(f);
+    if slow {
+        thread::sleep(Duration::from_millis(1150));
+    }
+    devices.lock().unwrap().available
+}
+
+fn visible(title: &str) -> bool {
+    Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--name", title])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn modifier_wait(
+    show: impl Fn(),
+    event: impl Fn(&str) -> i64,
+    fake: &Mutex<Fake>,
+    source: &clippy::clipboard::Clipboard,
+) {
+    let pause = |ms| thread::sleep(Duration::from_millis(ms));
+    let keys = |args: &[&str]| run("xdotool", args);
+    let copies = || {
+        clippy_core::History::open(
+            &glib::user_data_dir().join("clippy/history.sqlite"),
+            Default::default(),
+        )
+        .unwrap()
+        .unpinned()[0]
+            .number_of_copies
+    };
+    let count = copies();
+    show();
+    keys(&["keydown", "Alt_L", "key", "Return"]);
+    let first = event("paste-request");
+    pause(250);
+    keys(&["key", "--repeat", "5", "--delay", "65", "Return"]);
+    assert!(
+        event("closed") - first < 750_000,
+        "repeat extended the wait"
+    );
+    keys(&["keyup", "Alt_L"]);
+    wait("one copy", || copies() == count + 1);
+    assert!(fake.lock().unwrap().keys.is_empty());
+
+    show();
+    keys(&["keydown", "Alt_L", "key", "Return"]);
+    event("committed");
+    source
+        .set(vec![("text/plain".into(), b"replacement".to_vec())])
+        .unwrap();
+    event("committed");
+    keys(&["keyup", "Alt_L"]);
+    wait("closed after replacement", || !visible("^Clippy$"));
+    assert!(fake.lock().unwrap().keys.is_empty());
+
+    show();
+    keys(&["keydown", "Alt_L", "key", "Return"]);
+    event("paste-request");
+    run(env!("CARGO_BIN_EXE_clippy"), &[]);
+    event("paint");
+    keys(&["keyup", "Alt_L"]);
+    pause(250);
+    assert!(visible("^Clippy$"));
+    assert!(fake.lock().unwrap().keys.is_empty());
+    keys(&["key", "Escape"]);
+}
+
 #[test]
 #[ignore = "isolated Xvfb with AT-SPI and a private session bus"]
 fn application_consent() {
+    application_portal(false);
+}
+
+#[test]
+#[ignore = "isolated Xvfb with AT-SPI and a private session bus"]
+fn application_checked() {
+    application_portal(true);
+}
+
+fn application_portal(checked: bool) {
     assert!(env::var("XAUTHORITY").unwrap().contains("/xvfb-run."));
     let dir = glib::user_data_dir();
     assert!(dir.starts_with(env::temp_dir()));
@@ -591,14 +682,41 @@ fn application_consent() {
     let state = || fake.lock().unwrap();
     let pause = |ms| thread::sleep(Duration::from_millis(ms));
     let bin = env!("CARGO_BIN_EXE_clippy");
+    let (tx, events) = std::sync::mpsc::channel::<String>();
+    let event = |name: &str| {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let line = events
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("waiting for {name}"));
+            let (time, marker) = line.split_once(' ').unwrap();
+            if marker == name {
+                return time.parse::<i64>().unwrap();
+            }
+        }
+    };
     let start = || {
-        let app = Command::new(bin)
+        use std::io::{BufRead, BufReader};
+        let mut app = Command::new(bin)
+            // Avoid llvmpipe contending with the desktop for every CPU under Xvfb.
+            .env("GSK_RENDERER", "cairo")
+            .env("CLIPPY_TIMING", "1")
+            .stdout(Stdio::piped())
             .env("GDK_BACKEND", "x11")
             .env("WAYLAND_DISPLAY", &socket)
             .env("XDG_CURRENT_DESKTOP", "GNOME")
             .spawn()
             .unwrap();
-        pause(600);
+        let stdout = app.stdout.take().unwrap();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        event("ready");
         app
     };
     let quit = |mut app: Child| {
@@ -623,28 +741,153 @@ fn application_consent() {
     };
     let show = || {
         run(bin, &["toggle"]);
+        event("paint");
         focus("^Clippy$");
     };
     let key = |k| run("xdotool", &["key", k]);
     let paste = || {
         show();
         key("alt+Return");
-        pause(200);
+        event("closed");
     };
     let ui = |action, label| run("python3", &["tests/support/access.py", action, label]);
+    let dismiss = |app: &Child, label| {
+        ui("click", label);
+        // AT-SPI acknowledges activation before GTK closes the dialog.
+        wait("consent dialog closed", || {
+            !Command::new("xdotool")
+                .args(["search", "--onlyvisible", "--pid", &app.id().to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        });
+    };
     let preferences = || {
         show();
         key("ctrl+comma");
-        pause(250);
+        event("preferences");
     };
     let close = || {
         focus("Clippy Preferences");
         key("Escape");
+        wait("Preferences hidden", || !visible("Clippy Preferences"));
     };
-    let check_chord = || {
+    let check_chord = |mouse: bool| {
+        wait("complete shortcut", || state().keys.len() >= 4);
         let ctrl = 0xffe3;
-        assert!(std::mem::take(&mut state().keys) == [(ctrl, 1), (118, 1), (118, 0), (ctrl, 0)]);
+        let v = if mouse { 118 } else { 47 };
+        let mut f = state();
+        assert!(std::mem::take(&mut f.keys) == [(ctrl, 1), (v, 1), (v, 0), (ctrl, 0)]);
+        let calls = std::mem::take(&mut f.keycode_calls);
+        assert!(if mouse {
+            calls.is_empty()
+        } else {
+            calls == [2, 3]
+        });
     };
+    if checked {
+        state().available = true;
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for damaged in ["", "invalid", "04fa1a52-0862-48f6-a612-63caeb5fa9e1\0"] {
+            fs::write(&file, damaged).unwrap();
+            let app = start();
+            preferences();
+            ui("see", "Keyboard access not allowed");
+            quit(app);
+            assert_eq!(state().calls, 0);
+        }
+        let token = "04fa1a52-0862-48f6-a612-63caeb5fa9e1";
+        state().grant = Some(token);
+        fs::write(&file, token).unwrap();
+        fs::write(
+            glib::user_config_dir().join("clippy/config.toml"),
+            "paste_by_default = true",
+        )
+        .unwrap();
+        let app = start();
+        preferences();
+        ui("see", "Keyboard access allowed");
+        close();
+        let source = clippy::clipboard::Clipboard::connect(|_| {}).unwrap();
+        let copy = |value: &str| {
+            source
+                .set(vec![("text/plain".into(), value.as_bytes().to_vec())])
+                .unwrap();
+            event("committed");
+        };
+        copy("first");
+        copy("second");
+        for case in ["replace", "reopen", "choose", "clear", "expired", "wanted"] {
+            state().fault = if case == "expired" {
+                "slow"
+            } else {
+                "in flight"
+            };
+            paste();
+            if case == "wanted" {
+                check_chord(false);
+                continue;
+            }
+            if case != "expired" {
+                wait("first press", || !state().keys.is_empty());
+            }
+            match case {
+                "replace" => copy("external"),
+                "clear" => source.clear().unwrap(),
+                "reopen" => show(),
+                "choose" => {
+                    show();
+                    key("Down");
+                    key("ctrl+Return");
+                    event("closed");
+                }
+                _ => {}
+            }
+            let ctrl = 0xffe3;
+            wait("release", || state().keys.last() == Some(&(ctrl, 0)));
+            assert!(
+                std::mem::take(&mut state().keys) == [(ctrl, 1), (ctrl, 0)],
+                "{case}"
+            );
+            if case == "reopen" {
+                key("Escape");
+                event("closed");
+            }
+        }
+        state().fault = "";
+        show();
+        let click = [
+            "getwindowfocus",
+            "mousemove",
+            "--window",
+            "%1",
+            "100",
+            "75",
+            "click",
+            "1",
+        ];
+        run("xdotool", &click);
+        check_chord(true);
+        quit(app);
+        fs::remove_file(socket).unwrap();
+        return;
+    }
+    state().slow = true;
+    let unavailable = start();
+    preferences();
+    wait("first check", || state().checks > 0);
+    pause(1050); // Two timer ticks during one 1150 ms reply.
+    close();
+    pause(1500);
+    assert_eq!(state().checks, 1, "checks after Preferences closed");
+    state().slow = false;
+    preferences();
+    wait("probe on reopen", || state().checks >= 2);
+    pause(1000); // No retry over two ticks.
+    assert_eq!(state().checks, 2, "retried missing backend");
+    close();
+    quit(unavailable);
     let unavailable = start();
     preferences();
     ui(
@@ -659,10 +902,17 @@ fn application_consent() {
     source
         .set(vec![("text/plain".into(), b"sample".to_vec())])
         .unwrap();
-    pause(300);
-    paste();
-    ui("click", "Not now");
-    pause(300);
+    event("committed");
+    source
+        .set(vec![("text/plain".into(), b"newer".to_vec())])
+        .unwrap();
+    event("committed");
+    show();
+    key("s");
+    event("query");
+    key("alt+Return");
+    dismiss(&app, "Not now");
+    event("committed");
     assert!(
         Command::new("xclip")
             .args(["-selection", "clipboard", "-o"])
@@ -679,8 +929,11 @@ fn application_consent() {
 
     let app = start();
     paste();
-    ui("click", "Continue");
+    dismiss(&app, "Continue");
     wait("refusal", || state().calls == 3);
+    disconnected(&bus, state().client.clone());
+    paste();
+    ui("absent", "Continue");
     preferences();
     ui("see", "Keyboard access not allowed");
     state().pending = true;
@@ -688,10 +941,11 @@ fn application_consent() {
     state().grant = Some(token);
     ui("click", "Allow");
     wait("prompt", || state().calls == 6);
+    ui("see", "Waiting for keyboard access");
     close();
     show();
     key("alt+Return");
-    pause(110);
+    event("closed");
     let client = state().client.clone();
     let path = format!("{PATH}/request/{}/start", client[1..].replace('.', "_"));
     let opts = Options::from([
@@ -706,6 +960,7 @@ fn application_consent() {
         Some(&(0u32, opts).to_variant()),
     )
     .unwrap();
+    wait("saved grant", || file.is_file());
     pause(400);
     assert!(state().keys.is_empty());
     assert_eq!(
@@ -717,17 +972,18 @@ fn application_consent() {
     close();
     show();
     run("xdotool", &["keydown", "Alt_L", "key", "Return"]);
-    pause(220);
+    event("paste-request");
+    pause(150);
     assert!(state().keys.is_empty());
     run("xdotool", &["keyup", "Alt_L"]);
-    pause(200);
-    check_chord();
+    check_chord(false);
     show();
     run("xdotool", &["keydown", "Alt_L", "key", "Return"]);
-    pause(650);
+    let requested = event("paste-request");
+    assert!((500_000..750_000).contains(&(event("closed") - requested)));
     run("xdotool", &["keyup", "Alt_L"]);
-    pause(200);
     assert!(state().keys.is_empty());
+    modifier_wait(show, event, &fake, &source);
     quit(app);
 
     state().pending = false;
@@ -737,14 +993,14 @@ fn application_consent() {
     )
     .unwrap();
     let app = start();
-    assert!(state().restore.as_deref() == Some(token));
+    wait("restore", || state().restore.as_deref() == Some(token));
     ui("absent", "Continue");
     show();
-    let now = Instant::now();
     key("Return");
-    wait("ordinary paste", || state().keys.len() == 4);
-    assert!(now.elapsed() < Duration::from_millis(300));
-    check_chord();
+    let requested = event("paste-request");
+    let elapsed = event("pasted") - requested;
+    assert!(elapsed < 300_000, "ordinary paste took {elapsed} µs");
+    check_chord(false);
     preferences();
     ui("see", "Keyboard access allowed");
     let f = state();
@@ -753,11 +1009,13 @@ fn application_consent() {
     ui("see", "Keyboard access not allowed");
     close();
     paste();
-    ui("click", "Continue");
-    pause(400);
+    dismiss(&app, "Continue");
+    preferences();
+    ui("see", "Keyboard access allowed");
+    close();
     assert!(state().keys.is_empty());
     paste();
-    check_chord();
+    check_chord(false);
     quit(app);
     fs::remove_file(socket).unwrap();
 }
