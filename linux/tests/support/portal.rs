@@ -500,16 +500,21 @@ fn probe_keyboard(devices: &Mutex<Fake>) -> bool {
     devices.lock().unwrap().available
 }
 
-fn visible() -> bool {
+fn visible(title: &str) -> bool {
     Command::new("xdotool")
-        .args(["search", "--onlyvisible", "--name", "^Clippy$"])
+        .args(["search", "--onlyvisible", "--name", title])
         .output()
         .unwrap()
         .status
         .success()
 }
 
-fn modifier_wait(show: impl Fn(), fake: &Mutex<Fake>, source: &clippy::clipboard::Clipboard) {
+fn modifier_wait(
+    show: impl Fn(),
+    event: impl Fn(&str) -> i64,
+    fake: &Mutex<Fake>,
+    source: &clippy::clipboard::Clipboard,
+) {
     let pause = |ms| thread::sleep(Duration::from_millis(ms));
     let keys = |args: &[&str]| run("xdotool", args);
     let copies = || {
@@ -524,32 +529,36 @@ fn modifier_wait(show: impl Fn(), fake: &Mutex<Fake>, source: &clippy::clipboard
     let count = copies();
     show();
     keys(&["keydown", "Alt_L", "key", "Return"]);
+    let first = event("paste-request");
     pause(250);
     keys(&["key", "--repeat", "5", "--delay", "65", "Return"]);
-    assert!(!visible(), "repeat extended the wait");
+    assert!(
+        event("closed") - first < 750_000,
+        "repeat extended the wait"
+    );
     keys(&["keyup", "Alt_L"]);
-    pause(200);
-    assert_eq!(copies(), count + 1);
+    wait("one copy", || copies() == count + 1);
     assert!(fake.lock().unwrap().keys.is_empty());
 
     show();
     keys(&["keydown", "Alt_L", "key", "Return"]);
-    pause(100);
+    event("committed");
     source
         .set(vec![("text/plain".into(), b"replacement".to_vec())])
         .unwrap();
-    pause(120);
+    event("committed");
     keys(&["keyup", "Alt_L"]);
-    pause(250);
+    wait("closed after replacement", || !visible("^Clippy$"));
     assert!(fake.lock().unwrap().keys.is_empty());
-    assert!(!visible(), "clipboard changed during wait");
 
     show();
     keys(&["keydown", "Alt_L", "key", "Return"]);
+    event("paste-request");
     run(env!("CARGO_BIN_EXE_clippy"), &[]);
+    event("paint");
     keys(&["keyup", "Alt_L"]);
     pause(250);
-    assert!(visible());
+    assert!(visible("^Clippy$"));
     assert!(fake.lock().unwrap().keys.is_empty());
     keys(&["key", "Escape"]);
 }
@@ -567,14 +576,41 @@ fn application_consent() {
     let state = || fake.lock().unwrap();
     let pause = |ms| thread::sleep(Duration::from_millis(ms));
     let bin = env!("CARGO_BIN_EXE_clippy");
+    let (tx, events) = std::sync::mpsc::channel::<String>();
+    let event = |name: &str| {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let line = events
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("waiting for {name}"));
+            let (time, marker) = line.split_once(' ').unwrap();
+            if marker == name {
+                return time.parse::<i64>().unwrap();
+            }
+        }
+    };
     let start = || {
-        let app = Command::new(bin)
+        use std::io::{BufRead, BufReader};
+        let mut app = Command::new(bin)
+            // Avoid llvmpipe contending with the desktop for every CPU under Xvfb.
+            .env("GSK_RENDERER", "cairo")
+            .env("CLIPPY_TIMING", "1")
+            .stdout(Stdio::piped())
             .env("GDK_BACKEND", "x11")
             .env("WAYLAND_DISPLAY", &socket)
             .env("XDG_CURRENT_DESKTOP", "GNOME")
             .spawn()
             .unwrap();
-        pause(600);
+        let stdout = app.stdout.take().unwrap();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        event("ready");
         app
     };
     let quit = |mut app: Child| {
@@ -599,25 +635,40 @@ fn application_consent() {
     };
     let show = || {
         run(bin, &["toggle"]);
+        event("paint");
         focus("^Clippy$");
     };
     let key = |k| run("xdotool", &["key", k]);
     let paste = || {
         show();
         key("alt+Return");
-        pause(200);
+        event("closed");
     };
     let ui = |action, label| run("python3", &["tests/support/access.py", action, label]);
+    let dismiss = |app: &Child, label| {
+        ui("click", label);
+        // AT-SPI acknowledges activation before GTK closes the dialog.
+        wait("consent dialog closed", || {
+            !Command::new("xdotool")
+                .args(["search", "--onlyvisible", "--pid", &app.id().to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        });
+    };
     let preferences = || {
         show();
         key("ctrl+comma");
-        pause(250);
+        event("preferences");
     };
     let close = || {
         focus("Clippy Preferences");
         key("Escape");
+        wait("Preferences hidden", || !visible("Clippy Preferences"));
     };
     let check_chord = || {
+        wait("complete shortcut", || state().keys.len() >= 4);
         let ctrl = 0xffe3;
         assert!(std::mem::take(&mut state().keys) == [(ctrl, 1), (118, 1), (118, 0), (ctrl, 0)]);
     };
@@ -625,13 +676,14 @@ fn application_consent() {
     let unavailable = start();
     preferences();
     wait("first check", || state().checks > 0);
-    pause(810);
+    pause(1050); // Two timer ticks during one 1150 ms reply.
     close();
     pause(1500);
     assert_eq!(state().checks, 1, "checks after Preferences closed");
     state().slow = false;
     preferences();
-    pause(1000);
+    wait("probe on reopen", || state().checks >= 2);
+    pause(1000); // No retry over two ticks.
     assert_eq!(state().checks, 2, "retried missing backend");
     close();
     quit(unavailable);
@@ -649,16 +701,17 @@ fn application_consent() {
     source
         .set(vec![("text/plain".into(), b"sample".to_vec())])
         .unwrap();
-    pause(300);
+    event("committed");
     source
         .set(vec![("text/plain".into(), b"newer".to_vec())])
         .unwrap();
-    pause(300);
+    event("committed");
     show();
-    key("Down");
+    key("s");
+    event("query");
     key("alt+Return");
-    ui("click", "Not now");
-    pause(300);
+    dismiss(&app, "Not now");
+    event("committed");
     assert!(
         Command::new("xclip")
             .args(["-selection", "clipboard", "-o"])
@@ -675,9 +728,9 @@ fn application_consent() {
 
     let app = start();
     paste();
-    ui("click", "Continue");
+    dismiss(&app, "Continue");
     wait("refusal", || state().calls == 3);
-    pause(200);
+    disconnected(&bus, state().client.clone());
     paste();
     ui("absent", "Continue");
     preferences();
@@ -691,7 +744,7 @@ fn application_consent() {
     close();
     show();
     key("alt+Return");
-    pause(110);
+    event("closed");
     let client = state().client.clone();
     let path = format!("{PATH}/request/{}/start", client[1..].replace('.', "_"));
     let opts = Options::from([
@@ -718,18 +771,18 @@ fn application_consent() {
     close();
     show();
     run("xdotool", &["keydown", "Alt_L", "key", "Return"]);
+    event("paste-request");
     pause(150);
     assert!(state().keys.is_empty());
     run("xdotool", &["keyup", "Alt_L"]);
-    pause(200);
     check_chord();
     show();
     run("xdotool", &["keydown", "Alt_L", "key", "Return"]);
-    pause(650);
+    let requested = event("paste-request");
+    assert!((500_000..750_000).contains(&(event("closed") - requested)));
     run("xdotool", &["keyup", "Alt_L"]);
-    pause(200);
     assert!(state().keys.is_empty());
-    modifier_wait(show, &fake, &source);
+    modifier_wait(show, event, &fake, &source);
     quit(app);
 
     state().pending = false;
@@ -742,10 +795,10 @@ fn application_consent() {
     wait("restore", || state().restore.as_deref() == Some(token));
     ui("absent", "Continue");
     show();
-    let now = Instant::now();
     key("Return");
-    wait("ordinary paste", || state().keys.len() == 4);
-    assert!(now.elapsed() < Duration::from_millis(300));
+    let requested = event("paste-request");
+    let elapsed = event("pasted") - requested;
+    assert!(elapsed < 300_000, "ordinary paste took {elapsed} µs");
     check_chord();
     preferences();
     ui("see", "Keyboard access allowed");
@@ -755,8 +808,10 @@ fn application_consent() {
     ui("see", "Keyboard access not allowed");
     close();
     paste();
-    ui("click", "Continue");
-    pause(400);
+    dismiss(&app, "Continue");
+    preferences();
+    ui("see", "Keyboard access allowed");
+    close();
     assert!(state().keys.is_empty());
     paste();
     check_chord();
