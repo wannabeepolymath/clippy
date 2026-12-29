@@ -440,3 +440,6 @@ mod x11 {
         assert!(!state.mods.contains(ModMask::M1));
     }
 }
+
+#[path = "support/portal.rs"]
+mod portal;
