@@ -4,7 +4,9 @@ use gtk::{
     gio,
     glib::{self, prelude::*, variant::ObjectPath, Variant},
 };
-use std::{collections::HashMap, env, fs, process::Command, time::Duration};
+use std::{
+    cell::Cell, collections::HashMap, env, fs, path::Path, process::Command, rc::Rc, time::Duration,
+};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const ITEM: &str = "org.kde.StatusNotifierItem";
@@ -20,7 +22,7 @@ fn tray() {
         _ => {
             for mode in ["missing", "isolated"] {
                 let mut cmd = Command::new("timeout");
-                cmd.arg("20");
+                cmd.arg("30");
                 if mode == "isolated" {
                     cmd.arg("dbus-run-session").arg("--");
                 } else {
@@ -87,6 +89,14 @@ fn cpu_ticks() -> u64 {
         .sum()
 }
 
+async fn idle(label: &str) {
+    let start = cpu_ticks();
+    glib::timeout_future(Duration::from_secs(3)).await;
+    let used = cpu_ticks() - start;
+    eprintln!("{label}: {used} CPU ticks over 3s");
+    assert!(used < 15);
+}
+
 async fn panel() {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
     let info = gio::DBusNodeInfo::for_xml(
@@ -96,6 +106,15 @@ async fn panel() {
     )
     .unwrap();
     let (tx, registrations) = async_channel::unbounded();
+    let (events, actions) = async_channel::unbounded();
+    let tray = Tray::new(move |a| events.try_send(a).unwrap()).unwrap();
+    idle("No watcher").await;
+    assert!(actions.is_empty() && registrations.is_empty());
+    own(&bus, true).await;
+    glib::timeout_future(Duration::from_millis(200)).await;
+
+    let silent = Rc::new(Cell::new(false));
+    let muted = silent.clone();
     let watcher = bus
         .register_object(
             "/StatusNotifierWatcher",
@@ -105,31 +124,81 @@ async fn panel() {
             let name = args.child_get::<String>(0);
             assert_eq!(Some(name.as_str()), sender);
             tx.try_send(name).unwrap();
-            reply.return_value(None);
+            if !muted.get() {
+                reply.return_value(None);
+            }
         })
         .build()
         .unwrap();
 
-    let (tx, actions) = async_channel::unbounded();
-    let tray = Tray::new(move |a| tx.try_send(a).unwrap()).unwrap();
-    let start = cpu_ticks();
-    glib::timeout_future(Duration::from_secs(3)).await;
-    let used = cpu_ticks() - start;
-    eprintln!("No watcher: {used} CPU ticks over 3s");
-    assert!(used < 15);
-    assert!(actions.is_empty() && registrations.is_empty());
-    own(&bus, true).await;
+    glib::timeout_future(Duration::from_millis(1500)).await;
+    assert_eq!(registrations.len(), 1, "watcher exported its object late");
     let name = registrations.recv().await.unwrap();
     own(&bus, false).await;
     own(&bus, true).await;
     assert_eq!(registrations.recv().await.unwrap(), name);
+    glib::timeout_future(Duration::from_millis(1500)).await;
+    assert!(registrations.is_empty());
+    let theme = env::var_os("XDG_RUNTIME_DIR")
+        .map(|p| Path::new(&p).join(format!("clippy-tray-{}", std::process::id())));
+    if let Some(dir) = &theme {
+        assert!(dir.join("clippy-tray.png").is_file());
+    }
     drop(tray);
+    const BUS: &str = "org.freedesktop.DBus";
+    let owner = || call(&bus, BUS, "/org/freedesktop/DBus", BUS, "NameHasOwner", (&name,));
+    let mut owned = true;
+    for _ in 0..40 {
+        owned = owner().await.child_get::<bool>(0);
+        if !owned {
+            break;
+        }
+        glib::timeout_future(Duration::from_millis(25)).await;
+    }
+    if let Some(dir) = theme {
+        assert_eq!(
+            (owned, dir.join("clippy-tray.png").exists(), dir.exists()),
+            (false, false, false)
+        );
+    }
+    assert!(!owned);
+
+    for method in ["EventGroup", "Event"] {
+        let (tx, clicks) = async_channel::unbounded();
+        let handle = Rc::new(Cell::new(None));
+        let quit = handle.clone();
+        let tray = Tray::new(move |a| {
+            tx.try_send(a).unwrap();
+            if a == TrayAction::Quit {
+                drop(quit.take());
+            }
+        })
+        .unwrap();
+        handle.set(Some(tray));
+        let service = registrations.recv().await.unwrap();
+        let click = |id: i32| (id, "clicked", 0.to_variant(), 0u32);
+        if method == "Event" {
+            call(&bus, &service, "/Menu", MENU, method, click(4)).await;
+        } else {
+            let group = (vec![click(4), click(3)],);
+            call(&bus, &service, "/Menu", MENU, method, group).await;
+        }
+        assert_eq!(clicks.recv().await, Ok(TrayAction::Quit));
+        assert!(clicks.is_empty());
+    }
 
     let (tx, actions) = async_channel::unbounded();
     let tray = Tray::new(move |a| tx.try_send(a).unwrap()).unwrap();
     let service = registrations.recv().await.unwrap();
     assert_ne!(name, service);
     check_panel(&bus, &service, &tray, &actions).await;
+    silent.set(true);
+    own(&bus, false).await;
+    own(&bus, true).await;
+    glib::timeout_future(Duration::from_secs(5)).await;
+    assert_eq!(registrations.len(), 3);
+    idle("Unresponsive watcher").await;
+    assert_eq!(registrations.len(), 3);
     bus.unregister_object(watcher).unwrap();
 }
 
@@ -186,9 +255,18 @@ async fn check_panel(
         assert!(bytes.chunks_exact(4).any(|p| p[0] > 180 && p[1] > 180));
         assert!(bytes.chunks_exact(4).any(|p| p[0] > 160 && p[1] < 100));
     }
-    for method in ["Activate", "SecondaryActivate"] {
+    for key in ["AttentionIconName", "OverlayIconName"] {
+        assert_eq!(props[key].str(), Some(""));
+    }
+    for key in ["AttentionIconPixmap", "OverlayIconPixmap"] {
+        assert_eq!(props[key].type_().as_str(), "a(iiay)");
+        assert_eq!(props[key].n_children(), 0);
+    }
+    call(bus, service, item, ITEM, "Scroll", (1, "vertical")).await;
+    assert!(actions.is_empty());
+    for method in ["Activate", "SecondaryActivate", "ContextMenu"] {
         call(bus, service, item, ITEM, method, (10, 20)).await;
-        assert_eq!(actions.try_recv(), Ok(TrayAction::Toggle));
+        assert_eq!(actions.recv().await, Ok(TrayAction::Toggle));
     }
 
     let path = props["Menu"].get::<ObjectPath>().unwrap();
@@ -233,7 +311,7 @@ async fn check_panel(
         menu("Event", (id, "clicked", 0.to_variant(), 0u32).to_variant())
             .await
             .unwrap();
-        assert_eq!(actions.try_recv(), Ok(action));
+        assert_eq!(actions.recv().await, Ok(action));
     }
     let grouped = menu(
         "GetGroupProperties",
@@ -255,7 +333,7 @@ async fn check_panel(
     ];
     let errors = menu("EventGroup", (clicks,).to_variant()).await.unwrap();
     assert!(errors.child_get::<Vec<i32>>(0).is_empty());
-    assert_eq!(actions.try_recv(), Ok(TrayAction::PauseChanged(true)));
+    assert_eq!(actions.recv().await, Ok(TrayAction::PauseChanged(true)));
     assert!(actions.is_empty());
 
     let (tx, rx) = async_channel::unbounded();
@@ -291,6 +369,6 @@ async fn check_panel(
         )
         .await
         .unwrap();
-        assert_eq!(actions.try_recv(), Ok(TrayAction::PauseChanged(!paused)));
+        assert_eq!(actions.recv().await, Ok(TrayAction::PauseChanged(!paused)));
     }
 }
