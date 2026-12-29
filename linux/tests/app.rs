@@ -258,7 +258,7 @@ fn resident_clipboard_and_popup() {
     };
     let invalid = "size = [";
     fs::write(session.config(), invalid).unwrap();
-    let mut app = session.start(&[]);
+    let mut app = session.start(&["--background"]);
     for text in ["older recipe", "newest note", "newest note"] {
         session.copy(text);
         app.event("committed");
@@ -312,7 +312,7 @@ fn resident_clipboard_and_popup() {
     assert_eq!(session.titles(), expected);
     fs::remove_file(session.config()).unwrap();
 
-    let mut app = session.start(&[]);
+    let mut app = session.start(&["--background"]);
     assert_eq!(session.titles(), expected);
     session.invoke(&["toggle"]);
     app.event("paint");
@@ -341,6 +341,38 @@ fn resident_clipboard_and_popup() {
         assert_eq!(session.titles().len(), 3);
     }
     formatted_selection_obeys_settings(&session);
+}
+
+#[test]
+fn background_preserves_hidden_and_visible_popups() {
+    desktop(|s| {
+        let mut app = s.start(&["--background"]);
+        for expected in ["paint", "closed"] {
+            s.invoke(&["--background"]);
+            assert!(app.events.recv_timeout(Duration::from_millis(150)).is_err());
+            s.invoke(&["toggle"]);
+            app.event(expected);
+        }
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+    });
+}
+
+#[test]
+fn invalid_arguments_print_help_and_fail() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_clippy"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--background"));
+    for args in [&["--unknown"][..], &["--background", "toggle"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, help.stdout);
+    }
 }
 
 #[test]
@@ -373,7 +405,7 @@ fn formatted_selection_obeys_settings(session: &Session) {
             format!("remove_formatting_by_default = {plain}"),
         )
         .unwrap();
-        let mut app = session.start(&[]);
+        let mut app = session.start(&["--background"]);
         let rich = vec![
             (TEXT.into(), b"hello".to_vec()),
             ("text/html".into(), b"<b>hello</b>".to_vec()),
@@ -452,12 +484,12 @@ fn benchmark() {
         eprintln!("History size: {size}");
         let mut cold = Vec::new();
         for _ in 0..4 {
-            let mut app = session.start(&[]);
+            let mut app = session.start(&["--background"]);
             cold.push(app.startup);
             session.invoke(&["quit"]);
             finish(&mut app.child);
         }
-        let mut app = session.start(&[]);
+        let mut app = session.start(&["--background"]);
         cold.push(app.startup);
         report("cold", cold);
         let mut copies = Vec::new();
@@ -600,7 +632,7 @@ fn seed_205(s: &Session) {
 fn settings_recovery(s: &Session, text: &str, count: usize) {
     seed_205(s);
     fs::write(s.config(), text).unwrap();
-    let mut app = s.start(&[]);
+    let mut app = s.start(&["--background"]);
     s.copy("skip");
     if count == 207 {
         app.event("committed");
@@ -626,7 +658,7 @@ fn settings_recovery(s: &Session, text: &str, count: usize) {
 fn parse_error_keeps_settings_private() {
     desktop(|s| {
         fs::write(s.config(), "ignore_regexp = ['private-pattern'").unwrap();
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         s.invoke(&["quit"]);
         finish(&mut app.child);
         let log = fs::read_to_string(s.root.join("stderr")).unwrap();
@@ -639,7 +671,7 @@ fn parse_error_keeps_settings_private() {
 fn non_regular_settings_do_not_block_startup() {
     desktop(|s| {
         run("mkfifo", &[s.config().to_str().unwrap()]);
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         s.copy("recording");
         app.event("committed");
         s.invoke(&["quit"]);
@@ -656,7 +688,7 @@ fn existing_directories_become_private() {
             fs::create_dir_all(dir).unwrap();
             fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         s.invoke(&["quit"]);
         finish(&mut app.child);
         for dir in dirs {
@@ -712,7 +744,7 @@ fn zero_capacity_refreshes_after_eviction() {
 #[test]
 fn missing_contents_do_not_replace_clipboard() {
     desktop(|s| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         s.copy("external");
         app.event("committed");
         s.invoke(&["toggle"]);
@@ -925,7 +957,7 @@ fn paste_to_focused_field() {
         s.focus_target("PasteTarget");
         wait(&|| target.is_active());
         let source = Clipboard::connect(|_| {}).unwrap();
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         s.copy("selected text");
         app.event("committed");
         // The reopen case runs synchronously in reopening_cancels_paste.
@@ -993,7 +1025,7 @@ fn paste_to_focused_field() {
                 format!("paste_by_default = {shift}\npaste_with_shift = {shift}"),
             )
             .unwrap();
-            let mut app = s.start(&[]);
+            let mut app = s.start(&["--background"]);
             s.copy("selected text");
             app.event("committed");
             s.copy("other text");
@@ -1035,7 +1067,7 @@ fn unavailable_paste_still_copies() {
             )
         };
         std::os::unix::fs::symlink(&path, &alias).unwrap();
-        let app = s.launch(s.command().env(var, &alias));
+        let app = s.launch(s.command().arg("--background").env(var, &alias));
         fs::remove_file(&alias).unwrap();
         for text in ["first sample", "second sample"] {
             s.copy(text);
@@ -1098,7 +1130,7 @@ fn bottom_pins_on_startup() {
     desktop(|s| {
         pin_fixture(s);
         fs::write(s.config(), "pin_to = 'bottom'").unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         check_bottom(s, &app);
     });
 }
@@ -1145,7 +1177,7 @@ fn live_preferences_survive_restart() {
     desktop(|s| {
         pin_fixture(s);
         fs::write(s.config(), "size = 2").unwrap();
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         preferences(s, &app);
         history_size(s);
         s.key("Down");
@@ -1162,7 +1194,7 @@ fn live_preferences_survive_restart() {
         check_bottom(s, &app);
         s.invoke(&["quit"]);
         finish(&mut app.child);
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let config: clippy::settings::Config =
             toml::from_str(&fs::read_to_string(s.config()).unwrap()).unwrap();
         assert_eq!(config.history.size, 1);
@@ -1179,7 +1211,7 @@ fn one_copy_pause_is_consumed() {
             "ignore_events = true\nignore_only_next_event = true",
         )
         .unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         assert!(!paused(bus, &name).await);
         s.popup(&app);
@@ -1214,7 +1246,7 @@ fn text_and_image_previews() {
         )
         .unwrap();
         let source = Clipboard::connect(|_| {}).unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         image_copy(&source, 64, 64);
         app.event("committed");
         s.copy("preview this");
@@ -1277,7 +1309,7 @@ fn benchmark_actions(s: &Session, app: &Resident) {
 #[test]
 fn double_toggle_leaves_popup_hidden() {
     desktop(|s| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let mut first = s.command().arg("toggle").spawn().unwrap();
         s.invoke(&["toggle"]);
         finish(&mut first);
@@ -1290,7 +1322,7 @@ fn double_toggle_leaves_popup_hidden() {
 #[test]
 fn immediate_selection_uses_new_query() {
     desktop(|s| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         for clip in ["zebra", "otter"] {
             s.copy(clip);
             app.event("committed");
@@ -1312,7 +1344,7 @@ fn unrelated_edit_keeps_unbounded_history() {
     desktop(|s| {
         seed_205(s);
         fs::write(s.config(), "size = [").unwrap();
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         s.copy("additional");
         app.event("committed");
         preferences(s, &app);
@@ -1324,7 +1356,7 @@ fn unrelated_edit_keeps_unbounded_history() {
         assert_eq!(s.titles().len(), 206);
         s.invoke(&["quit"]);
         finish(&mut app.child);
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         assert_eq!(s.titles().len(), 206);
         preferences(s, &app);
         history_size(s);
@@ -1339,7 +1371,7 @@ fn unrelated_edit_keeps_unbounded_history() {
 #[test]
 fn pause_recording_takes_effect_immediately() {
     with_panel(async |s, bus, items| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         assert!(!paused(bus, &name).await);
         click(bus, &name, 3).await;
@@ -1385,7 +1417,7 @@ fn consuming_pause_preserves_current_file() {
     ] {
         desktop(|s| {
             fs::write(s.config(), pause).unwrap();
-            let app = s.start(&[]);
+            let app = s.start(&["--background"]);
             let edited =
                 format!("# personal settings\nsize = 350\n{current}[future]\nflag = true\n");
             fs::write(s.config(), &edited).unwrap();
@@ -1412,7 +1444,7 @@ fn consuming_pause_preserves_current_file() {
 fn queued_thumbnails_survive_reopening() {
     desktop(|s| {
         let source = Clipboard::connect(|_| {}).unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         for width in 4000..4004 {
             image_copy(&source, width, 3000);
             app.event("committed");
@@ -1511,7 +1543,7 @@ async fn paused(bus: &gio::DBusConnection, name: &str) -> bool {
 #[test]
 fn tray_pause_and_resume() {
     with_panel(async |s, bus, items| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         for expected in [true, false] {
             click(bus, &name, 2).await;
@@ -1536,7 +1568,7 @@ fn tray_pause_and_resume() {
 #[test]
 fn tray_activate_and_quit() {
     with_panel(async |s, bus, items| {
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         let name = registered(items).await;
         for event in ["paint", "closed"] {
             call(bus, &name, "/StatusNotifierItem", ITEM, "Activate", (0, 0)).await;
@@ -1555,7 +1587,7 @@ fn tray_activate_and_quit() {
 fn tray_visibility_changes_live() {
     with_panel(async |s, bus, items| {
         fs::write(s.config(), "show_tray_icon = false\n").unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         preferences(s, &app);
         glib::timeout_future(Duration::from_millis(200)).await;
         assert!(items.is_empty());
@@ -1587,6 +1619,7 @@ fn benchmark_tray_idle() {
     with_panel(async |s, bus, items| {
         let mut app = s.launch(
             Command::new("/target/release/clippy")
+                .arg("--background")
                 .env("XDG_DATA_HOME", s.root.join("data"))
                 .env("XDG_CONFIG_HOME", s.root.join("config")),
         );
@@ -1614,7 +1647,7 @@ fn benchmark_tray_idle() {
 fn paused_offer_stays_private_after_resume() {
     with_panel(async |s, bus, items| {
         fs::write(s.config(), "ignore_events = true").unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         let (tx, rx) = channel();
         let _observer = Clipboard::connect(move |copy| {
@@ -1639,7 +1672,7 @@ fn paused_offer_stays_private_after_resume() {
 fn ignored_offers() {
     desktop(|s| {
         fs::write(s.config(), "ignored_kinds = ['application/x-private']").unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let source = Clipboard::connect(|_| {}).unwrap();
         for kind in ["application/x-private", "org.nspasteboard.ConcealedType"] {
             source
@@ -1666,7 +1699,7 @@ fn unknown_application() {
                 format!("ignored_apps = {apps}\nignore_all_apps_except_listed = {allowlist}"),
             )
             .unwrap();
-            let mut app = s.start(&[]);
+            let mut app = s.start(&["--background"]);
             s.copy("ordinary");
             if allowlist {
                 thread::sleep(Duration::from_millis(200));
@@ -1687,7 +1720,7 @@ fn unknown_application() {
 #[test]
 fn selection_after_resume_moves_entry_to_top() {
     with_panel(async |s, bus, items| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         for text in ["older", "newer"] {
             s.copy(text);
@@ -1725,7 +1758,7 @@ fn only_an_explicit_limit_trims_existing_history() {
                 _ => fs::write(s.config(), setting).unwrap(),
             }
             for _ in 0..2 {
-                let mut app = s.start(&[]);
+                let mut app = s.start(&["--background"]);
                 counts.push(s.titles().len());
                 s.invoke(&["quit"]);
                 finish(&mut app.child);
@@ -1740,7 +1773,7 @@ fn only_an_explicit_limit_trims_existing_history() {
 #[test]
 fn new_history_uses_default_limit() {
     desktop(|s| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let source = Clipboard::connect(|_| {}).unwrap();
         for i in 0..201 {
             source
@@ -1757,7 +1790,7 @@ fn automatic_reset_preserves_edits_after_preferences() {
     desktop(|s| {
         let pause = "ignore_events = true\nignore_only_next_event = true\n";
         fs::write(s.config(), pause).unwrap();
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         preferences(s, &app);
         s.key("Escape");
         let edits = "size = 350\nignore_regexp = ['^skip']\nfuture = true\n";
@@ -1767,7 +1800,7 @@ fn automatic_reset_preserves_edits_after_preferences() {
         s.invoke(&["quit"]);
         finish(&mut app.child);
         assert!(fs::read_to_string(s.config()).unwrap().ends_with(edits));
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         s.copy("skip this");
         thread::sleep(Duration::from_millis(180));
         s.copy("ordinary");
@@ -1779,7 +1812,7 @@ fn automatic_reset_preserves_edits_after_preferences() {
 #[test]
 fn pause_survives_failed_trim() {
     with_panel(async |s, bus, items| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         for text in ["older", "newer"] {
             s.copy(text);
@@ -1814,7 +1847,7 @@ sqlite3.connect(sys.argv[1]).execute("CREATE TRIGGER fail BEFORE DELETE ON items
 #[test]
 fn tray_save_failure_is_reported() {
     with_panel(async |s, bus, items| {
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let name = registered(items).await;
         fs::create_dir(s.config()).unwrap();
         for expected in [true, false] {
@@ -1896,6 +1929,7 @@ fn lost_clipboard_exits_and_restarts() {
             });
             let app = s.launch(
                 s.command()
+                    .arg("--background")
                     .env("WAYLAND_SOCKET", "0")
                     .env("WAYLAND_DISPLAY", alias)
                     .stdin(OwnedFd::from(gtk)),
@@ -1907,7 +1941,7 @@ fn lost_clipboard_exits_and_restarts() {
             app
         } else {
             use x11rb::protocol::xproto::ConnectionExt;
-            let app = s.start(&[]);
+            let app = s.start(&["--background"]);
             s.copy("select");
             app.event("committed");
             s.popup(&app);
@@ -1940,7 +1974,7 @@ fn lost_clipboard_exits_and_restarts() {
                 .count(),
             1
         );
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         s.copy("recovered");
         app.event("committed");
         s.invoke(&["quit"]);
@@ -1952,7 +1986,7 @@ fn lost_clipboard_exits_and_restarts() {
 fn closed_previews_stop_work() {
     desktop(|s| {
         fs::write(s.config(), "preview_automatic = false").unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         let source = Clipboard::connect(|_| {}).unwrap();
         let copy = || image_copy(&source, 4000, 3000);
         copy();
@@ -1988,7 +2022,7 @@ fn closed_previews_stop_work() {
 fn legacy_thumbnail_height_survives_unrelated_save() {
     desktop(|s| {
         fs::write(s.config(), "thumbnail_height = 128").unwrap();
-        let app = s.start(&[]);
+        let app = s.start(&["--background"]);
         preferences(s, &app);
         s.key("Tab");
         s.key("space");
@@ -2034,13 +2068,16 @@ fn application_icons_match_their_hicolor_sizes() {
 fn shortcuts_do_not_show_startup_errors() {
     assert!(glib::user_runtime_dir().join("desktop.log").is_file());
     assert!(env::var_os("DISPLAY").is_none());
-    for action in ["toggle", "quit"] {
+    for action in ["toggle", "quit", "--background"] {
         let output = Command::new("timeout")
             .args(["5", env!("CARGO_BIN_EXE_clippy"), action])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(!output.stderr.is_empty());
+        if action == "--background" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Clippy: failed to start"));
+        }
     }
 }
 
@@ -2048,7 +2085,7 @@ fn shortcuts_do_not_show_startup_errors() {
 fn global_shortcut_without_portal() {
     desktop(|s| {
         fs::write(s.config(), "global_shortcut = true").unwrap();
-        let mut app = s.start(&[]);
+        let mut app = s.start(&["--background"]);
         preferences(s, &app);
         s.key("Escape");
         s.invoke(&["quit"]);

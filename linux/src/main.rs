@@ -5,13 +5,14 @@ use gtk::{gio, glib, prelude::*};
 use rustix::process::Signal;
 use std::{cell::OnceCell, rc::Rc};
 
-const HELP: &str = "Usage: clippy [toggle|quit]
+const HELP: &str = "Usage: clippy [--background|toggle|quit]
 
-  clippy          Start recording, or show history if already running
-  clippy toggle   Show or hide history (bind this command to a shortcut)
-  clippy quit     Stop recording and exit
-  -h, --help      Show this help
-  -V, --version   Print the version";
+  clippy               Show history and start recording if needed
+  clippy --background  Start hidden if not already running
+  clippy toggle        Show or hide history (bind this command to a shortcut)
+  clippy quit          Stop recording and exit
+  -h, --help           Show this help
+  -V, --version        Print the version";
 
 fn main() -> glib::ExitCode {
     let args: Vec<_> = std::env::args_os()
@@ -23,7 +24,7 @@ fn main() -> glib::ExitCode {
             println!("Clippy {}", env!("CARGO_PKG_VERSION"))
         }
         [] => return run(&args),
-        [arg] if arg == "toggle" || arg == "quit" => return run(&args),
+        [arg] if matches!(arg.as_str(), "--background" | "toggle" | "quit") => return run(&args),
         _ => {
             eprintln!("{HELP}");
             return glib::ExitCode::FAILURE;
@@ -52,7 +53,7 @@ fn run(args: &[String]) -> glib::ExitCode {
         }
         match resident.get_or_init(|| App::start(application)) {
             Ok(app) => {
-                if action == Some("toggle") || command.is_remote() {
+                if action != Some("--background") {
                     app.show(action == Some("toggle"));
                 }
             }

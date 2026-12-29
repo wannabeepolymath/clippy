@@ -88,7 +88,7 @@ def saved():
 
 def start():
     global proc
-    proc = subprocess.Popen(["clippy"], stderr=subprocess.PIPE)
+    proc = subprocess.Popen(["clippy", "--background"], stderr=subprocess.PIPE)
     wait(4, lambda: bus.name_has_owner("io.github.wannabeepolymath.Clippy"))
     wait(0.6)
 

@@ -12,6 +12,7 @@ mod theme;
 
 use clippy_core::PinTo;
 use gtk::{accessible::Property, gdk, glib, prelude::*};
+#[cfg(feature = "layer-shell")]
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use list::Section;
 pub use list::THUMBNAIL_SIZE;
@@ -132,6 +133,7 @@ impl Popup {
             .default_width(450)
             .css_classes(["clippy-popup"])
             .build();
+        #[cfg(feature = "layer-shell")]
         if gtk::prelude::WidgetExt::display(&window)
             .backend()
             .is_wayland()

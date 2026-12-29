@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Clippy clipboard manager for Linux"
 
+[features]
+default = ["layer-shell"]
+layer-shell = ["dep:gtk4-layer-shell"]
+
 [dependencies]
 clippy-core = { path = "../core" }
 rustix = { version = "1", features = ["event", "fs", "pipe", "process"] }
@@ -13,7 +17,7 @@ wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.14", features = ["xfixes", "xkb", "xtest"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
-gtk4-layer-shell = "0.9"
+gtk4-layer-shell = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 async-channel = "2"
