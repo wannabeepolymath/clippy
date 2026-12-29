@@ -2,10 +2,18 @@
 FROM clippy-linux-dev
 # KWin ships with CAP_SYS_NICE, outside Docker's default capability set.
 # GNOME Shell checks for the seats directory to decide whether logind runs.
+# Only extract the consent dialog and application menu from Plasma, without installing its full session.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gnome-shell gnome-screenshot kwin-wayland kwin-common qt6-wayland xwayland \
       xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-kde \
       pipewire wireplumber wayland-utils x11-utils libei-dev \
-      python3-gi python3-dbus gir1.2-gtk-4.0 \
-    && rm -rf /var/lib/apt/lists/* \
+      python3-gi python3-dbus gir1.2-gtk-4.0 at-spi2-core plasma-workspace-data \
+    && cd /tmp && apt-get download plasma-workspace && dpkg-deb -x plasma-workspace*.deb plasma \
+    && mkdir -p /etc/xdg/menus \
+    && cp plasma/etc/xdg/menus/plasma-applications.menu /etc/xdg/menus/applications.menu \
+    && cp -r plasma/usr/lib/*/qt6/qml/org/kde/plasma/lookandfeel /usr/lib/*/qt6/qml/org/kde/plasma/ \
+    && mkdir -p /usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/qt6/qml/org/kde/plasma/workspace \
+    && cp -r plasma/usr/lib/*/qt6/qml/org/kde/plasma/workspace/dialogs /usr/lib/*/qt6/qml/org/kde/plasma/workspace/ \
+    && cp plasma/usr/lib/*/qt6/plugins/kf6/packagestructure/plasma_lookandfeel.so /usr/lib/*/qt6/plugins/kf6/packagestructure/ \
+    && rm -rf plasma plasma-workspace*.deb /var/lib/apt/lists/* \
     && setcap -r /usr/bin/kwin_wayland && rmdir /run/systemd/seats
