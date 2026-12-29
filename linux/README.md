@@ -111,3 +111,28 @@ linux/dev/run linux/dev/headless wayland cargo test -p clippy -- --test-threads=
 linux/dev/run linux/dev/headless x11 cargo test -p clippy -- --test-threads=1
 linux/dev/run linux/dev/widget-tests
 ```
+
+To exercise the installed packages, start with the local
+`clippy-linux-desktops-portal` image and an empty screenshot directory.
+Run one job at a time in disposable containers. The test removes the package
+at the end. It never needs the host display, session bus, home or clipboard.
+
+```sh
+out=$(mktemp -d)
+linux/packaging/build deb
+docker build -t clippy-installed-deb --target deb -f linux/dev/Dockerfile.installed target/packages
+linux/packaging/build noble
+docker build -t clippy-installed-noble --target noble -f linux/dev/Dockerfile.installed target/packages
+check_installed() {
+    docker run --rm --init --network none -v "$PWD/linux/dev:/test:ro" -v "$out:/out" \
+        "clippy-installed-$1" /test/installed-test "$2"
+}
+check_installed deb gnome
+check_installed deb kde
+check_installed deb x11
+check_installed noble sway
+```
+
+Inspect the PNGs in `$out` for panel icons, popup placement and scaling.
+The tray checks invoke the registered D-Bus menu. X11 uses Openbox with an
+explicit shortcut. Sway tests the regular window shipped for Ubuntu 24.04.
