@@ -1769,18 +1769,22 @@ fn only_an_explicit_limit_trims_existing_history() {
 
 #[test]
 fn startup_protects_oversized_limits_and_applies_valid_limits() {
-    for (setting, count, expected) in [
-        ("size = 50", 60, 50),
-        ("", 10_001, 10_001),
-        ("size = 9223372036854775808", 10_001, 10_001),
-    ] {
-        desktop(|s| {
-            seed(s, count);
+    desktop(|s| {
+        seed(s, 60);
+        fs::write(s.config(), "size = 50").unwrap();
+        let _app = s.start(&[]);
+        assert_eq!(s.history().unpinned().len(), 50);
+    });
+    desktop(|s| {
+        seed(s, 10_001);
+        for setting in ["", "size = 9223372036854775808"] {
             fs::write(s.config(), setting).unwrap();
-            let _app = s.start(&[]);
-            assert_eq!(s.history().unpinned().len(), expected);
-        });
-    }
+            let mut app = s.start(&[]);
+            assert_eq!(s.history().unpinned().len(), 10_001);
+            s.invoke(&["quit"]);
+            finish(&mut app.child);
+        }
+    });
 }
 
 #[test]
