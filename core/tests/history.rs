@@ -1122,3 +1122,83 @@ fn failed_contents_insert_restores_the_evicted_item() -> Result<()> {
     assert!(h.contents(old)?.is_empty());
     Ok(())
 }
+
+fn image(mib: usize, byte: u8) -> Content {
+    Content {
+        kind: "image/png".into(),
+        data: vec![byte; mib << 20],
+    }
+}
+
+#[test]
+fn committed_copies_survive_exit_before_checkpoint() -> Result<()> {
+    const CHILD_DB: &str = "CLIPPY_TEST_CRASH_DB";
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let mut h = History::open(path.as_ref(), Settings::default())?;
+        let pin = add(&mut h, "pin", 1);
+        h.toggle_pin(pin)?;
+        h.add(vec![image(6, 42)], None, 2)?;
+        // Exit with the connection open, bypassing History and SQLite destructors.
+        std::process::exit(0);
+    }
+
+    let dir = TempDir::new("crash");
+    let path = dir.path();
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "committed_copies_survive_exit_before_checkpoint"])
+        .env(CHILD_DB, &path)
+        .status()?;
+    assert!(status.success());
+    assert!(path.metadata()?.len() < 6 << 20);
+    assert!(path.with_extension("sqlite-wal").metadata()?.len() > 6 << 20);
+    let h = History::open(&path, Settings::default())?;
+    assert!(path.metadata()?.len() > 6 << 20);
+    assert_eq!(ids(h.pinned()), [1]);
+    assert_eq!(ids(h.unpinned()), [2]);
+    assert_eq!(h.contents(1)?, [plain("pin")]);
+    assert!(h.contents(2)? == [image(6, 42)]);
+    Ok(())
+}
+
+#[test]
+fn idle_and_close_checkpoint_without_new_writes() -> Result<()> {
+    memory().checkpoint()?;
+    let dir = TempDir::new("idle");
+    let path = dir.path();
+    let mut h = History::open(&path, Settings::default())?;
+    h.checkpoint()?;
+    // Keep another connection open to rule out SQLite's last-close checkpoint.
+    let db = Connection::open(&path)?;
+    db.execute_batch("SELECT count(*) FROM items")?;
+    let start = path.metadata()?.len();
+    h.add(vec![image(6, 1)], None, 1)?;
+    assert_eq!(path.metadata()?.len(), start);
+    h.checkpoint()?;
+    let flushed = path.metadata()?.len();
+    assert!(flushed > start);
+    h.checkpoint()?;
+    assert_eq!(path.metadata()?.len(), flushed);
+    h.add(vec![image(6, 2)], None, 2)?;
+    assert_eq!(path.metadata()?.len(), flushed);
+    drop(h);
+    assert!(path.metadata()?.len() > flushed);
+    Ok(())
+}
+
+#[test]
+fn continuous_writes_checkpoint_only_over_the_wal_limit() -> Result<()> {
+    let dir = TempDir::new("wal-limit");
+    let path = dir.path();
+    let mut h = History::open(&path, Settings::default())?;
+    let start = path.metadata()?.len();
+    for i in 1..=8 {
+        assert_eq!(path.metadata()?.len(), start);
+        h.add(vec![image(16, i)], None, i.into())?;
+    }
+    assert!(path.metadata()?.len() > 128 << 20);
+    assert_eq!(path.with_extension("sqlite-wal").metadata()?.len(), 0);
+    add(&mut h, "next", 9);
+    assert_eq!(h.unpinned().len(), 9);
+    assert!(h.contents(8)? == [image(16, 8)]);
+    Ok(())
+}

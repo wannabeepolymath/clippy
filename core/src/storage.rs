@@ -1,5 +1,5 @@
 use crate::{content::display_title, Content, Item, Result, Settings};
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{ffi, params, Connection, OpenFlags, Transaction};
 use std::{cmp::Reverse, collections::HashSet, path::Path};
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -37,6 +37,32 @@ pub fn open(path: &Path) -> Result<Connection> {
     )?)
 }
 
+// Enough for an 80 MiB clip plus a burst of smaller copies between idle periods.
+// SQLite reports live frames, unlike file length which includes recycled space.
+const WAL_LIMIT: usize = 128 * 1024 * 1024;
+
+unsafe extern "C" fn limit_wal(
+    limit: *mut std::ffi::c_void,
+    db: *mut ffi::sqlite3,
+    name: *const std::ffi::c_char,
+    frames: i32,
+) -> i32 {
+    if frames as usize > limit.addr() {
+        // SAFETY: SQLite supplies both pointers after releasing the write lock.
+        // Don't report a failed save after commit. Retry on the next commit.
+        unsafe {
+            ffi::sqlite3_wal_checkpoint_v2(
+                db,
+                name,
+                ffi::SQLITE_CHECKPOINT_TRUNCATE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    ffi::SQLITE_OK
+}
+
 pub fn initialize(db: &mut Connection) -> Result<()> {
     let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
     if !matches!(version, 0 | 1) {
@@ -44,6 +70,18 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
     }
     db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
+    let page_size: usize = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    // WAL header is 32 bytes, each frame has a 24-byte header.
+    let frames = (WAL_LIMIT - 32) / (page_size + 24);
+    // SAFETY: installing this static hook replaces SQLite's automatic checkpoint.
+    // Its argument is just a frame count, never dereferenced.
+    unsafe {
+        ffi::sqlite3_wal_hook(
+            db.handle(),
+            Some(limit_wal),
+            std::ptr::without_provenance_mut(frames),
+        );
+    }
     if version == 1 {
         return Ok(());
     }
