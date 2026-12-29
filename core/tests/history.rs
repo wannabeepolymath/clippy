@@ -977,10 +977,10 @@ fn advanced_ignore_rules_filter_only_matching_copies() -> Result<()> {
 #[test]
 fn ignore_backtrack_limit_suppresses_the_whole_copy() -> Result<()> {
     let mut h = History::in_memory(Settings {
-        ignore_regexp: vec![r"^(a|aa)+(?=b)".into()],
+        ignore_regexp: vec![r"^(a|aa)+\1(?=b)".into()],
         ..Settings::default()
     })?;
-    let clip = plain(&format!("{}{}", "a".repeat(24), "x".repeat(100_000)));
+    let clip = plain(&format!("{}x{}", "a".repeat(24), "b".repeat(100_000)));
     assert!(h
         .add(vec![clip, part(RTF, r"{\rtf1 note}")], None, 1)?
         .is_none());
