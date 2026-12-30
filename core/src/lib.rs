@@ -214,6 +214,42 @@ impl History {
         storage::contents(&self.db, id)
     }
 
+    /// Edit a clip in place. Omitted fields keep their values, including the title
+    /// when only the text changes. Changing text requires a single UTF-8 plain text
+    /// body, no images or files, and permission to discard any additional formats
+    /// via `allow_flatten`. The new text must not duplicate another clip.
+    pub fn edit(
+        &mut self,
+        id: i64,
+        title: Option<&str>,
+        text: Option<&str>,
+        allow_flatten: bool,
+    ) -> Result<()> {
+        let item = self
+            .pinned
+            .iter_mut()
+            .chain(&mut self.unpinned)
+            .find(|i| i.id == id)
+            .ok_or("History item not found")?;
+        let tx = self.db.transaction()?;
+        let text_changed = match text {
+            Some(text) => storage::edit_text(&tx, item, text, allow_flatten)?,
+            None => false,
+        };
+        let title = title.map(content::shortened);
+        if let Some(raw) = &title {
+            tx.execute("UPDATE items SET title=?1 WHERE id=?2", params![raw, id])?;
+        }
+        tx.commit()?;
+        if text_changed {
+            item.kinds.retain(|kind| kind == TEXT);
+        }
+        if let Some(raw) = title {
+            item.title = content::display_title(&raw, self.settings.show_special_symbols);
+        }
+        Ok(())
+    }
+
     /// Ignoring just the next event resets both ignore flags in settings().
     pub fn add(
         &mut self,
