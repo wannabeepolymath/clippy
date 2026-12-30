@@ -10,6 +10,12 @@ fixture() {
   printf '%s\n' "$2" > "$root/$1"
 }
 fixture bin/clippy executable
+fixture bin/tesseract executable
+chmod +x "$root/bin/tesseract"
+fixture share/tessdata/eng.traineddata model
+for name in leptonica tesseract tessdata_fast; do
+  fixture "share/licenses/$name/LICENSE" license
+done
 fixture share/licenses/clippy-clipboard/LICENSE MIT
 fixture "share/applications/$id.desktop" '[Desktop Entry]'
 fixture "share/metainfo/$id.metainfo.xml" "<component><id>$id</id></component>"
@@ -25,6 +31,18 @@ reject() {
   grep -Fq "$3" "$root/error"
 }
 sh verify "$root" 0.1.0 'Clippy 0.1.0'
+for file in bin/tesseract share/tessdata/eng.traineddata \
+  share/licenses/leptonica/LICENSE share/licenses/tesseract/LICENSE share/licenses/tessdata_fast/LICENSE; do
+  mv "$root/$file" "$root/removed"
+  reject 0.1.0 'Clippy 0.1.0' "$file"
+  mv "$root/removed" "$root/$file"
+done
+chmod -x "$root/bin/tesseract"
+reject 0.1.0 'Clippy 0.1.0' bin/tesseract
+chmod +x "$root/bin/tesseract"
+: > "$root/share/tessdata/eng.traineddata"
+reject 0.1.0 'Clippy 0.1.0' share/tessdata/eng.traineddata
+fixture share/tessdata/eng.traineddata model
 reject 0.1.0 'Clippy 0.1.1' 'Expected Clippy 0.1.0'
 reject '' 'Clippy ' 'Expected Clippy'
 rm "$root/share/icons/hicolor/64x64/apps/$id.png"

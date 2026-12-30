@@ -5,6 +5,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn selects_only_the_packaged_or_native_tesseract() {
+    assert_eq!(
+        tesseract_path(true),
+        std::path::Path::new("/app/bin/tesseract")
+    );
+    assert_eq!(
+        tesseract_path(false),
+        std::path::Path::new("/usr/bin/tesseract")
+    );
+}
+
 fn image() -> Pixbuf {
     let pixels = Pixbuf::new(Colorspace::Rgb, true, 8, 3, 2).unwrap();
     pixels.fill(0x123456ff);
