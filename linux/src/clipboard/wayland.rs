@@ -261,6 +261,8 @@ impl Wayland {
                 })
             }};
         }
+        // Optional on wlroots compositors. Never request activation or retain titles.
+        let _ = globals.bind::<manager::ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=1, ());
         let set: Box<dyn Fn(Offers)> =
             match globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ()) {
                 Ok(manager) => bind!(manager),
@@ -268,8 +270,6 @@ impl Wayland {
                     .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
                     .map_err(|_| "neither ext nor wlr data-control is advertised")?),
             };
-        // Optional on wlroots compositors. Never request activation or retain titles.
-        let _ = globals.bind::<manager::ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=1, ());
         // Ignore the initial selection just as on X11. Watch changes from now on.
         let observer = X11::observer();
         let mut state = State::default();
