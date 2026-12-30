@@ -75,7 +75,7 @@ pub(super) type Draft = (String, Vec<Content>);
 enum Command {
     #[cfg(test)]
     Hold(std::sync::mpsc::Receiver<()>),
-    Save(Vec<Content>, Sender<Result<Option<i64>>>),
+    Save(Vec<Content>, Option<String>, Sender<Result<Option<i64>>>),
     Read(i64, Sender<Result<Vec<Content>>>),
     Draft(i64, Sender<Result<Draft>>),
     OcrImage(i64, Sender<Result<Option<Content>>>),
@@ -107,8 +107,12 @@ impl Storage {
                         Command::Hold(release) => {
                             let _ = release.recv_timeout(std::time::Duration::from_secs(3));
                         }
-                        Command::Save(contents, done) => {
-                            let result = history.add(contents, None, gtk::glib::real_time() / 1000);
+                        Command::Save(contents, application, done) => {
+                            let result = history.add(
+                                contents,
+                                application.as_deref(),
+                                gtk::glib::real_time() / 1000,
+                            );
                             if let Ok(id) = result {
                                 view.lock().unwrap().recorded(&history, id);
                                 if id.is_some() {
@@ -201,9 +205,11 @@ impl Storage {
         self.rows.lock().unwrap()
     }
 
-    pub fn save(&self, contents: Vec<Content>) -> Save {
+    pub fn save(&self, contents: Vec<Content>, application: Option<String>) -> Save {
         let (done, result) = async_channel::bounded(1);
-        let _ = self.commands.send_blocking(Command::Save(contents, done));
+        let _ = self
+            .commands
+            .send_blocking(Command::Save(contents, application, done));
         result
     }
 
@@ -216,7 +222,7 @@ impl Storage {
             rows.settings.ignore_only_next_event = false;
         }
         // History checks pause before content. Never queue the skipped bytes.
-        self.save(Vec::new())
+        self.save(Vec::new(), None)
     }
 
     pub fn contents(&self, id: i64) -> Receiver<Result<Vec<Content>>> {

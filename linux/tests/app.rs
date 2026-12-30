@@ -2091,29 +2091,136 @@ fn ignored_offers() {
     });
 }
 
+// Keep the client that opened the X connection alive. In its default
+// background mode xclip forks after connecting, leaving a stale XRes PID.
+struct Xclip(Child);
+
+impl Xclip {
+    fn copy(program: &std::path::Path, text: &str) -> Self {
+        let mut owner = Self(
+            Command::new(program)
+                .args([
+                    "-quiet",
+                    "-selection",
+                    "clipboard",
+                    "-target",
+                    "UTF8_STRING",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        owner
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        owner
+    }
+}
+
+impl Drop for Xclip {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn x11_application_filter(allowlist: bool) {
+    desktop(|s| {
+        if s.wayland {
+            return;
+        }
+        let xclip = env::split_paths(&env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("xclip"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let other = s.root.join("XClip");
+        fs::copy(&xclip, &other).unwrap();
+        fs::write(
+            s.config(),
+            format!("ignored_apps = ['xclip']\nignore_all_apps_except_listed = {allowlist}"),
+        )
+        .unwrap();
+        let app = s.start(&["--background"]);
+        let (blocked, allowed) = if allowlist {
+            (other, xclip)
+        } else {
+            (xclip, other)
+        };
+        let _first = Xclip::copy(&blocked, "private");
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(s.paste(), "private");
+        assert!(s.titles().is_empty());
+        let _second = Xclip::copy(&allowed, "ordinary");
+        app.event("committed");
+        assert_eq!(s.titles(), ["ordinary"]);
+        assert_eq!(
+            s.history().unpinned()[0].application.as_deref(),
+            allowed.file_name().unwrap().to_str()
+        );
+    });
+}
+
+#[test]
+fn x11_application_exclusion() {
+    x11_application_filter(false);
+}
+
+#[test]
+fn x11_application_allowlist() {
+    x11_application_filter(true);
+}
+
 #[test]
 fn unknown_application() {
     desktop(|s| {
-        for (allowlist, apps) in [(true, "[]"), (true, "['Other']"), (false, "['Other']")] {
+        for (allowlist, apps, sandbox) in [
+            (true, "[]", false),
+            (true, "['xclip']", false),
+            (true, "['xclip']", true),
+            (false, "['xclip']", false),
+        ] {
             fs::write(
                 s.config(),
                 format!("ignored_apps = {apps}\nignore_all_apps_except_listed = {allowlist}"),
             )
             .unwrap();
-            let mut app = s.start(&["--background"]);
-            s.copy("ordinary");
+            let mut command = s.command();
+            if sandbox {
+                if s.wayland {
+                    continue;
+                }
+                command.env("FLATPAK_ID", "org.example.Clippy");
+            } else if !s.wayland {
+                // Exercise the X11 fallback in a Wayland session on Xvfb.
+                command
+                    .env("WAYLAND_DISPLAY", "missing-wayland")
+                    .env("GDK_BACKEND", "x11");
+            }
+            let mut app = s.launch(command.arg("--background"));
+            let _owner = if s.wayland {
+                s.copy("ordinary");
+                None
+            } else {
+                Some(Xclip::copy("xclip".as_ref(), "ordinary"))
+            };
             if allowlist {
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(500));
                 assert!(s.titles().is_empty());
             } else {
                 app.event("committed");
                 assert_eq!(s.titles(), ["ordinary"]);
+                assert!(s.history().unpinned()[0].application.is_none());
             }
             s.invoke(&["quit"]);
             finish(&mut app.child);
             let log = fs::read_to_string(s.root.join("stderr")).unwrap();
             assert_eq!(log.matches("cannot identify source apps").count(), 1);
-            assert!(!log.contains("Other") && !log.contains("ordinary"));
+            assert!(!log.contains("xclip") && !log.contains("ordinary"));
         }
     });
 }
