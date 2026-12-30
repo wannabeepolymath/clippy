@@ -82,7 +82,7 @@ func fixtures() -> [Clip] {
 // Pin order normally lives in preferences. The relationship itself is unordered.
 // For restore only, retain observed part order separately using the new permanent IDs.
 struct Order: Codable {
-  let pins: [String]
+  let pins: [PersistentIdentifier]
   let parts: [PersistentIdentifier]
 }
 
@@ -91,16 +91,18 @@ func save(_ clips: [Clip], to folder: URL, restoring: Bool) throws {
   let container = try ModelContainer(for: HistoryItem.self,
     configurations: ModelConfiguration(url: folder.appending(path: "Storage.sqlite"), cloudKitDatabase: .none))
   let context = ModelContext(container)
+  var pins: [HistoryItem] = []
   var parts: [HistoryItemContent] = []
   for clip in clips {
     let item = HistoryItem(clip)
     let contents = clip.contents.map(HistoryItemContent.init)
     item.contents = contents
     context.insert(item)
+    if item.pin != nil { pins.append(item) }
     parts += contents
   }
   try context.save()
-  let order = Order(pins: clips.compactMap(\.pin), parts: restoring ? parts.map(\.persistentModelID) : [])
+  let order = Order(pins: pins.map(\.persistentModelID), parts: restoring ? parts.map(\.persistentModelID) : [])
   try JSONEncoder().encode(order).write(to: folder.appending(path: "order.json"), options: .withoutOverwriting)
 }
 
@@ -109,7 +111,11 @@ func reopen(_ folder: URL) throws -> [Clip] {
   let container = try ModelContainer(for: HistoryItem.self,
     configurations: ModelConfiguration(url: folder.appending(path: "Storage.sqlite"), cloudKitDatabase: .none))
   let context = ModelContext(container)
-  let clips = try context.fetch(FetchDescriptor<HistoryItem>()).map { item in
+  let items = try context.fetch(FetchDescriptor<HistoryItem>())
+  let pinned = order.pins.map { id in items.first { $0.persistentModelID == id }! }
+  let unpinned = items.filter { $0.pin == nil }.sorted { $0.lastCopiedAt > $1.lastCopiedAt }
+  precondition(pinned.count + unpinned.count == items.count)
+  let clips = (pinned + unpinned).map { item in
     var parts = item.contents
     if !order.parts.isEmpty {
       // Equal decoded and fetched SwiftData IDs can have different hashes.
@@ -125,8 +131,7 @@ func reopen(_ folder: URL) throws -> [Clip] {
   }
   let count = try context.fetchCount(FetchDescriptor<HistoryItemContent>())
   precondition(count == clips.reduce(0) { $0 + $1.contents.count })
-  return order.pins.map { pin in clips.first { $0.pin == pin }! } +
-    clips.filter { $0.pin == nil }.sorted { $0.last > $1.last }
+  return clips
 }
 
 let restoring = CommandLine.arguments[1] == "restore"

@@ -114,6 +114,21 @@ fn import(clips: &[Clip], interrupt: bool) -> Result<()> {
     Ok(())
 }
 
+fn pasteboard_type(kind: &str) -> &str {
+    match kind {
+        TEXT => PLAIN,
+        "text/html" => "public.html",
+        "text/rtf" => "public.rtf",
+        "image/png" => "public.png",
+        "image/tiff" => "public.tiff",
+        "image/jpeg" => "public.jpeg",
+        "image/heic" => "public.heic",
+        "image/webp" => "org.webmproject.webp",
+        "image/bmp" => "com.microsoft.bmp",
+        other => other,
+    }
+}
+
 // Read every item and payload through History. Only the Mac-only distinctions
 // come from staging metadata. Edits replace formats, even when reusing position 0.
 fn export(history: &History) -> Result<Vec<Clip>> {
@@ -134,8 +149,7 @@ fn export(history: &History) -> Result<Vec<Clip>> {
                 .optional()?
             {
                 Some(saved) => saved,
-                None if part.kind == TEXT => (PLAIN.into(), false),
-                None => return Err("expected a new plain text representation".into()),
+                None => (pasteboard_type(&part.kind).into(), false),
             };
             contents.push(Part {
                 r#type: raw,
