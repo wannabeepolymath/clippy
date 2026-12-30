@@ -262,3 +262,38 @@ fn late_recognition_preserves_a_renamed_mixed_copy_and_skips_large_images() -> R
     assert!(!h.recognize(id, &hash, "Large")?);
     Ok(())
 }
+
+#[test]
+fn recognition_rechecks_stored_image_and_caption_before_commit() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("clippy-delayed-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let path = root.join("history.sqlite");
+    let mut h = History::open(&path, Settings::default())?;
+    let mut note = Content {
+        kind: TEXT.into(),
+        data: b"Label".to_vec(),
+    };
+    let id = h.add(vec![note.clone(), screenshot()], None, 1)?.unwrap();
+    assert_eq!(h.image_for_recognition(id)?, Some(screenshot()));
+    let db = rusqlite::Connection::open(&path)?;
+    for change in [
+        "UPDATE items SET title='Custom'",
+        "UPDATE contents SET kind='image/jpeg' WHERE position=1",
+        "UPDATE contents SET kind='image/tiff' WHERE position=0",
+    ] {
+        db.execute(change, [])?;
+        assert!(!h.recognize(id, &digest(), "stale")?, "{change}");
+        db.execute_batch("UPDATE items SET title='Label'; UPDATE contents SET kind=CASE WHEN position=1 THEN 'image/png' ELSE 'text/plain' END;")?;
+    }
+    assert!(h.recognize(id, &digest(), "Image title")?);
+    drop(h);
+    let mut h = History::open(&path, Settings::default())?;
+    assert_eq!(h.unpinned()[0].title, "Image title");
+    assert_eq!(h.image_for_recognition(id)?, None);
+    note.data = vec![b'a'; 1024 * 1024 + 1];
+    let other = h.add(vec![note, screenshot()], None, 2)?.unwrap();
+    assert!(!h.recognize(other, &digest(), "large companion")?);
+    drop((db, h));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
