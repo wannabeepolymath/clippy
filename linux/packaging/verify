@@ -53,6 +53,13 @@ case $1 in
   deb|noble)
     depends=$(dpkg-deb -f "$2" Depends)
     echo "Depends: $depends"
+    if [ "$1" = noble ]; then
+      # GTK 4.14 uses the pixbuf SVG loader for the three symbolic buttons.
+      for package in adwaita-icon-theme librsvg2-common; do
+        [ "$(dpkg-query -W -f='${Status}' "$package")" = "install ok installed" ] ||
+          { echo "Missing toolbar icon dependency: $package" >&2; exit 1; }
+      done
+    fi
     for list in "$depends" "$libraries"; do
       case $list in
         *libgtk4-layer-shell*) expected=deb ;;
