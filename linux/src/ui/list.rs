@@ -370,8 +370,13 @@ fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuBut
                 #[weak]
                 ui,
                 move |_| {
-                    ui.search.grab_focus();
-                    ui.schedule_preview();
+                    // The menu button restores its own focus after closed.
+                    glib::idle_add_local_once(move || {
+                        if ui.window.is_active() {
+                            ui.search.grab_focus();
+                            ui.schedule_preview();
+                        }
+                    });
                 }
             ));
             menu.set_popover(Some(&popover));

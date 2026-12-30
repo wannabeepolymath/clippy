@@ -306,7 +306,13 @@ impl Inner {
             self,
             move |window| {
                 if !window.is_active() {
-                    ui.hide();
+                    // Opening and closing a row popover briefly moves X11
+                    // focus away from the window. Let GTK finish the transfer.
+                    glib::idle_add_local_once(move || {
+                        if !ui.window.is_active() {
+                            ui.hide();
+                        }
+                    });
                 }
             }
         ));
