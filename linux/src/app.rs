@@ -1143,6 +1143,44 @@ mod delayed_copy {
 
     #[gtk::test]
     #[ignore = "headless desktop and fresh XDG directories"]
+    fn deleting_an_image_cancels_its_pending_text_copy() {
+        let app = start();
+        let pixels =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 2, 2).unwrap();
+        pixels.fill(0x112233ff);
+        let data = pixels.save_to_bufferv("png", &[]).unwrap();
+        let digest = *blake3::hash(&data).as_bytes();
+        let id = app
+            .history
+            .save(vec![Content {
+                kind: "image/png".into(),
+                data,
+            }])
+            .recv_blocking()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let context = glib::MainContext::default();
+        assert!(context
+            .block_on(app.history.recognize(id, digest, "receipt".into()))
+            .unwrap());
+        app.show(false);
+        let settle = || context.block_on(glib::timeout_future(Duration::from_millis(100)));
+        settle();
+        assert!(app.popup.is_visible());
+        let release = app.history.hold();
+        app.handle(Action::CopyRecognized(id)).unwrap();
+        settle();
+        // Finish the queued read and delete without yielding to the copy continuation.
+        release.send(()).unwrap();
+        app.handle(Action::Delete(id)).unwrap();
+        settle();
+        assert!(app.popup.is_visible(), "a removed image was copied");
+        assert!(app.history.borrow().unpinned().is_empty());
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
     fn cancelling_editor_loads_cannot_block_the_popup() {
         let app = start();
         app.record(external(1, "editable")).unwrap();
