@@ -1,3 +1,4 @@
+mod editor;
 mod storage;
 
 use clippy::{
@@ -329,7 +330,7 @@ impl App {
     }
 
     pub fn show(&self, toggle: bool) {
-        // GtkAlertDialog owns the modal surface until its response arrives.
+        // Keep the popup hidden while a confirmation or editor is open.
         if let Some(dialog) = gtk::Window::list_toplevels()
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Window>().ok())
@@ -441,6 +442,7 @@ impl App {
                     self.popup.hide();
                 }
             }
+            Action::Edit(id) => self.edit_clip(id),
             Action::Delete(id) => {
                 self.history.edit(Edit::Delete(id))?;
                 self.refresh();

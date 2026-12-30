@@ -341,7 +341,11 @@ fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuBut
             let actions = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let popover = gtk::Popover::builder().child(&actions).build();
             let pin = if pinned { "Unpin" } else { "Pin" };
-            for (label, action) in [(pin, Action::TogglePin(id)), ("Delete", Action::Delete(id))] {
+            for (label, action) in [
+                (pin, Action::TogglePin(id)),
+                ("Edit…", Action::Edit(id)),
+                ("Delete", Action::Delete(id)),
+            ] {
                 let button = gtk::Button::with_label(label);
                 button.add_css_class("flat");
                 button.connect_clicked(glib::clone!(
