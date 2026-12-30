@@ -156,8 +156,15 @@ fn export(history: &History) -> Result<Vec<Clip>> {
                 value: (!missing).then_some(part.data),
             });
         }
+        // SwiftData uses a single field for a custom name or the extracted text.
+        let mut title = history.raw_title(id)?;
+        if title.is_empty() && item.has_recognized_text {
+            title = history
+                .recognized_text(id)?
+                .ok_or("missing recognized text")?;
+        }
         clips.push(Clip {
-            title: history.raw_title(id)?,
+            title,
             application: item.application.clone(),
             first,
             last: last.unwrap_or_else(|| date(item.last_copied_at)),
