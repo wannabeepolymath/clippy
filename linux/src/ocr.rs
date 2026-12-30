@@ -31,7 +31,7 @@ pub(super) fn recognize(png: &[u8]) -> Option<String> {
     let image = raster(png, 16 * 1024 * 1024, 24_000_000)?;
     run(
         &mut Command::new(tesseract()),
-        &image,
+        Some((languages()?, &image)),
         Duration::from_secs(10),
     )
 }
@@ -64,14 +64,115 @@ fn raster(png: &[u8], max_bytes: usize, max_pixels: i64) -> Option<Vec<u8>> {
     loader.pixbuf()?.save_to_bufferv("png", &[]).ok()
 }
 
-fn run(command: &mut Command, input: &[u8], timeout: Duration) -> Option<String> {
+fn languages() -> Option<&'static str> {
+    static LANGUAGES: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LANGUAGES
+        .get_or_init(|| {
+            let installed = run(&mut Command::new(tesseract()), None, Duration::from_secs(2))?;
+            select_languages(&gtk::glib::language_names(), &installed)
+        })
+        .as_deref()
+}
+
+fn select_languages(locales: &[impl AsRef<str>], installed: &str) -> Option<String> {
+    // Only these literal model names can reach Tesseract, including for a single-model install.
+    const MODELS: &[(&str, &str)] = &[
+        ("ar", "ara"),
+        ("bn", "ben"),
+        ("ca", "cat"),
+        ("cs", "ces"),
+        ("da", "dan"),
+        ("de", "deu"),
+        ("el", "ell"),
+        ("en", "eng"),
+        ("es", "spa"),
+        ("fa", "fas"),
+        ("fi", "fin"),
+        ("fr", "fra"),
+        ("gu", "guj"),
+        ("he", "heb"),
+        ("hi", "hin"),
+        ("hu", "hun"),
+        ("id", "ind"),
+        ("it", "ita"),
+        ("ja", "jpn"),
+        ("kn", "kan"),
+        ("ko", "kor"),
+        ("ml", "mal"),
+        ("mr", "mar"),
+        ("nl", "nld"),
+        ("pa", "pan"),
+        ("pl", "pol"),
+        ("pt", "por"),
+        ("ro", "ron"),
+        ("ru", "rus"),
+        ("sr", "srp"),
+        ("sr_latn", "srp_latn"),
+        ("sv", "swe"),
+        ("ta", "tam"),
+        ("te", "tel"),
+        ("th", "tha"),
+        ("tr", "tur"),
+        ("uk", "ukr"),
+        ("ur", "urd"),
+        ("vi", "vie"),
+        ("zh", "chi_sim"),
+        ("zh_hant", "chi_tra"),
+    ];
+    let available: Vec<_> = MODELS
+        .iter()
+        .copied()
+        .filter(|&(_, model)| installed.lines().any(|line| line == model))
+        .collect();
+    if let [(_, only)] = available.as_slice() {
+        return Some(only.to_string());
+    }
+
+    // GLib includes progressively less specific variants of each locale.
+    // Limit model loading to two preferred languages plus English.
+    let mut selected = Vec::new();
+    for locale in locales {
+        let locale = locale.as_ref().to_ascii_lowercase();
+        let mut parts = locale.split(['_', '-', '.', '@']);
+        let base = parts.next()?;
+        let key = match base {
+            "zh" if selected.contains(&"chi_tra") || selected.contains(&"chi_sim") => continue,
+            "zh" if matches!(parts.next(), Some("tw" | "hk" | "mo" | "hant")) => "zh_hant",
+            "sr" if selected.contains(&"srp_latn") => continue,
+            "sr" if parts.any(|p| matches!(p, "latn" | "latin")) => "sr_latn",
+            "en" => continue,
+            _ => base,
+        };
+        if let Some(&(_, model)) = available.iter().find(|&&(name, _)| name == key) {
+            if !selected.contains(&model) {
+                selected.push(model);
+            }
+            if selected.len() == 2 {
+                break;
+            }
+        }
+    }
+    if available.contains(&("en", "eng")) {
+        selected.push("eng");
+    }
+    (!selected.is_empty()).then(|| selected.join("+"))
+}
+
+fn run(command: &mut Command, image: Option<(&str, &[u8])>, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;
+    let input = if let Some((languages, input)) = image {
+        command
+            .args(["stdin", "stdout", "-l", languages])
+            .stdin(Stdio::piped());
+        input
+    } else {
+        command.arg("--list-langs").stdin(Stdio::null());
+        &[]
+    };
     let mut child = command
-        .args(["stdin", "stdout", "-l", "eng"])
         .env_clear()
         .env("OMP_THREAD_LIMIT", "1")
         .env("OMP_NUM_THREADS", "1")
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -91,7 +192,9 @@ fn nonblocking(pipe: &impl AsFd) -> Option<()> {
 fn exchange(child: &mut Child, mut input: &[u8], deadline: Instant) -> Option<String> {
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take()?;
-    nonblocking(stdin.as_ref()?)?;
+    if let Some(pipe) = &stdin {
+        nonblocking(pipe)?;
+    }
     nonblocking(&stdout)?;
     let mut output = [0; 16 * 1024 + 1];
     let mut used = 0;

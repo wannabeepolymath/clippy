@@ -34,19 +34,28 @@ sh "$here/verify" app/files "$version" "$actual"
 
 # Render disposable PNGs in the SDK, then exercise only the shipped runtime
 # with the same cleared environment and stdin protocol as the OCR worker.
+ocr() {
+  flatpak build --runtime --readonly --nosocket=x11 --nosocket=wayland app \
+    /usr/bin/env -i OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1 /app/bin/tesseract "$@"
+}
+installed=$(ocr --list-langs)
 for expected in Lighthouse ''; do
   flatpak build --readonly --nosocket=x11 --nosocket=wayland app sh -ec '
     pango-view --no-display --background=white --font="DejaVu Sans 44" --margin=40 \
       --text="$1" --output=/tmp/ocr.png
     cat /tmp/ocr.png
   ' sh "$expected" > ocr.png
-  text=$(flatpak build --runtime --readonly --nosocket=x11 --nosocket=wayland app \
-    /usr/bin/env -i OMP_THREAD_LIMIT=1 OMP_NUM_THREADS=1 \
-    /app/bin/tesseract stdin stdout -l eng < ocr.png)
+  text=$(ocr stdin stdout -l eng < ocr.png)
   [ "$text" = "$expected" ] || {
     echo "Expected OCR '$expected', got '$text'" >&2
     exit 1
   }
+done
+
+# Load each model alone on the blank PNG so English cannot mask a missing model.
+for lang in eng hin fra deu spa; do
+  printf '%s\n' "$installed" | grep -Fx "$lang" >/dev/null
+  ocr stdin stdout -l "$lang" < ocr.png >/dev/null
 done
 
 bundle=clippy-clipboard-$version-$arch.flatpak
