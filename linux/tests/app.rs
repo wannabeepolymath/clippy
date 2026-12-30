@@ -1397,6 +1397,55 @@ fn image_copy(source: &Clipboard, w: i32, h: i32) {
 }
 
 #[test]
+#[ignore = "requires ImageMagick, DejaVu Sans and Tesseract with English data"]
+fn recognized_screenshot_search_and_copy_keep_the_original_image() {
+    desktop(|s| {
+        let png = Command::new("convert")
+            .args([
+                "-size",
+                "560x180",
+                "xc:white",
+                "-fill",
+                "black",
+                "-font",
+                "DejaVu-Sans",
+                "-pointsize",
+                "58",
+                "-gravity",
+                "center",
+                "-annotate",
+                "+0+0",
+                "Lighthouse",
+                "png:-",
+            ])
+            .output()
+            .unwrap();
+        assert!(png.status.success());
+        let mut app = s.start(&["--background"]);
+        let source = Clipboard::connect(|_| {}).unwrap();
+        source
+            .set(vec![("image/png".into(), png.stdout.clone())])
+            .unwrap();
+        app.event("committed");
+        app.event("recognized");
+        s.copy("another clip");
+        app.event("committed");
+        s.popup(&app);
+        s.type_text("light");
+        app.event("rows");
+        s.key("ctrl+shift+c");
+        app.event("closed");
+        assert_eq!(s.paste(), "Lighthouse");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let history = s.history();
+        let item = history.unpinned().iter().find(|i| i.has_image()).unwrap();
+        assert_eq!(item.title, "Lighthouse");
+        assert_eq!(history.contents(item.id).unwrap()[0].data, png.stdout);
+    });
+}
+
+#[test]
 fn text_and_image_previews() {
     desktop(|s| {
         fs::write(
