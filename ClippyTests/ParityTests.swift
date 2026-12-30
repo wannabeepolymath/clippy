@@ -2,6 +2,7 @@ import AppKit
 import Defaults
 import KeyboardShortcuts
 import SwiftData
+import Testing
 import XCTest
 @testable import Clippy
 
@@ -264,5 +265,125 @@ final class ParityTests: XCTestCase {
     }
     clipboard.checkForChangesInPasteboard()
     return result
+  }
+}
+
+// Parity snapshots compare kinds and round dates to milliseconds. Check the native values on disk too.
+extension HistoryStorageRoundTripTests {
+  @Test("Opaque representations retain missing, zero-length and binary payloads on reopen")
+  func opaquePayloads() throws {
+    let type = "org.example.selection"
+    let samples: [(String, Data?)] = [
+      ("missing", nil), ("empty", Data()), ("binary", Data([0x00, 0xff, 0x80, 0x00]))
+    ]
+    try openStore { context in
+      for (text, bytes) in samples {
+        let item = insertText(text, into: context)
+        item.contents.append(HistoryItemContent(type: type, value: bytes))
+      }
+      try context.save()
+    }
+
+    try openStore { context in
+      let items = try context.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.count == samples.count)
+      for (text, bytes) in samples {
+        let item = try #require(items.first { $0.text == text })
+        #expect(item.contents.count == 2)
+        let part = try #require(item.contents.first { $0.type == type })
+        #expect(part.value == bytes)
+        #expect(part.item === item)
+      }
+    }
+  }
+
+  @Test("Multiple file URLs and identical representations remain separate rows on reopen")
+  func repeatedRepresentations() throws {
+    let type = NSPasteboard.PasteboardType.fileURL.rawValue
+    let urls = ["file:///example/a%20b.txt", "file:///example/%E2%98%83.txt", "file:///example/a%20b.txt"]
+    try openStore { context in
+      let contents = urls.map { HistoryItemContent(type: type, value: Data($0.utf8)) }
+      context.insert(HistoryItem(contents: contents))
+      try context.save()
+    }
+
+    try openStore { context in
+      let items = try context.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.count == 1)
+      let item = try #require(items.first)
+      // SwiftData doesn't promise relationship order. Check each URL and its number of occurrences.
+      #expect(item.fileURLs.map(\.absoluteString).sorted() == urls.sorted())
+      #expect(Set(item.contents.map(\.persistentModelID)).count == urls.count)
+      for url in Set(urls) {
+        let copies = item.contents.filter { $0.type == type && $0.value == Data(url.utf8) }
+        #expect(copies.count == urls.filter { $0 == url }.count)
+      }
+    }
+  }
+
+  @Test("Aliases, copy metadata and all three pin states survive reopening", arguments: [17, Int(UInt32.max) + 1])
+  func itemMetadata(copies: Int) throws {
+    // Binary fractions keep the expected dates exact while exposing millisecond truncation.
+    let first = Date(timeIntervalSinceReferenceDate: 750_000_000 + 1.0 / 4096)
+    let last = first.addingTimeInterval(3600 + 1.0 / 8192)
+    let alias = "Release notes — draft"
+    try openStore { context in
+      let edited = insertText("original text", into: context)
+      edited.title = alias
+      edited.application = "org.example.editor"
+      edited.firstCopiedAt = first
+      edited.lastCopiedAt = last
+      edited.numberOfCopies = copies
+      edited.pin = ""
+      let keyed = insertText("keyed", into: context)
+      keyed.pin = "f"
+      _ = insertText("ordinary", into: context)
+      try context.save()
+    }
+
+    try openStore { context in
+      let items = try context.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.count == 3)
+      let edited = try #require(items.first { $0.text == "original text" })
+      #expect(edited.title == alias)
+      #expect(edited.application == "org.example.editor")
+      #expect(edited.firstCopiedAt == first)
+      #expect(edited.lastCopiedAt == last)
+      #expect(edited.numberOfCopies == copies)
+      #expect(edited.pin == "")
+      let keyed = try #require(items.first { $0.text == "keyed" })
+      #expect(keyed.pin == "f")
+      let ordinary = try #require(items.first { $0.text == "ordinary" })
+      #expect(ordinary.pin == nil)
+      #expect(ordinary.application == nil)
+      #expect(ordinary.numberOfCopies == 1)
+      #expect(ordinary.title == "ordinary")
+    }
+  }
+
+  @Test("Image bytes survive with and without recognized text", arguments: ["", "Invoice 7\nTotal €42"])
+  func imageTitle(recognizedText: String) throws {
+    // A single synthetic pixel. Seed the stored result without running Vision.
+    let png = try #require(Data(base64Encoded:
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ))
+    let type = NSPasteboard.PasteboardType.png.rawValue
+    try openStore { context in
+      let item = HistoryItem(contents: [HistoryItemContent(type: type, value: png)])
+      context.insert(item)
+      try context.save()
+      item.title = recognizedText
+      try context.save()
+    }
+
+    try openStore { context in
+      let items = try context.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.count == 1)
+      let item = try #require(items.first)
+      #expect(item.title == recognizedText)
+      #expect(item.contents.map(\.type) == [type])
+      #expect(item.imageData == png)
+      #expect(item.text == nil)
+    }
   }
 }
