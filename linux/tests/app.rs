@@ -919,6 +919,7 @@ fn busy_main_loop_bounds_pending_copies() {
             settled.recv_timeout(TIMEOUT).unwrap();
             thread::sleep(Duration::from_millis(100));
         }
+        let before_release = glib::real_time() / 1000;
         assert_eq!(lines.next().unwrap().len(), filler.len() - 1);
         thread::sleep(Duration::from_millis(250));
         s.invoke(&["quit"]);
@@ -926,6 +927,13 @@ fn busy_main_loop_bounds_pending_copies() {
         let refreshes = lines.filter(|line| line.ends_with(" rows")).count();
         let titles = s.titles();
         // One commit blocked on the pipe, plus exactly four waiting for GTK.
+        // The five accepted copies predate the release, even if they were
+        // all written to disk in the same millisecond after GTK resumed.
+        assert!(s
+            .history()
+            .unpinned()
+            .iter()
+            .all(|item| item.first_copied_at < before_release));
         assert_eq!(
             titles,
             [
