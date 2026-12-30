@@ -7,6 +7,7 @@
 //! | F2 | Edit the selected clip |
 //! | F4 | Open or close the preview now |
 //! | Alt+Delete, Ctrl+Shift+P | Delete, pin or unpin |
+//! | Alt+Up / Alt+Down | Move a highlighted pin when the search is empty |
 //! | Escape, Ctrl+U | Clear the search. Escape on an empty search closes the popup |
 //! | Tab / Shift+Tab, or Ctrl+F12, Ctrl+Shift+F12, Ctrl+comma, F1, Ctrl+Q | The footer, from left to right |
 use super::{Action, Inner, SelectMode, FOOTER};
@@ -74,10 +75,23 @@ impl Inner {
             glib::Propagation::Proceed,
             move |controller, key, code, state| {
                 ui.remember_group(controller);
+                // Let the row menu and shortcut picker handle navigation and Enter.
+                if GtkWindowExt::focus(&ui.window)
+                    .and_then(|focus| focus.ancestor(gtk::Popover::static_type()))
+                    .is_some()
+                {
+                    return glib::Propagation::Proceed;
+                }
                 if composing.get() && matches!(key, Key::Return | Key::KP_Enter | Key::Escape) {
                     return glib::Propagation::Proceed;
                 }
                 let mods = state & gtk::accelerator_get_default_mod_mask();
+                if mods == ALT && matches!(key, Key::Up | Key::Down) {
+                    if let Some(action) = ui.pin_move(ui.pins.selected(), key == Key::Down) {
+                        (ui.emit)(action);
+                    }
+                    return glib::Propagation::Stop;
+                }
                 // Digits are shifted on AZERTY and unshifted on QWERTY.
                 let mut key = key;
                 if mods.contains(ALT) {

@@ -390,7 +390,11 @@ impl App {
     }
 
     fn refresh(&self) {
-        let (pins, clips) = rows(&self.history.borrow(), &self.query.borrow());
+        let history = self.history.borrow();
+        let (pins, clips) = rows(&history, &self.query.borrow());
+        self.popup
+            .set_available_pins(history.available_pins.clone());
+        drop(history);
         self.popup.set_rows(pins, clips);
         self.stale.set(false);
         mark("rows");
@@ -452,6 +456,16 @@ impl App {
             }
             Action::Edit(id) => self.edit_clip(id),
             Action::CopyRecognized(id) => self.copy_recognized(id),
+            Action::SetPin(id, key) => {
+                self.history.edit(Edit::SetPin(id, key))?;
+                self.refresh();
+            }
+            Action::MovePin(id, neighbor) => {
+                if self.query.borrow().is_empty() {
+                    self.history.edit(Edit::MovePin(id, neighbor))?;
+                    self.refresh();
+                }
+            }
             Action::Delete(id) => {
                 self.history.edit(Edit::Delete(id))?;
                 self.refresh();

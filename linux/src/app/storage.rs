@@ -10,6 +10,7 @@ use std::{
 // operations, content filtering, hashing, or a wait for the worker.
 pub(super) struct Rows {
     settings: Settings,
+    pub available_pins: Vec<&'static str>,
     pinned: Vec<Item>,
     unpinned: Vec<Item>,
 }
@@ -18,6 +19,7 @@ impl Rows {
     fn new(history: &History) -> Self {
         Self {
             settings: history.settings().clone(),
+            available_pins: history.available_pins(),
             pinned: history.pinned().to_vec(),
             unpinned: history.unpinned().to_vec(),
         }
@@ -61,6 +63,8 @@ pub(super) enum Edit {
     },
     Delete(i64),
     TogglePin(i64),
+    SetPin(i64, &'static str),
+    MovePin(i64, i64),
     Clear(bool),
     Settings(Settings),
 }
@@ -154,6 +158,24 @@ impl Storage {
                                 ),
                                 Edit::Delete(id) => history.delete(id),
                                 Edit::TogglePin(id) => history.toggle_pin(id),
+                                Edit::SetPin(id, key) => {
+                                    // Core set_pin can also pin an ordinary clip.
+                                    if history.pinned().iter().any(|item| item.id == id) {
+                                        history.set_pin(id, key)
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                Edit::MovePin(id, neighbor) => {
+                                    let index =
+                                        |id| history.pinned().iter().position(|i| i.id == id);
+                                    match (index(id), index(neighbor)) {
+                                        (Some(from), Some(to)) if from.abs_diff(to) == 1 => {
+                                            history.move_pin(from, to)
+                                        }
+                                        _ => Ok(()),
+                                    }
+                                }
                                 Edit::Clear(true) => history.clear_all(),
                                 Edit::Clear(false) => history.clear(),
                                 Edit::Settings(settings) => history.set_settings(settings),
