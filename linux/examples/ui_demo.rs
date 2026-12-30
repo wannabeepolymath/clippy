@@ -298,7 +298,7 @@ fn preview(row: &Row) -> Preview {
         application: application.map(str::to_string),
         first_copied_at: now - row.id * 86_400_000,
         last_copied_at: now - row.id * 60_000,
-        number_of_copies: row.id as u32 % 5 + 1,
+        number_of_copies: row.id % 5 + 1,
     }
 }
 

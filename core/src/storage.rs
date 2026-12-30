@@ -129,7 +129,7 @@ pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Ite
     let mut stmt = tx.prepare(
         "SELECT i.id, title, application, first_ms, last_ms, copies, pin, kind,
                 CASE WHEN title='' THEN o.text END, o.item_id IS NOT NULL
-         FROM items i JOIN contents c ON c.item_id=i.id
+         FROM items i LEFT JOIN contents c ON c.item_id=i.id
          LEFT JOIN ocr o ON o.item_id=i.id
          ORDER BY seq, i.id, c.position",
     )?;
@@ -157,7 +157,7 @@ pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Ite
             last_copied_at: row.get(4)?,
             number_of_copies: row.get(5)?,
             pin: row.get(6)?,
-            kinds: vec![row.get(7)?],
+            kinds: row.get::<_, Option<String>>(7)?.into_iter().collect(),
         });
     }
     let (pinned, mut unpinned): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.pin.is_some());

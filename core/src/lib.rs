@@ -21,7 +21,7 @@ pub struct Item {
     pub application: Option<String>,
     pub first_copied_at: i64,
     pub last_copied_at: i64,
-    pub number_of_copies: u32,
+    pub number_of_copies: i64,
     /// Some("") is a pin without a keyboard shortcut.
     pub pin: Option<String>,
     pub kinds: Vec<String>,
@@ -56,7 +56,7 @@ impl Item {
         match by {
             SortBy::FirstCopiedAt => self.first_copied_at,
             SortBy::LastCopiedAt => self.last_copied_at,
-            SortBy::NumberOfCopies => self.number_of_copies.into(),
+            SortBy::NumberOfCopies => self.number_of_copies,
         }
     }
 }
