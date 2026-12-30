@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+cd "$1"
+id=io.github.wannabeepolymath.Clippy
+for file in AppRun usr/bin/clippy usr/bin/gdk-pixbuf-query-loaders; do
+  [ -x "$file" ] || { echo "Not executable: $file" >&2; exit 1; }
+done
+for file in "$id.desktop" "$id.png" .DirIcon "usr/share/applications/$id.desktop" \
+    "usr/share/metainfo/$id.metainfo.xml" usr/share/licenses/clippy-clipboard/LICENSE \
+    usr/share/licenses/type2-runtime/LICENSE usr/share/licenses/gtk4-layer-shell/LICENSE \
+    usr/share/icons/Adwaita/index.theme usr/share/icons/hicolor/index.theme \
+    usr/share/glib-2.0/schemas/gschemas.compiled usr/share/mime/mime.cache \
+    usr/lib/libgtk-4.so.1 usr/lib/libgtk4-layer-shell.so.0 usr/lib/libxkbcommon.so.0 \
+    usr/lib/libX11.so.6 usr/lib/libwayland-client.so.0 usr/lib/loaders/libpixbufloader-svg.so; do
+  [ -s "$file" ] || { echo "Missing or empty: $file" >&2; exit 1; }
+done
+for size in 32 64 128 256 512; do
+  [ -s "usr/share/icons/hicolor/${size}x${size}/apps/$id.png" ] || { echo "Missing $size icon" >&2; exit 1; }
+done
+for file in usr/lib/*; do
+  case ${file##*/} in
+    ld-linux*|libc.so.*|libm.so.*|libmvec.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|\
+    libGL*|libEGL*|libOpenGL*|libvulkan*|libdrm*|libgbm*|libstdc++*|libgcc_s*)
+      echo "Unexpected host library: $file" >&2; exit 1 ;;
+  esac
+done

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+usr=${APPDIR:-$(CDPATH= cd "$(dirname "$0")" && pwd)}/usr
+export LD_LIBRARY_PATH="$usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export XDG_DATA_DIRS="$usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Pixbuf needs absolute module paths, but every FUSE mount has a new name.
+# Keep the cache open across exec without leaving files behind on exit.
+cache=$(mktemp)
+trap 'rm -f "$cache"' EXIT
+"$usr/bin/gdk-pixbuf-query-loaders" "$usr"/lib/loaders/*.so > "$cache"
+grep -q '"svg"' "$cache"
+exec 3< "$cache"
+rm -f "$cache"
+export GDK_PIXBUF_MODULE_FILE=/dev/fd/3
+exec "$usr/bin/clippy" "$@"

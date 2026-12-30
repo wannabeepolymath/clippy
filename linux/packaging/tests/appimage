@@ -1,0 +1,98 @@
+#!/bin/sh
+# Synthetic AppDir and command stubs only. No container or Linux host required.
+set -eu
+cd "$(dirname "$0")/.."
+packaging=$PWD
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+reject() {
+  if "$@" 2>"$tmp/error"; then echo "Unexpected success: $*" >&2; exit 1; fi
+}
+
+# Check platform selection and parse the container scripts without running them.
+mkdir -p "$tmp/linux/packaging" "$tmp/target/packages"
+cp appimage verify-appimage "$tmp/linux/packaging/"
+echo 'version = "1.2.3"' > "$tmp/linux/Cargo.toml"
+cat > "$tmp/docker" <<'STUB'
+#!/bin/sh
+set -eu
+case " $* " in *" --platform $expected_platform "*) ;; *) exit 1 ;; esac
+if [ "$1" = run ]; then sh -n; fi
+STUB
+chmod +x "$tmp/docker"
+export PATH="$tmp:$PATH"
+for command in "$tmp/linux/packaging/"*; do
+  reject "$command" i686
+  grep -q 'Usage:' "$tmp/error"
+  for arch in x86_64 arm64; do
+    case $arch in x86_64) export expected_platform=linux/amd64 ;; arm64) export expected_platform=linux/arm64 ;; esac
+    file="$tmp/target/packages/Clippy-1.2.3-$arch.AppImage"
+    if [ "${command##*/}" = verify-appimage ]; then
+      reject "$command" "$arch"
+      grep -q 'Missing executable' "$tmp/error"
+      cp "$tmp/docker" "$file"
+    fi
+    "$command" "$arch"
+  done
+done
+
+app="$tmp/Clippy AppDir"
+mkdir -p "$app/usr/bin"
+cd "$app"
+id=io.github.wannabeepolymath.Clippy
+cp "$packaging/AppRun" .
+cat > usr/bin/gdk-pixbuf-query-loaders <<'STUB'
+#!/bin/sh
+printf '"%s"\n' "$1"
+if [ -s "$1" ]; then echo '"svg" 6 "gdk-pixbuf"'; fi
+STUB
+cat > usr/bin/clippy <<'STUB'
+#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ "$1" = toggle ] || exit 1
+[ "$LD_LIBRARY_PATH" = "$PWD/usr/lib:/host/lib" ]
+[ "$XDG_DATA_DIRS" = "$PWD/usr/share:/host/share" ]
+[ "$GDK_BACKEND" = wayland ]
+grep -Fq "$PWD/usr/lib/loaders/libpixbufloader-svg.so" "$GDK_PIXBUF_MODULE_FILE"
+STUB
+chmod +x usr/bin/*
+for file in "applications/$id.desktop" "metainfo/$id.metainfo.xml" licenses/clippy-clipboard/LICENSE \
+    licenses/gtk4-layer-shell/LICENSE licenses/type2-runtime/LICENSE icons/Adwaita/index.theme \
+    icons/hicolor/index.theme glib-2.0/schemas/gschemas.compiled mime/mime.cache; do
+  mkdir -p "usr/share/${file%/*}"
+  echo data > "usr/share/$file"
+done
+for size in 32 64 128 256 512; do
+  dir=usr/share/icons/hicolor/${size}x${size}/apps
+  mkdir -p "$dir"
+  echo png > "$dir/$id.png"
+done
+ln -s "usr/share/applications/$id.desktop" "$id.desktop"
+ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$id.png"
+ln -s "$id.png" .DirIcon
+mkdir -p usr/lib/loaders
+for lib in libgtk-4.so.1 libgtk4-layer-shell.so.0 libxkbcommon.so.0 libX11.so.6 libwayland-client.so.0 loaders/libpixbufloader-svg.so; do
+  echo library > "usr/lib/$lib"
+done
+layout=$packaging/tests/appimage-layout
+"$layout" .
+for lib in libc.so.6 ld-linux-aarch64.so.1 libEGL.so.1 libdrm.so.2 libvulkan.so.1; do
+  touch "usr/lib/$lib"
+  reject "$layout" .
+  grep -Fq "$lib" "$tmp/error"
+  rm "usr/lib/$lib"
+done
+unset APPDIR
+export LD_LIBRARY_PATH=/host/lib XDG_DATA_DIRS=/host/share GDK_BACKEND=wayland TMPDIR=$tmp
+./AppRun toggle
+APPDIR="$app" ./AppRun toggle
+reject ./AppRun toggle extra
+: > usr/lib/loaders/libpixbufloader-svg.so
+reject ./AppRun toggle
+reject "$layout" .
+grep -q libpixbufloader-svg "$tmp/error"
+echo library > usr/lib/loaders/libpixbufloader-svg.so
+rm "usr/share/icons/hicolor/256x256/apps/$id.png"
+reject "$layout" .
+grep -Fq "$id.png" "$tmp/error"
+echo "AppImage fixture checks passed"
