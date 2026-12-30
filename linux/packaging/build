@@ -49,6 +49,7 @@ Version: $version-$revision
 Architecture: $(dpkg --print-architecture)
 Maintainer: Clippy contributors <noreply@github.com>
 Depends: ${deps#shlibs:Depends=}
+Recommends: tesseract-ocr, tesseract-ocr-eng
 Description: Clipboard manager with searchable local history
 CONTROL
 dpkg-deb --build pkg /out

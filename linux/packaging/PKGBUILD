@@ -9,6 +9,7 @@ url=https://clippy-olive.vercel.app
 license=(MIT)
 depends=('gtk4>=4.12' gtk4-layer-shell libxkbcommon glib2 pango graphene gdk-pixbuf2 glibc libgcc)
 makedepends=(rust)
+optdepends=('tesseract: local screenshot text recognition' 'tesseract-data-eng: English screenshot text recognition')
 options=(!debug !lto)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$srcdir/target"}
 
