@@ -105,14 +105,16 @@ func save(_ clips: [Clip], to folder: URL, restoring: Bool) throws {
 
 func reopen(_ folder: URL) throws -> [Clip] {
   let order = try JSONDecoder().decode(Order.self, from: Data(contentsOf: folder.appending(path: "order.json")))
-  let positions = Dictionary(uniqueKeysWithValues: order.parts.enumerated().map { ($1, $0) })
   let container = try ModelContainer(for: HistoryItem.self,
     configurations: ModelConfiguration(url: folder.appending(path: "Storage.sqlite"), cloudKitDatabase: .none))
   let context = ModelContext(container)
   let clips = try context.fetch(FetchDescriptor<HistoryItem>()).map { item in
     var parts = item.contents
-    if !positions.isEmpty {
-      parts.sort { positions[$0.persistentModelID]! < positions[$1.persistentModelID]! }
+    if !order.parts.isEmpty {
+      // Equal decoded and fetched SwiftData IDs can have different hashes.
+      parts.sort {
+        order.parts.firstIndex(of: $0.persistentModelID)! < order.parts.firstIndex(of: $1.persistentModelID)!
+      }
     }
     return Clip(title: item.title, application: item.application,
                 first: bits(item.firstCopiedAt.timeIntervalSinceReferenceDate),
