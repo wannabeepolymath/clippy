@@ -122,6 +122,7 @@ fn only_the_original_unambiguous_image_can_receive_a_result() -> Result<()> {
     for parts in [vec![gif.clone()], vec![screenshot(), gif]] {
         let id = h.add(parts, None, 2)?.unwrap();
         assert!(h.unpinned()[0].title.is_empty());
+        assert_eq!(h.image_for_recognition(id)?, None);
         assert!(!h.recognize(id, &digest(), "unsupported or ambiguous")?);
         assert_eq!(h.recognized_text(id)?, None);
     }
@@ -290,6 +291,22 @@ fn recognition_rechecks_stored_image_and_caption_before_commit() -> Result<()> {
     let mut h = History::open(&path, Settings::default())?;
     assert_eq!(h.unpinned()[0].title, "Image title");
     assert_eq!(h.image_for_recognition(id)?, None);
+    let isolated = Content {
+        data: vec![1, 2, 3],
+        ..screenshot()
+    };
+    let original = *blake3::hash(&isolated.data).as_bytes();
+    let alone = h.add(vec![isolated], None, 2)?.unwrap();
+    db.execute("INSERT INTO contents SELECT item_id,1,'image/jpeg',digest,data FROM contents WHERE item_id=?1", [alone])?;
+    assert!(!h.recognize(alone, &original, "ambiguous")?);
+    let html = Content {
+        kind: HTML.into(),
+        data: vec![b'a'; 1024 * 1024 + 1],
+    };
+    let huge = h
+        .add(vec![note.clone(), html, screenshot()], None, 3)?
+        .unwrap();
+    assert!(!h.recognize(huge, &digest(), "partial")?);
     note.data = vec![b'a'; 1024 * 1024 + 1];
     let other = h.add(vec![note, screenshot()], None, 2)?.unwrap();
     assert!(!h.recognize(other, &digest(), "large companion")?);
