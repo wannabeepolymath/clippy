@@ -1399,8 +1399,21 @@ fn image_copy(source: &Clipboard, w: i32, h: i32) {
 #[test]
 #[ignore = "requires ImageMagick, DejaVu Sans and Tesseract with English data"]
 fn recognized_screenshot_search_and_copy_keep_the_original_image() {
+    check_recognition("png");
+}
+
+#[test]
+#[ignore = "requires ImageMagick, system image loaders and English Tesseract"]
+fn recognized_screenshot_formats_keep_the_original_bytes() {
+    for format in ["jpeg", "bmp", "tiff", "webp", "heic"] {
+        eprintln!("Checking {format}");
+        check_recognition(format);
+    }
+}
+
+fn check_recognition(format: &str) {
     desktop(|s| {
-        let png = Command::new("convert")
+        let image = Command::new("convert")
             .args([
                 "-size",
                 "560x180",
@@ -1416,15 +1429,15 @@ fn recognized_screenshot_search_and_copy_keep_the_original_image() {
                 "-annotate",
                 "+0+0",
                 "Lighthouse",
-                "png:-",
+                &format!("{format}:-"),
             ])
             .output()
             .unwrap();
-        assert!(png.status.success());
+        assert!(image.status.success());
         let mut app = s.start(&["--background"]);
         let source = Clipboard::connect(|_| {}).unwrap();
         source
-            .set(vec![("image/png".into(), png.stdout.clone())])
+            .set(vec![(format!("image/{format}"), image.stdout.clone())])
             .unwrap();
         app.event("committed");
         app.event("recognized");
@@ -1441,7 +1454,7 @@ fn recognized_screenshot_search_and_copy_keep_the_original_image() {
         let history = s.history();
         let item = history.unpinned().iter().find(|i| i.has_image()).unwrap();
         assert_eq!(item.title, "Lighthouse");
-        assert_eq!(history.contents(item.id).unwrap()[0].data, png.stdout);
+        assert_eq!(history.contents(item.id).unwrap()[0].data, image.stdout);
     });
 }
 

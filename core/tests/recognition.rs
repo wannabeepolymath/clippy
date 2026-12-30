@@ -102,7 +102,7 @@ fn recognition_survives_reopen_rename_and_recopy_until_the_image_is_cleared() ->
 }
 
 #[test]
-fn only_the_original_untitled_png_can_receive_a_result() -> Result<()> {
+fn only_the_original_unambiguous_image_can_receive_a_result() -> Result<()> {
     let mut h = History::in_memory(Settings::default())?;
     let id = h.add(vec![screenshot()], None, 1)?.unwrap();
     let mut wrong = digest();
@@ -115,14 +115,14 @@ fn only_the_original_untitled_png_can_receive_a_result() -> Result<()> {
     assert_eq!(h.recognized_text(id)?, None);
     h.delete(id)?;
     assert!(!h.recognize(id, &digest(), "gone")?);
-    let jpeg = Content {
-        kind: "image/jpeg".into(),
+    let gif = Content {
+        kind: "image/gif".into(),
         ..screenshot()
     };
-    for parts in [vec![jpeg.clone()], vec![screenshot(), jpeg]] {
+    for parts in [vec![gif.clone()], vec![screenshot(), gif]] {
         let id = h.add(parts, None, 2)?.unwrap();
         assert!(h.unpinned()[0].title.is_empty());
-        assert!(!h.recognize(id, &digest(), "mixed or non-PNG")?);
+        assert!(!h.recognize(id, &digest(), "unsupported or ambiguous")?);
         assert_eq!(h.recognized_text(id)?, None);
     }
     Ok(())
@@ -184,5 +184,56 @@ fn the_limit_applies_to_raw_bytes_before_display_shortening() -> Result<()> {
     assert!(h.recognize(id, &digest(), &limit)?);
     assert_eq!(h.recognized_text(id)?, Some(limit));
     assert_eq!(h.unpinned()[0].title, "é".repeat(1000));
+    Ok(())
+}
+
+#[test]
+fn checks_the_actual_image_type_and_all_companion_filters() -> Result<()> {
+    for kind in [
+        "image/jpeg",
+        "image/tiff",
+        "image/bmp",
+        "image/webp",
+        "image/heic",
+    ] {
+        // The core treats the body as opaque. Decoder tests use real rasters.
+        let image = Content {
+            kind: kind.into(),
+            ..screenshot()
+        };
+        let mut h = History::in_memory(Settings::default())?;
+        let id = h.add(vec![image.clone()], None, 1)?.unwrap();
+        h.set_settings(Settings {
+            ignored_kinds: vec![kind.into()],
+            ..Settings::default()
+        })?;
+        assert!(!h.recognize(id, &digest(), "blocked")?);
+        h.set_settings(Settings {
+            ignored_kinds: vec!["image/png".into()],
+            ..Settings::default()
+        })?;
+        assert!(h.recognize(id, &digest(), "Invoice")?, "{kind}");
+        assert_eq!(h.contents(id)?, [image]);
+        assert_eq!(h.search("invoice")[0].id, id);
+    }
+    let mut h = History::in_memory(Settings::default())?;
+    let parts = vec![
+        screenshot(),
+        Content {
+            kind: HTML.into(),
+            data: b"<p>Caption</p>".to_vec(),
+        },
+    ];
+    let id = h.add(parts.clone(), None, 1)?.unwrap();
+    assert_eq!(h.unpinned()[0].title, "Caption");
+    h.set_settings(Settings {
+        ignored_kinds: vec![HTML.into()],
+        ..Settings::default()
+    })?;
+    assert!(!h.recognize(id, &digest(), "ignored")?);
+    h.set_settings(Settings::default())?;
+    assert!(h.recognize(id, &digest(), "Schedule")?);
+    assert_eq!(h.search("Schedule")[0].id, id);
+    assert_eq!(h.contents(id)?, parts);
     Ok(())
 }
