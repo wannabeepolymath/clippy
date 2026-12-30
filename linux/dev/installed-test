@@ -142,7 +142,7 @@ def keys(*codes):
     sleep(.35)
 
 names = {1:"Escape", 28:"Return", 29:"ctrl", 30:"a", 42:"shift", 46:"c", 47:"v", 25:"p",
-         56:"alt", 125:"Super_L", 14:"BackSpace", 44:"z", 31:"s", 50:"m"}
+         56:"alt", 125:"Super_L", 14:"BackSpace", 44:"z", 31:"s", 50:"m", 102:"Home"}
 dual = mode == "dual"
 if gnome or kde:
     Path("/tmp/.X11-unix").mkdir(exist_ok=True)
@@ -390,6 +390,9 @@ shot("popup")
 test("search", focus)
 keys(29,42,25)
 test("pin", lambda: wait(lambda: find("Pinned, " + clip)))
+# Pinning clears the query and selects the newest unpinned clip. Select
+# the new pin before asking Clippy to paste it into Mousepad.
+keys(102)
 keys(56,28)
 sleep(1)
 def saved(text):
