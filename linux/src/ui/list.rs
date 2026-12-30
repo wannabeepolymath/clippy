@@ -340,48 +340,87 @@ fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuBut
             ui.preview.cancel();
             let actions = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let popover = gtk::Popover::builder().child(&actions).build();
-            let pin = if pinned { "Unpin" } else { "Pin" };
-            for (label, action) in [
-                (pin, Action::TogglePin(id)),
-                ("Edit…", Action::Edit(id)),
-                ("Copy Text from Image", Action::CopyRecognized(id)),
-                ("Delete", Action::Delete(id)),
-            ] {
-                if matches!(action, Action::CopyRecognized(_))
-                    && !data.borrow::<Row>().has_recognized_text
-                {
-                    continue;
-                }
-                if matches!(action, Action::Edit(_)) && data.borrow::<Row>().has_image {
-                    continue;
-                }
-                let button = gtk::Button::with_label(label);
-                if matches!(action, Action::CopyRecognized(_)) {
-                    button.set_tooltip_text(Some("Copy text from image (Ctrl+Shift+C)"));
-                }
-                button.add_css_class("flat");
-                button.connect_clicked(glib::clone!(
-                    #[weak]
-                    ui,
-                    #[weak]
-                    item,
-                    #[weak]
-                    menu,
-                    move |button| {
-                        let section = if pinned { &ui.pins } else { &ui.history };
-                        if !button.is_mapped()
-                            || !button.is_sensitive()
-                            || !menu.is_active()
-                            || section.id(item.position()) != Some(id)
-                        {
-                            return;
-                        }
-                        menu.popdown();
-                        (ui.emit)(action.clone());
+            let dispatch = glib::clone!(
+                #[weak]
+                ui,
+                #[weak]
+                item,
+                #[weak]
+                menu,
+                move |control: &gtk::Widget, action: Action| {
+                    let section = if pinned { &ui.pins } else { &ui.history };
+                    if !control.is_mapped()
+                        || !control.is_sensitive()
+                        || !menu.is_active()
+                        || section.id(item.position()) != Some(id)
+                    {
+                        return;
                     }
-                ));
+                    menu.popdown();
+                    (ui.emit)(action);
+                }
+            );
+            let add = |label: &str, action: Option<Action>| {
+                let button = gtk::Button::with_label(label);
+                button.add_css_class("flat");
+                if let Some(action) = action {
+                    let dispatch = dispatch.clone();
+                    button.connect_clicked(move |b| dispatch(b.upcast_ref(), action.clone()));
+                } else {
+                    button.set_sensitive(false);
+                }
                 actions.append(&button);
+                button
+            };
+            let row = data.borrow::<Row>();
+            add(
+                if pinned { "Unpin" } else { "Pin" },
+                Some(Action::TogglePin(id)),
+            );
+            if pinned {
+                add("Move up", ui.pin_move(item.position(), false))
+                    .set_tooltip_text(Some("Alt+Up"));
+                add("Move down", ui.pin_move(item.position(), true))
+                    .set_tooltip_text(Some("Alt+Down"));
+
+                let keys = ui.available_pins.borrow().clone();
+                let current = row.pin.as_deref().unwrap_or_default();
+                let labels: Vec<_> = std::iter::once(current)
+                    .chain(keys.iter().copied())
+                    .map(|key| {
+                        if key.is_empty() {
+                            "None".to_owned()
+                        } else {
+                            format!("Alt+{}", key.to_uppercase())
+                        }
+                    })
+                    .collect();
+                let picker = gtk::DropDown::from_strings(
+                    &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                picker.update_property(&[Property::Label("Pin shortcut")]);
+                picker.set_sensitive(!keys.is_empty());
+                let dispatch = dispatch.clone();
+                picker.connect_selected_notify(move |picker| {
+                    if let Some(index) = picker.selected().checked_sub(1) {
+                        if let Some(&key) = keys.get(index as usize) {
+                            dispatch(picker.upcast_ref(), Action::SetPin(id, key));
+                        }
+                    }
+                });
+                let shortcut = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                shortcut.append(&gtk::Label::new(Some("Shortcut")));
+                shortcut.append(&picker);
+                actions.append(&shortcut);
             }
+            if !row.has_image {
+                add("Edit…", Some(Action::Edit(id)));
+            }
+            if row.has_recognized_text {
+                add("Copy Text from Image", Some(Action::CopyRecognized(id)))
+                    .set_tooltip_text(Some("Copy text from image (Ctrl+Shift+C)"));
+            }
+            add("Delete", Some(Action::Delete(id)));
             popover.connect_closed(glib::clone!(
                 #[weak]
                 ui,

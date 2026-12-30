@@ -17,7 +17,11 @@ use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use list::Section;
 pub use list::THUMBNAIL_SIZE;
 pub use preview::{Preview, PreviewContent};
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -45,10 +49,16 @@ pub enum Action {
     Query(String),
     CopyQuery,
     CopyRecognized(i64),
-    Select { id: i64, mode: SelectMode },
+    Select {
+        id: i64,
+        mode: SelectMode,
+    },
     Edit(i64),
     Delete(i64),
     TogglePin(i64),
+    SetPin(i64, &'static str),
+    /// Swap the opened pin and its visible neighbor by stable ID.
+    MovePin(i64, i64),
     NeedThumbnail(i64),
     Clear,
     ClearAll,
@@ -112,6 +122,7 @@ struct Inner {
     body: gtk::Box,
     search: gtk::SearchEntry,
     pins: Section,
+    available_pins: RefCell<Vec<&'static str>>,
     history: Section,
     pins_at_bottom: Cell<bool>,
     separator: gtk::Separator,
@@ -196,6 +207,7 @@ impl Popup {
             body,
             search,
             pins,
+            available_pins: RefCell::default(),
             history,
             pins_at_bottom: Cell::new(false),
             separator,
@@ -227,6 +239,11 @@ impl Popup {
                 .find(|pos| ui.row_id(*pos) == Some(id))
                 .unwrap_or(pos)
         }));
+    }
+
+    /// Excludes shortcuts assigned to pins hidden by the current query.
+    pub fn set_available_pins(&self, keys: Vec<&'static str>) {
+        self.0.available_pins.replace(keys);
     }
 
     /// Each section keeps its own selection and scroll position.
@@ -462,6 +479,15 @@ impl Inner {
 
     fn count(&self) -> u32 {
         self.pins.len() + self.history.len()
+    }
+
+    fn pin_move(&self, pos: u32, down: bool) -> Option<Action> {
+        if !self.search.text().is_empty() {
+            return None;
+        }
+        let id = self.pins.id(pos)?;
+        let neighbor = if down { pos + 1 } else { pos.checked_sub(1)? };
+        Some(Action::MovePin(id, self.pins.id(neighbor)?))
     }
 
     fn position(&self) -> u32 {

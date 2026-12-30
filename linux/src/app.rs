@@ -390,7 +390,11 @@ impl App {
     }
 
     fn refresh(&self) {
-        let (pins, clips) = rows(&self.history.borrow(), &self.query.borrow());
+        let history = self.history.borrow();
+        let (pins, clips) = rows(&history, &self.query.borrow());
+        self.popup
+            .set_available_pins(history.available_pins.clone());
+        drop(history);
         self.popup.set_rows(pins, clips);
         self.stale.set(false);
         mark("rows");
@@ -452,6 +456,16 @@ impl App {
             }
             Action::Edit(id) => self.edit_clip(id),
             Action::CopyRecognized(id) => self.copy_recognized(id),
+            Action::SetPin(id, key) => {
+                self.history.edit(Edit::SetPin(id, key))?;
+                self.refresh();
+            }
+            Action::MovePin(id, neighbor) => {
+                if self.query.borrow().is_empty() {
+                    self.history.edit(Edit::MovePin(id, neighbor))?;
+                    self.refresh();
+                }
+            }
             Action::Delete(id) => {
                 self.history.edit(Edit::Delete(id))?;
                 self.refresh();
@@ -1114,6 +1128,50 @@ mod delayed_copy {
             .unpinned()
             .iter()
             .any(|item| item.title == text)
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
+    fn pin_edits_follow_ids_and_survive_reopening() {
+        let app = start();
+        let add = |change, text: &str| {
+            app.record(external(change, text)).unwrap();
+            app.history.borrow().unpinned()[0].id
+        };
+        let first = add(1, "note one");
+        let middle = add(2, "other");
+        let last = add(3, "note two");
+        let ordinary = add(4, "ordinary");
+        for id in [first, middle, last] {
+            app.handle(Action::TogglePin(id)).unwrap();
+        }
+        let unpinned = app.history.borrow().unpinned().to_vec();
+        let order = || {
+            app.history
+                .borrow()
+                .pinned()
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>()
+        };
+        app.handle(Action::Query("note".into())).unwrap();
+        app.handle(Action::MovePin(first, middle)).unwrap();
+        app.handle(Action::SetPin(last, "x")).unwrap();
+        assert_eq!(order(), [first, middle, last]);
+        assert!(!app.history.borrow().available_pins.contains(&"x"));
+        app.handle(Action::Query(String::new())).unwrap();
+        app.handle(Action::MovePin(first, last)).unwrap();
+        app.handle(Action::MovePin(last, ordinary)).unwrap();
+        app.handle(Action::SetPin(ordinary, "y")).unwrap();
+        assert_eq!(order(), [first, middle, last]);
+        app.handle(Action::MovePin(last, middle)).unwrap();
+        app.handle(Action::MovePin(first, last)).unwrap();
+        assert_eq!(order(), [last, first, middle]);
+        app.history.shutdown();
+        let saved = History::open(&config::database().unwrap(), Default::default()).unwrap();
+        assert_eq!(saved.pinned()[0].pin.as_deref(), Some("x"));
+        assert_eq!(saved.pinned(), app.history.borrow().pinned());
+        assert_eq!(saved.unpinned(), unpinned);
     }
 
     fn check_pause(delayed: bool) {

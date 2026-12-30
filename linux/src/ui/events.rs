@@ -473,6 +473,58 @@ fn open_actions(ui: &Inner, section: &Section) -> (gtk::Button, gtk::Button) {
 
 #[gtk::test]
 #[ignore = "linux/dev/widget-tests"]
+fn pin_moves_stay_inside_the_unfiltered_section() {
+    check(|popup, log| {
+        popup.set_rows(vec![row(42), row(73)], vec![row(1)]);
+        keys("alt+Up alt+Down Home alt+Up alt+Down Down alt+Down alt+Up");
+        assert_eq!(
+            log.take(),
+            [Action::MovePin(42, 73), Action::MovePin(73, 42)]
+        );
+        popup.set_rows(vec![row(73), row(42)], vec![row(1)]);
+        keys("alt+Down");
+        assert_eq!(log.take(), [Action::MovePin(73, 42)]);
+        keys("x alt+Down Down alt+Up");
+        assert_eq!(log.take(), [Action::Query("x".into())]);
+        let ui = &popup.0;
+        let (unpin, _) = open_actions(ui, &ui.pins);
+        let up = unpin.next_sibling().unwrap();
+        assert!(!up.is_sensitive() && !up.next_sibling().unwrap().is_sensitive());
+    });
+}
+
+#[gtk::test]
+#[ignore = "linux/dev/widget-tests"]
+fn pin_menu_changes_only_the_opened_pin() {
+    check(|popup, log| {
+        let ui = &popup.0;
+        popup.set_available_pins(vec!["d", "x"]);
+        popup.set_rows(vec![row(73), row(42)], vec![row(1)]);
+        let (unpin, _) = open_actions(ui, &ui.pins);
+        let up = unpin.next_sibling().unwrap();
+        assert!(!up.is_sensitive());
+        let down = up.next_sibling().unwrap();
+        ui.highlight(1, false);
+        assert!(down.grab_focus());
+        keys("Return");
+        settle();
+        settle();
+        assert_eq!(log.take(), [Action::MovePin(73, 42)]);
+
+        let (unpin, _) = open_actions(ui, &ui.pins);
+        let picker = descendant::<gtk::DropDown>(&unpin.parent().unwrap()).unwrap();
+        assert!(gtk::test_accessible_has_property(
+            &picker,
+            gtk::AccessibleProperty::Label
+        ));
+        ui.highlight(1, false);
+        picker.set_selected(2);
+        assert_eq!(log.take(), [Action::SetPin(73, "x")]);
+    });
+}
+
+#[gtk::test]
+#[ignore = "linux/dev/widget-tests"]
 fn clip_menu_uses_the_opened_row_even_when_the_highlight_moves() {
     check(|popup, log| {
         let ui = &popup.0;
