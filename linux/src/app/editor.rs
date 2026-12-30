@@ -6,7 +6,10 @@ use gtk::{
     glib,
     prelude::*,
 };
-use std::rc::{Rc, Weak};
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
 
 impl App {
     pub(super) fn edit_clip(self: &Rc<Self>, id: i64) {
@@ -77,6 +80,13 @@ impl App {
             mark("editor-closed");
             glib::Propagation::Proceed
         });
+        let composing = Rc::new(Cell::new(false));
+        if let Some(field) = title.delegate().and_downcast::<gtk::Text>() {
+            let active = composing.clone();
+            field.connect_preedit_changed(move |_, text| active.set(!text.is_empty()));
+        }
+        let active = composing.clone();
+        body.connect_preedit_changed(move |_, text| active.set(!text.is_empty()));
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed(glib::clone!(
@@ -87,6 +97,9 @@ impl App {
             #[upgrade_or]
             glib::Propagation::Proceed,
             move |_, key, _, state| {
+                if composing.get() {
+                    return glib::Propagation::Proceed;
+                }
                 let mods = state & gtk::accelerator_get_default_mod_mask();
                 match key {
                     Key::Escape if mods.is_empty() => window.close(),
