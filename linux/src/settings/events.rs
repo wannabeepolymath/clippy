@@ -104,6 +104,34 @@ fn stored_numbers_are_visible_but_new_values_are_bounded() {
 
 #[gtk::test]
 #[ignore = "isolated Xvfb"]
+fn quit_and_clipboard_clearing_are_independent() {
+    check(Config::default(), 1, |stack, calls| {
+        let switches = widgets::<gtk::Switch>(&stack.visible_child().unwrap());
+        let [quit, clipboard, _, _, _] = switches.as_slice() else {
+            panic!("expected both clearing preferences and the three content types");
+        };
+        assert!(!quit.is_active() && !clipboard.is_active());
+        for (button, clear_quit, clear_system) in [
+            (quit, true, false),
+            (clipboard, true, true),
+            (quit, false, true),
+        ] {
+            button.grab_focus();
+            keys("space");
+            let values: toml::Table =
+                fs::read_to_string(glib::user_config_dir().join("clippy/config.toml"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            assert_eq!(values.contains_key("clear_on_quit"), clear_quit);
+            assert_eq!(config::read().linux.clear_system_clipboard, clear_system);
+        }
+        assert_eq!(calls.get(), 3);
+    });
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb"]
 fn partial_kinds_can_be_disabled() {
     let mut c = Config::default();
     c.history.enabled_kinds = ["text/plain", "image/png", "custom"]
@@ -111,7 +139,7 @@ fn partial_kinds_can_be_disabled() {
         .into();
     check(c, 1, |stack, calls| {
         let switches = widgets::<gtk::Switch>(&stack.visible_child().unwrap());
-        for button in &switches[1..3] {
+        for button in &switches[switches.len() - KINDS.len()..][..2] {
             assert!(button.is_active());
             button.grab_focus();
             keys("space");

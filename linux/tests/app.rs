@@ -2009,6 +2009,8 @@ fn unsafe_directories_are_refused() {
 #[test]
 fn lost_clipboard_exits_and_restarts() {
     desktop(|s| {
+        seed(s, 1);
+        fs::write(s.config(), "clear_on_quit = true").unwrap();
         let mut app = if s.wayland {
             // Give GTK its own direct connection and proxy the data-control
             // handshake only. No clipboard payloads or FDs cross the proxy.
@@ -2079,6 +2081,7 @@ fn lost_clipboard_exits_and_restarts() {
                 .count(),
             1
         );
+        assert!(s.titles().iter().any(|title| title == "0"));
         let mut app = s.start(&["--background"]);
         s.copy("recovered");
         app.event("committed");
