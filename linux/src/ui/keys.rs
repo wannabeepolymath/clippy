@@ -4,6 +4,7 @@
 //! | Home / End with an empty search, Ctrl+Home / Ctrl+End | First or last clip |
 //! | Enter, Ctrl+Enter, Alt+Enter, Alt+Shift+Enter | Select, copy, paste, paste without formatting |
 //! | Alt+1 to Alt+9, Alt+letter | Select from the history, from the pins |
+//! | F2 | Edit the selected clip |
 //! | F4 | Open or close the preview now |
 //! | Alt+Delete, Ctrl+Shift+P | Delete, pin or unpin |
 //! | Escape, Ctrl+U | Clear the search. Escape on an empty search closes the popup |
@@ -169,6 +170,11 @@ impl Inner {
             Key::Return | Key::KP_Enter => {
                 if let Some(mode) = enter_mode(mods) {
                     self.activate(pos, mode);
+                }
+            }
+            Key::F2 if mods.is_empty() => {
+                if let Some(id) = self.row_id(pos) {
+                    (self.emit)(Action::Edit(id));
                 }
             }
             Key::Delete if mods == ALT => {

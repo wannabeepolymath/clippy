@@ -44,6 +44,7 @@ pub enum Action {
     Query(String),
     CopyQuery,
     Select { id: i64, mode: SelectMode },
+    Edit(i64),
     Delete(i64),
     TogglePin(i64),
     NeedThumbnail(i64),

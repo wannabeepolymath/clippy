@@ -53,6 +53,12 @@ impl Rows {
 }
 
 pub(super) enum Edit {
+    Clip {
+        id: i64,
+        title: Option<String>,
+        text: Option<String>,
+        allow_flatten: bool,
+    },
     Delete(i64),
     TogglePin(i64),
     Clear(bool),
@@ -78,9 +84,9 @@ impl Storage {
     pub fn start(mut history: History) -> Result<Self> {
         let rows = Arc::new(Mutex::new(Rows::new(&history)));
         let view = rows.clone();
-        // One save, one preview read, one idle checkpoint and one explicit
+        // One save, preview read, editor request, idle checkpoint and explicit
         // action. The clipboard receiver waits for each save before the next.
-        let (commands, requests) = async_channel::bounded(4);
+        let (commands, requests) = async_channel::bounded(5);
         let worker = thread::Builder::new()
             .name("history".into())
             .spawn(move || {
@@ -103,6 +109,17 @@ impl Storage {
                         }
                         Command::Edit(edit, done) => {
                             let result = match edit {
+                                Edit::Clip {
+                                    id,
+                                    title,
+                                    text,
+                                    allow_flatten,
+                                } => history.edit(
+                                    id,
+                                    title.as_deref(),
+                                    text.as_deref(),
+                                    allow_flatten,
+                                ),
                                 Edit::Delete(id) => history.delete(id),
                                 Edit::TogglePin(id) => history.toggle_pin(id),
                                 Edit::Clear(true) => history.clear_all(),
@@ -143,9 +160,13 @@ impl Storage {
     }
 
     pub fn edit(&self, edit: Edit) -> Result<()> {
+        self.queue_edit(edit).recv_blocking()?
+    }
+
+    pub fn queue_edit(&self, edit: Edit) -> Receiver<Result<()>> {
         let (done, result) = async_channel::bounded(1);
         let _ = self.commands.send_blocking(Command::Edit(edit, done));
-        result.recv_blocking()?
+        result
     }
 
     pub fn checkpoint(&self) {
