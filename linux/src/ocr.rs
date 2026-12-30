@@ -7,17 +7,30 @@ use rustix::{
 use std::{
     cell::Cell,
     os::fd::AsFd,
+    path::Path,
     process::{Child, Command, Stdio},
     rc::Rc,
     thread,
     time::{Duration, Instant},
 };
 
+pub(super) fn tesseract() -> &'static Path {
+    tesseract_path(Path::new("/.flatpak-info").is_file())
+}
+
+fn tesseract_path(flatpak: bool) -> &'static Path {
+    if flatpak {
+        Path::new("/app/bin/tesseract")
+    } else {
+        Path::new("/usr/bin/tesseract")
+    }
+}
+
 /// Called on the OCR worker. Missing Tesseract or language data just skips this image.
 pub(super) fn recognize(png: &[u8]) -> Option<String> {
     let image = raster(png, 16 * 1024 * 1024, 24_000_000)?;
     run(
-        &mut Command::new("/usr/bin/tesseract"),
+        &mut Command::new(tesseract()),
         &image,
         Duration::from_secs(10),
     )
