@@ -53,6 +53,12 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     machine.wait_for_unit("multi-user.target")
     try:
+        machine.wait_until_succeeds("test -e /tmp/ready-to-sleep", timeout=60)
+        count = "cat /sys/power/suspend_stats/success"
+        before = int(machine.succeed(count))
+        machine.succeed("${pkgs.util-linux}/bin/rtcwake -m freeze -s 5", timeout=30)
+        assert int(machine.succeed(count)) == before + 1, "guest did not suspend"
+        machine.succeed("touch /tmp/resumed")
         machine.wait_until_succeeds("test -s /tmp/smoke.status", timeout=100)
         machine.succeed("grep -qx 0 /tmp/smoke.status")
     finally:

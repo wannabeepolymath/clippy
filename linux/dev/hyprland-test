@@ -86,6 +86,18 @@ app = sp.Popen(["clippy", "--background"], stdout=sp.PIPE, bufsize=0)
 event("ready")
 assert not popup()
 copy(clip)
+# Only the NixOS test driver may suspend the guest. Leave the same resident
+# and compositor running; subsequent Wayland events must reach this process.
+Path("/tmp/ready-to-sleep").touch()
+for _ in range(600):
+    if Path("/tmp/resumed").exists():
+        break
+    time.sleep(.1)
+else:
+    raise TimeoutError("guest resume")
+assert app.poll() is None and recorded(clip)
+assert run("wl-paste", "-n", "--type", "text/plain") == clip
+print("resident, clipboard and history survived suspend PASS")
 copy(private, sensitive=True)
 copy(control)
 
