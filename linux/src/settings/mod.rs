@@ -718,7 +718,7 @@ mod tests {
         size.update();
         assert_eq!(size.value_as_int(), 200);
         let store = widgets::<gtk::Switch>(&history);
-        for switch in &store[1..] {
+        for switch in &store[store.len() - KINDS.len()..] {
             assert!(switch.is_active());
             switch.set_active(false);
         }
