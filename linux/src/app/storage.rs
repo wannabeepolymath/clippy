@@ -1,0 +1,179 @@
+use async_channel::{Receiver, Sender};
+use clippy_core::{Content, History, Item, Result, Settings};
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex, MutexGuard},
+    thread,
+};
+
+// GTK only borrows committed metadata. Never hold this lock during SQLite
+// operations, content filtering, hashing, or a wait for the worker.
+pub(super) struct Rows {
+    settings: Settings,
+    pinned: Vec<Item>,
+    unpinned: Vec<Item>,
+}
+
+impl Rows {
+    fn new(history: &History) -> Self {
+        Self {
+            settings: history.settings().clone(),
+            pinned: history.pinned().to_vec(),
+            unpinned: history.unpinned().to_vec(),
+        }
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn pinned(&self) -> &[Item] {
+        &self.pinned
+    }
+
+    pub fn unpinned(&self) -> &[Item] {
+        &self.unpinned
+    }
+
+    // An add changes at most one item and can evict an unpinned tail,
+    // even when capacity is zero. Use the core's final position for ties.
+    fn recorded(&mut self, history: &History, id: Option<i64>) {
+        self.settings.ignore_events = history.settings().ignore_events;
+        self.settings.ignore_only_next_event = history.settings().ignore_only_next_event;
+        if let Some(id) = id {
+            if let Some(i) = history.pinned().iter().position(|item| item.id == id) {
+                self.pinned[i] = history.pinned()[i].clone();
+            } else if let Some(i) = history.unpinned().iter().position(|item| item.id == id) {
+                self.unpinned.retain(|item| item.id != id);
+                self.unpinned.insert(i, history.unpinned()[i].clone());
+            }
+        }
+        self.unpinned.truncate(history.unpinned().len());
+    }
+}
+
+pub(super) enum Edit {
+    Delete(i64),
+    TogglePin(i64),
+    Clear(bool),
+    Settings(Settings),
+}
+
+pub(super) type Save = Receiver<Result<Option<i64>>>;
+
+enum Command {
+    Save(Vec<Content>, Sender<Result<Option<i64>>>),
+    Read(i64, Sender<Result<Vec<Content>>>),
+    Edit(Edit, Sender<Result<()>>),
+    Checkpoint,
+}
+
+pub(super) struct Storage {
+    rows: Arc<Mutex<Rows>>,
+    commands: Sender<Command>,
+    worker: Cell<Option<thread::JoinHandle<()>>>,
+}
+
+impl Storage {
+    pub fn start(mut history: History) -> Result<Self> {
+        let rows = Arc::new(Mutex::new(Rows::new(&history)));
+        let view = rows.clone();
+        // One save, one preview read, one idle checkpoint and one explicit
+        // action. The clipboard receiver waits for each save before the next.
+        let (commands, requests) = async_channel::bounded(4);
+        let worker = thread::Builder::new()
+            .name("history".into())
+            .spawn(move || {
+                while let Ok(request) = requests.recv_blocking() {
+                    match request {
+                        Command::Save(contents, done) => {
+                            let result = history.add(contents, None, gtk::glib::real_time() / 1000);
+                            if let Ok(id) = result {
+                                view.lock().unwrap().recorded(&history, id);
+                                if id.is_some() {
+                                    super::mark("committed");
+                                }
+                            } else {
+                                eprintln!("Clippy: cannot save clipboard entry");
+                            }
+                            let _ = done.try_send(result);
+                        }
+                        Command::Read(id, done) => {
+                            let _ = done.try_send(history.contents(id));
+                        }
+                        Command::Edit(edit, done) => {
+                            let result = match edit {
+                                Edit::Delete(id) => history.delete(id),
+                                Edit::TogglePin(id) => history.toggle_pin(id),
+                                Edit::Clear(true) => history.clear_all(),
+                                Edit::Clear(false) => history.clear(),
+                                Edit::Settings(settings) => history.set_settings(settings),
+                            };
+                            // Recording filters take effect even if a trim failed.
+                            let updated = Rows::new(&history);
+                            *view.lock().unwrap() = updated;
+                            let _ = done.try_send(result);
+                        }
+                        Command::Checkpoint => checkpoint(&mut history),
+                    }
+                }
+                checkpoint(&mut history);
+            })?;
+        Ok(Self {
+            rows,
+            commands,
+            worker: Cell::new(Some(worker)),
+        })
+    }
+
+    pub fn borrow(&self) -> MutexGuard<'_, Rows> {
+        self.rows.lock().unwrap()
+    }
+
+    pub fn save(&self, contents: Vec<Content>) -> Save {
+        let (done, result) = async_channel::bounded(1);
+        let _ = self.commands.send_blocking(Command::Save(contents, done));
+        result
+    }
+
+    pub fn contents(&self, id: i64) -> Receiver<Result<Vec<Content>>> {
+        let (done, result) = async_channel::bounded(1);
+        let _ = self.commands.send_blocking(Command::Read(id, done));
+        result
+    }
+
+    pub fn edit(&self, edit: Edit) -> Result<()> {
+        let (done, result) = async_channel::bounded(1);
+        let _ = self.commands.send_blocking(Command::Edit(edit, done));
+        result.recv_blocking()?
+    }
+
+    pub fn checkpoint(&self) {
+        let _ = self.commands.send_blocking(Command::Checkpoint);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.commands.is_closed()
+    }
+
+    pub fn shutdown(&self) {
+        self.commands.close();
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                eprintln!("Clippy: history worker stopped unexpectedly");
+            }
+        }
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn checkpoint(history: &mut History) {
+    if history.checkpoint().is_err() {
+        eprintln!("Clippy: could not checkpoint clipboard history");
+    }
+}

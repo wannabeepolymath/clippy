@@ -1,3 +1,5 @@
+mod storage;
+
 use clippy::{
     clipboard::{Clipboard, Snapshot},
     paste::{Backend, Keys, Paster},
@@ -18,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use storage::{Edit, Rows, Storage};
 
 // The headless benchmark uses the same monotonic clock as GLib. No clip data.
 static TIMING: LazyLock<bool> = LazyLock::new(|| std::env::var_os("CLIPPY_TIMING").is_some());
@@ -48,7 +51,7 @@ enum Paste {
 
 pub struct App {
     pub disconnected: Cell<bool>,
-    history: RefCell<History>,
+    history: Storage,
     checkpoint_timer: Cell<Option<glib::SourceId>>,
     clipboard: Clipboard,
     generation: Arc<AtomicUsize>,
@@ -95,6 +98,7 @@ impl App {
                 history.set_settings(config.history.clone())?;
             }
         }
+        let history = Storage::start(history)?;
         const MAX_PENDING_COPIES: usize = 4;
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
         let (tx, snapshots) = async_channel::bounded(MAX_PENDING_COPIES);
@@ -122,7 +126,7 @@ impl App {
             });
             Self {
                 disconnected: Cell::new(false),
-                history: history.into(),
+                history,
                 checkpoint_timer: Cell::default(),
                 clipboard,
                 generation,
@@ -153,8 +157,17 @@ impl App {
             }
         });
         let weak = Rc::downgrade(&app);
+        let pending = snapshots.clone();
         application.connect_shutdown(move |_| {
             if let Some(app) = weak.upgrade() {
+                // Stop accepting new copies. The worker finishes the active
+                // save first, then these copies, then any clear on quit.
+                pending.close();
+                while let Ok(copy) = pending.try_recv() {
+                    if app.record(copy).is_err() {
+                        eprintln!("Clippy: cannot save clipboard entry on quit");
+                    }
+                }
                 if let Some(timer) = app.checkpoint_timer.take() {
                     timer.remove();
                 }
@@ -164,7 +177,7 @@ impl App {
                 {
                     eprintln!("Clippy: could not clear history or the clipboard on quit");
                 }
-                app.checkpoint();
+                app.history.shutdown();
             }
         });
         app.set_tray_visible(app.config.borrow().linux.show_tray_icon);
@@ -185,8 +198,17 @@ impl App {
                 let batch = std::iter::once(snapshot)
                     .chain(std::iter::from_fn(|| snapshots.try_recv().ok()));
                 for copy in batch.take(MAX_PENDING_COPIES) {
-                    if app.record(copy).is_err() {
-                        eprintln!("Clippy: cannot save clipboard entry");
+                    // Leave the other four payloads in the bounded channel.
+                    if let Some(save) = app.start_record(copy) {
+                        let result = save.recv().await;
+                        if app.history.stopped() {
+                            return;
+                        }
+                        match result {
+                            Ok(Ok(id)) => app.recorded(id),
+                            Ok(Err(_)) => {} // Reported by the worker.
+                            Err(_) => eprintln!("Clippy: history worker stopped"),
+                        }
                     }
                     let lost = DROPPED.swap(0, Ordering::Relaxed);
                     if lost > 0 {
@@ -203,6 +225,9 @@ impl App {
             // Only the clipboard worker holds a sender. Losing it while still
             // resident means we can no longer record or serve selections.
             if let Some(app) = weak.upgrade() {
+                if app.history.stopped() {
+                    return;
+                }
                 app.disconnected.set(true);
                 app.window.application().unwrap().quit();
             }
@@ -214,20 +239,15 @@ impl App {
         Ok(app)
     }
 
-    // ponytail: A large blob read blocks GTK for its duration. Move reads to
-    // a second, read-only SQLite connection owned by the decoder thread if needed.
-    fn contents(&self, id: i64) -> Result<Vec<Content>> {
-        self.history.borrow().contents(id)
-    }
-
-    fn checkpoint(&self) {
-        if self.history.borrow_mut().checkpoint().is_err() {
-            eprintln!("Clippy: could not checkpoint clipboard history");
-        }
-    }
-
     fn record(self: &Rc<Self>, snapshot: Snapshot) -> Result<()> {
-        let mut history = self.history.borrow_mut();
+        if let Some(save) = self.start_record(snapshot) {
+            self.recorded(save.recv_blocking()??);
+        }
+        Ok(())
+    }
+
+    fn start_record(&self, snapshot: Snapshot) -> Option<storage::Save> {
+        let history = self.history.borrow();
         let mut ignored = self.ignored_through.get();
         // While paused, History::add can consume a one-copy pause but never
         // saves the selection. Once resumed, keep all pre-clear copies out.
@@ -235,31 +255,37 @@ impl App {
             ignored = ignored.max(self.cleared_through.get());
         }
         if !snapshot.from_clippy && ignored.is_some_and(|at| snapshot.change <= at) {
-            return Ok(());
+            return None;
         }
         // A one-copy pause belongs to the next external clipboard change.
         if snapshot.from_clippy && history.settings().ignore_events {
-            return Ok(());
+            return None;
         }
         if snapshot
             .offered
             .iter()
             .any(|name| history.settings().ignores_kind(name))
         {
-            return Ok(());
+            return None;
         }
+        let once = history.settings().ignore_events && history.settings().ignore_only_next_event;
+        drop(history);
         // Include our own writes so selecting an old entry moves it to the top.
         let contents = snapshot
             .contents
             .into_iter()
             .map(|(kind, data)| Content { kind, data })
             .collect();
-        let once = history.settings().ignore_only_next_event;
-        let added = history.add(contents, None, glib::real_time() / 1000)?;
-        if once && !history.settings().ignore_only_next_event {
+        let save = self.history.save(contents);
+        if once {
+            // Finish consuming the pause before another preferences edit.
+            // This path just resets flags in History::add, without a write.
+            if !matches!(save.recv_blocking(), Ok(Ok(None))) {
+                eprintln!("Clippy: could not consume recording pause");
+                return None;
+            }
             // The one-shot pause ends at this offer, even if another is queued.
             self.ignored_through.set(Some(snapshot.change));
-            drop(history);
             let mut config = self.config.borrow_mut();
             config.history.ignore_events = false;
             config.history.ignore_only_next_event = false;
@@ -271,9 +297,14 @@ impl App {
                 window.resume_recording();
             }
             mark("applied");
+            return None;
         }
+        Some(save)
+    }
+
+    fn recorded(self: &Rc<Self>, added: Option<i64>) {
+        self.stale.set(true);
         if let Some(id) = added {
-            mark("committed");
             if let Some(timer) = self.checkpoint_timer.take() {
                 timer.remove();
             }
@@ -281,7 +312,7 @@ impl App {
             let timer = glib::timeout_add_local_once(Duration::from_secs(2), move || {
                 if let Some(app) = weak.upgrade() {
                     app.checkpoint_timer.take();
-                    app.checkpoint();
+                    app.history.checkpoint();
                 }
             });
             self.checkpoint_timer.set(Some(timer));
@@ -289,7 +320,6 @@ impl App {
                 self.request_preview(id);
             }
         }
-        Ok(())
     }
 
     pub fn show(&self, toggle: bool) {
@@ -381,7 +411,7 @@ impl App {
                 if paste {
                     mark("paste-request");
                 }
-                let mut contents = self.contents(id)?;
+                let mut contents = self.history.contents(id).recv_blocking()??;
                 if contents.is_empty() {
                     self.refresh();
                     return Ok(());
@@ -406,16 +436,13 @@ impl App {
                 }
             }
             Action::Delete(id) => {
-                self.history.borrow_mut().delete(id)?;
+                self.history.edit(Edit::Delete(id))?;
                 self.refresh();
             }
             Action::TogglePin(id) => {
-                let changed = {
-                    let mut history = self.history.borrow_mut();
-                    let before = history.pinned().len();
-                    history.toggle_pin(id)?;
-                    history.pinned().len() != before
-                };
+                let before = self.history.borrow().pinned().len();
+                self.history.edit(Edit::TogglePin(id))?;
+                let changed = self.history.borrow().pinned().len() != before;
                 if changed && !self.query.borrow().is_empty() {
                     self.popup.clear_search();
                 } else {
@@ -464,7 +491,7 @@ impl App {
                     let Some(app) = weak.upgrade() else { return };
                     let mut settings = config.history.clone();
                     // An unrelated edit must not turn an unreadable size into 200.
-                    let mut history = app.history.borrow_mut();
+                    let history = app.history.borrow();
                     if settings.size == app.config.borrow().history.size {
                         settings.size = history.settings().size;
                     }
@@ -473,9 +500,10 @@ impl App {
                     let arming = settings.ignore_events
                         && settings.ignore_only_next_event
                         && !(old.ignore_events && old.ignore_only_next_event);
+                    drop(history);
                     // Saving can take a while. A copy made meanwhile is the next one.
                     let before = app.clipboard.changes.current();
-                    let failed = history.set_settings(settings).is_err();
+                    let failed = app.history.edit(Edit::Settings(settings)).is_err();
                     if failed {
                         eprintln!("Clippy: could not update clipboard history settings");
                     }
@@ -485,7 +513,6 @@ impl App {
                     } else if arming {
                         app.ignored_through.set(Some(before));
                     }
-                    drop(history);
                     let previous = app.config.replace(config.clone());
                     if previous.linux.global_shortcut != config.linux.global_shortcut {
                         app.set_shortcut(config.linux.global_shortcut);
@@ -829,11 +856,7 @@ impl App {
     fn clear(&self, all: bool, clear_system: fn(&Clipboard) -> std::io::Result<()>) -> Result<()> {
         // Copies made while clearing are new. Earlier ones may still be in transit.
         let before = self.clipboard.changes.current();
-        if all {
-            self.history.borrow_mut().clear_all()?;
-        } else {
-            self.history.borrow_mut().clear()?;
-        }
+        self.history.edit(Edit::Clear(all))?;
         self.cleared_through.set(Some(before));
         self.changed();
         if self.config.borrow().linux.clear_system_clipboard {
@@ -878,7 +901,17 @@ impl App {
                     app.popup.set_thumbnail(id, texture);
                     continue;
                 }
-                let data = app.contents(id).unwrap_or_default();
+                let data = app
+                    .history
+                    .contents(id)
+                    .recv()
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if preview && stale() {
+                    continue;
+                }
                 let content =
                     if let Some(image) = data.iter().position(|c| c.kind.starts_with("image/")) {
                         if preview {
@@ -899,24 +932,26 @@ impl App {
                     if stale() {
                         continue;
                     }
+                    match &content {
+                        Some(PreviewContent::Text(_)) => mark("preview-text"),
+                        Some(PreviewContent::Image(_)) => mark("preview-image"),
+                        _ => {}
+                    }
+                    let content = content.unwrap_or_else(unavailable_preview);
                     let history = app.history.borrow();
                     let item = history
                         .pinned()
                         .iter()
                         .chain(history.unpinned())
                         .find(|i| i.id == id);
-                    match &content {
-                        Some(PreviewContent::Text(_)) => mark("preview-text"),
-                        Some(PreviewContent::Image(_)) => mark("preview-image"),
-                        _ => {}
-                    }
                     let preview = Preview {
-                        content: content.unwrap_or_else(unavailable_preview),
+                        content,
                         application: item.and_then(|i| i.application.clone()),
                         first_copied_at: item.map_or(i64::MAX, |i| i.first_copied_at),
                         last_copied_at: item.map_or(i64::MAX, |i| i.last_copied_at),
                         number_of_copies: item.map_or(0, |i| i.number_of_copies),
                     };
+                    drop(history);
                     if *TIMING {
                         mark(&format!("preview-copies {}", preview.number_of_copies));
                     }
@@ -980,7 +1015,7 @@ async fn decode(image: Content, height: i32) -> Option<gdk::Texture> {
     Some(gdk::MemoryTexture::new(w, h, format, &bytes, stride).upcast())
 }
 
-fn rows(history: &History, query: &str) -> (Vec<Row>, Vec<Row>) {
+fn rows(history: &Rows, query: &str) -> (Vec<Row>, Vec<Row>) {
     let row = |item: &Item, ranges| Row {
         id: item.id,
         title: item.title.clone(),
@@ -999,7 +1034,8 @@ fn rows(history: &History, query: &str) -> (Vec<Row>, Vec<Row>) {
         .map(|i| (i.id, i))
         .collect();
     history
-        .search(query)
+        .settings()
+        .search(history.pinned(), history.unpinned(), query)
         .into_iter()
         .map(|hit| row(items[&hit.id], hit.ranges))
         .partition(|item| item.pin.is_some())

@@ -1,4 +1,4 @@
-use crate::{History, Item, PinTo, SearchMode};
+use crate::{History, Item, PinTo, SearchMode, Settings};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use regex::RegexBuilder;
 use std::{borrow::Cow, cmp::Reverse, ops::Range};
@@ -14,9 +14,16 @@ pub struct Hit {
 
 impl History {
     pub fn search(&self, query: &str) -> Vec<Hit> {
-        let groups = match self.settings.pin_to {
-            PinTo::Top => [self.pinned(), self.unpinned()],
-            PinTo::Bottom => [self.unpinned(), self.pinned()],
+        self.settings.search(self.pinned(), self.unpinned(), query)
+    }
+}
+
+impl Settings {
+    /// Search display metadata without needing the database connection.
+    pub fn search(&self, pinned: &[Item], unpinned: &[Item], query: &str) -> Vec<Hit> {
+        let groups = match self.pin_to {
+            PinTo::Top => [pinned, unpinned],
+            PinTo::Bottom => [unpinned, pinned],
         };
         if query.is_empty() {
             return groups
@@ -28,7 +35,7 @@ impl History {
                 })
                 .collect();
         }
-        let mode = self.settings.search_mode;
+        let mode = self.search_mode;
         let mut hits = Vec::new();
         for group in groups.into_iter().filter(|g| !g.is_empty()) {
             let start = hits.len();
