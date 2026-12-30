@@ -420,7 +420,8 @@ def tray():
     props = dbus.Interface(bus.get_object(watcher, "/StatusNotifierWatcher"), dbus.PROPERTIES_IFACE)
     daemon = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
     for item in props.Get(watcher, "RegisteredStatusNotifierItems"):
-        name = item.split("/")[0]
+        # AppIndicator joins the name and path with @, Plasma uses just /.
+        name = item.partition("/")[0].removesuffix("@")
         if bus.name_has_owner(name) and daemon.GetConnectionUnixProcessID(name) == int(installed()[0].parent.name):
             break
     else:
