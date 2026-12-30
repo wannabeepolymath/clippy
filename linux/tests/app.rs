@@ -844,7 +844,7 @@ END;
 fn a_slow_following_copy_does_not_leave_an_evicted_row_visible() {
     desktop(|s| {
         fs::write(s.config(), "size = 1").unwrap();
-        let app = s.start(&["--background"]);
+        let mut app = s.start(&["--background"]);
         s.copy("old");
         app.event("committed");
         s.popup(&app);
@@ -878,6 +878,10 @@ END;
             }
         }
         app.event("committed");
+        // Opening a second History also checkpoints. Let the resident finish
+        // any queued checkpoint before inspecting the durable result.
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
         assert_eq!(s.titles(), ["second"]);
     });
 }
