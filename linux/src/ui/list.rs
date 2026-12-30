@@ -344,9 +344,21 @@ fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuBut
             for (label, action) in [
                 (pin, Action::TogglePin(id)),
                 ("Edit…", Action::Edit(id)),
+                ("Copy Text from Image", Action::CopyRecognized(id)),
                 ("Delete", Action::Delete(id)),
             ] {
+                if matches!(action, Action::CopyRecognized(_))
+                    && !data.borrow::<Row>().has_recognized_text
+                {
+                    continue;
+                }
+                if matches!(action, Action::Edit(_)) && data.borrow::<Row>().has_image {
+                    continue;
+                }
                 let button = gtk::Button::with_label(label);
+                if matches!(action, Action::CopyRecognized(_)) {
+                    button.set_tooltip_text(Some("Copy text from image (Ctrl+Shift+C)"));
+                }
                 button.add_css_class("flat");
                 button.connect_clicked(glib::clone!(
                     #[weak]

@@ -72,6 +72,9 @@ enum Command {
     Hold(std::sync::mpsc::Receiver<()>),
     Save(Vec<Content>, Sender<Result<Option<i64>>>),
     Read(i64, Sender<Result<Vec<Content>>>),
+    Png(i64, Sender<Result<Option<Vec<u8>>>>),
+    Recognize(i64, [u8; 32], String, Sender<Result<bool>>),
+    RecognizedText(i64, Sender<Result<Option<String>>>),
     Edit(Edit, Sender<Result<()>>),
     Checkpoint,
 }
@@ -88,7 +91,7 @@ impl Storage {
         let view = rows.clone();
         // One save, preview read, editor request, idle checkpoint and explicit
         // action. The clipboard receiver waits for each save before the next.
-        let (commands, requests) = async_channel::bounded(5);
+        let (commands, requests) = async_channel::bounded(6);
         let worker = thread::Builder::new()
             .name("history".into())
             .spawn(move || {
@@ -112,6 +115,19 @@ impl Storage {
                         }
                         Command::Read(id, done) => {
                             let _ = done.try_send(history.contents(id));
+                        }
+                        Command::Png(id, done) => {
+                            let _ = done.try_send(history.png_for_recognition(id));
+                        }
+                        Command::Recognize(id, digest, text, done) => {
+                            let result = history.recognize(id, &digest, &text);
+                            if matches!(result, Ok(true)) {
+                                view.lock().unwrap().recorded(&history, Some(id));
+                            }
+                            let _ = done.try_send(result);
+                        }
+                        Command::RecognizedText(id, done) => {
+                            let _ = done.try_send(history.recognized_text(id));
                         }
                         Command::Edit(edit, done) => {
                             let result = match edit {
@@ -175,6 +191,25 @@ impl Storage {
         let (done, result) = async_channel::bounded(1);
         let _ = self.commands.send_blocking(Command::Read(id, done));
         result
+    }
+
+    async fn request<T>(&self, make: impl FnOnce(Sender<Result<T>>) -> Command) -> Result<T> {
+        let (done, result) = async_channel::bounded(1);
+        self.commands.send(make(done)).await?;
+        result.recv().await?
+    }
+
+    pub async fn png(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        self.request(|done| Command::Png(id, done)).await
+    }
+
+    pub async fn recognize(&self, id: i64, digest: [u8; 32], text: String) -> Result<bool> {
+        self.request(|done| Command::Recognize(id, digest, text, done))
+            .await
+    }
+
+    pub async fn recognized_text(&self, id: i64) -> Result<Option<String>> {
+        self.request(|done| Command::RecognizedText(id, done)).await
     }
 
     pub fn edit(&self, edit: Edit) -> Result<()> {

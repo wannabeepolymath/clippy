@@ -274,6 +274,7 @@ fn samples(count: usize) -> Vec<Row> {
             pin: ["g", "r"].get(index).map(|s| s.to_string()),
             ranges: vec![],
             has_image: matches!(index, 1 | 4 | 9 | 15),
+            has_recognized_text: false,
         })
         .collect()
 }

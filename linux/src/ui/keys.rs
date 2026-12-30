@@ -177,6 +177,11 @@ impl Inner {
                     (self.emit)(Action::Edit(id));
                 }
             }
+            Key::c if mods == CTRL | SHIFT => {
+                if let Some(id) = self.row_id(pos) {
+                    (self.emit)(Action::CopyRecognized(id));
+                }
+            }
             Key::Delete if mods == ALT => {
                 if let Some(id) = self.row_id(pos) {
                     (self.emit)(Action::Delete(id));

@@ -93,6 +93,7 @@ mod tests {
             pin: None,
             ranges: vec![],
             has_image: false,
+            has_recognized_text: false,
         };
         model.replace((0..10_000).map(sample).collect());
         let first = model.item(0).expect("first item");

@@ -29,6 +29,7 @@ pub struct Row {
     /// UTF-8 byte offsets in the original title.
     pub ranges: Vec<Range<usize>>,
     pub has_image: bool,
+    pub has_recognized_text: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub enum SelectMode {
 pub enum Action {
     Query(String),
     CopyQuery,
+    CopyRecognized(i64),
     Select { id: i64, mode: SelectMode },
     Edit(i64),
     Delete(i64),
@@ -546,6 +548,7 @@ mod tests {
             pin: Some("c".into()),
             ranges: vec![0..3, 4..5, 7..100],
             has_image: false,
+            has_recognized_text: false,
         };
         let image = Row {
             id: 51,
@@ -553,6 +556,7 @@ mod tests {
             pin: None,
             ranges: vec![],
             has_image: true,
+            has_recognized_text: false,
         };
         popup.set_rows(vec![pin.clone()], vec![image.clone()]);
         popup.show();

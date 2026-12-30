@@ -1,4 +1,5 @@
 mod app;
+mod ocr;
 
 use app::App;
 use gtk::{gio, glib, prelude::*};

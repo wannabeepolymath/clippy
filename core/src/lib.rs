@@ -17,6 +17,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub struct Item {
     pub id: i64,
     pub title: String,
+    pub has_recognized_text: bool,
     pub application: Option<String>,
     pub first_copied_at: i64,
     pub last_copied_at: i64,
@@ -219,6 +220,22 @@ impl History {
         storage::recognized_text(&self.db, id)
     }
 
+    /// Fetch only an eligible screenshot. Never materialize over-limit blobs.
+    pub fn png_for_recognition(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT c.data FROM contents c JOIN items i ON i.id=c.item_id
+             WHERE i.id=?1 AND i.title='' AND c.kind='image/png' AND length(c.data)<=16777216
+             AND NOT EXISTS(SELECT 1 FROM ocr WHERE item_id=i.id)
+             AND (SELECT count(*) FROM contents WHERE item_id=i.id)=1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Attach text once to the original untitled PNG. Stale or filtered results
     /// return false without changing the history or consuming a one-copy pause.
     pub fn recognize(&mut self, id: i64, digest: &[u8; 32], text: &str) -> Result<bool> {
@@ -248,6 +265,7 @@ impl History {
             params![id, digest, text],
         )?;
         if inserted > 0 {
+            item.has_recognized_text = true;
             item.title = content::display_title(
                 &content::shortened(text),
                 self.settings.show_special_symbols,
@@ -377,6 +395,7 @@ impl History {
         self.unpinned.truncate(keep);
         let item = Item {
             id,
+            has_recognized_text: false,
             title: content::display_title(&raw, self.settings.show_special_symbols),
             application: application.map(str::to_owned),
             first_copied_at: now_ms,

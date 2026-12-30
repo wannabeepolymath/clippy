@@ -67,10 +67,13 @@ fn recognition_survives_reopen_rename_and_recopy_until_the_image_is_cleared() ->
         1
     );
     let raw = "Train 124\nCafé\t₹300 ";
+    assert_eq!(h.png_for_recognition(id)?, Some(screenshot().data));
     assert!(h.recognize(id, &digest(), raw)?);
+    assert_eq!(h.png_for_recognition(id)?, None);
     let alias: String = db.query_row("SELECT title FROM items WHERE id=?1", [id], |r| r.get(0))?;
     assert!(alias.is_empty());
     expected[0].title = "Train 124⏎Café⇥₹300·".into();
+    expected[0].has_recognized_text = true;
     assert_eq!(h.pinned(), expected);
     assert!(h.recognize(unpinned, blake3::hash(&other.data).as_bytes(), "Bus")?);
     drop(h);
@@ -84,6 +87,7 @@ fn recognition_survives_reopen_rename_and_recopy_until_the_image_is_cleared() ->
     drop(h);
     let mut h = open()?;
     assert_eq!(h.pinned()[0].title, "Receipt");
+    assert!(h.pinned()[0].has_recognized_text);
     assert_eq!(h.recognized_text(id)?.as_deref(), Some(raw));
     h.edit(id, Some(""), None, false)?;
     assert_eq!(h.pinned(), expected);
@@ -105,6 +109,7 @@ fn only_the_original_untitled_png_can_receive_a_result() -> Result<()> {
     wrong[31] ^= 1;
     assert!(!h.recognize(id, &wrong, "stale")?);
     h.edit(id, Some("My title"), None, false)?;
+    assert_eq!(h.png_for_recognition(id)?, None);
     assert!(!h.recognize(id, &digest(), "late")?);
     assert_eq!(h.unpinned()[0].title, "My title");
     assert_eq!(h.recognized_text(id)?, None);

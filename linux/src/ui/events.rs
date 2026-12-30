@@ -10,6 +10,7 @@ fn row(id: i64) -> Row {
         pin: None,
         ranges: vec![],
         has_image: false,
+        has_recognized_text: false,
     }
 }
 

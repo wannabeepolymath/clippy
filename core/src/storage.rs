@@ -127,9 +127,10 @@ fn create_v1(tx: &Transaction) -> Result<()> {
 pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Item>)> {
     // The covering metadata index keeps even large BLOB pages out of this query.
     let mut stmt = tx.prepare(
-        "SELECT i.id, title, application, first_ms, last_ms, copies, pin, kind, o.text
+        "SELECT i.id, title, application, first_ms, last_ms, copies, pin, kind,
+                CASE WHEN title='' THEN o.text END, o.item_id IS NOT NULL
          FROM items i JOIN contents c ON c.item_id=i.id
-         LEFT JOIN ocr o ON o.item_id=i.id AND i.title=''
+         LEFT JOIN ocr o ON o.item_id=i.id
          ORDER BY seq, i.id, c.position",
     )?;
     let mut rows = stmt.query([])?;
@@ -142,6 +143,7 @@ pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Ite
         }
         items.push(Item {
             id,
+            has_recognized_text: row.get(9)?,
             title: match row.get_ref(8)?.as_str_or_null()? {
                 Some(text) => {
                     content::display_title(&content::shortened(text), settings.show_special_symbols)

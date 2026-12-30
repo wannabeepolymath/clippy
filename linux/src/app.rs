@@ -1,4 +1,5 @@
 mod editor;
+mod recognition;
 mod storage;
 
 use clippy::{
@@ -74,6 +75,8 @@ pub struct App {
     query: RefCell<String>,
     stale: Cell<bool>,
     images: async_channel::Sender<(i64, Option<u64>)>,
+    ocr: async_channel::Sender<(i64, u64)>,
+    ocr_epoch: Cell<u64>,
     preview_request: Cell<u64>,
     window: gtk::Window,
     _resident_lock: std::fs::File,
@@ -116,6 +119,7 @@ impl App {
         .map_err(ClipboardUnavailable)?;
         mark("ready");
         let (images, requests) = async_channel::unbounded();
+        let (ocr, screenshots) = async_channel::bounded(4);
         let app = Rc::new_cyclic(|weak: &std::rc::Weak<Self>| {
             let weak = weak.clone();
             let popup = Popup::new(application, move |action| {
@@ -148,6 +152,8 @@ impl App {
                 query: RefCell::default(),
                 stale: Cell::new(true),
                 images,
+                ocr,
+                ocr_epoch: Cell::new(0),
                 preview_request: Cell::default(),
                 window: application
                     .windows()
@@ -234,6 +240,7 @@ impl App {
             }
         });
         app.load_images(requests);
+        app.start_recognition(screenshots);
         if app.config.borrow().linux.global_shortcut {
             app.set_shortcut(true);
         }
@@ -312,6 +319,7 @@ impl App {
             });
         }
         if let Some(id) = added {
+            self.recognize_image(id);
             if let Some(timer) = self.checkpoint_timer.take() {
                 timer.remove();
             }
@@ -443,6 +451,7 @@ impl App {
                 }
             }
             Action::Edit(id) => self.edit_clip(id),
+            Action::CopyRecognized(id) => self.copy_recognized(id),
             Action::Delete(id) => {
                 self.history.edit(Edit::Delete(id))?;
                 self.refresh();
@@ -511,6 +520,7 @@ impl App {
                     drop(history);
                     // Saving can take a while. A copy made meanwhile is the next one.
                     let before = app.clipboard.changes.current();
+                    app.ocr_epoch.set(app.ocr_epoch.get().wrapping_add(1));
                     let failed = app.history.edit(Edit::Settings(settings)).is_err();
                     if failed {
                         eprintln!("Clippy: could not update clipboard history settings");
@@ -865,6 +875,7 @@ impl App {
         // Copies made while clearing are new. Earlier ones may still be in transit.
         let before = self.clipboard.changes.current();
         self.history.edit(Edit::Clear(all))?;
+        self.ocr_epoch.set(self.ocr_epoch.get().wrapping_add(1));
         self.cleared_through.set(Some(before));
         self.changed();
         if self.config.borrow().linux.clear_system_clipboard {
@@ -1029,6 +1040,7 @@ fn rows(history: &Rows, query: &str) -> (Vec<Row>, Vec<Row>) {
         title: item.title.clone(),
         pin: item.pin.clone(),
         has_image: item.has_image(),
+        has_recognized_text: item.has_recognized_text,
         ranges,
     };
     if query.is_empty() {
