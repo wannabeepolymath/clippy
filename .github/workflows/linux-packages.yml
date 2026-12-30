@@ -46,3 +46,46 @@ jobs:
           name: clippy-${{ matrix.format }}-${{ matrix.arch }}
           path: ${{ env.PACKAGES }}/*
           if-no-files-found: error
+
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [appimage, flatpak]
+        arch: [x86_64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and launch the AppImage on X11 and Wayland
+        if: matrix.format == 'appimage'
+        run: |
+          linux/packaging/tests/appimage
+          linux/packaging/appimage "$ARCH"
+          linux/packaging/verify-appimage "$ARCH"
+      - name: Build and verify the Flatpak in the GNOME runtime
+        if: matrix.format == 'flatpak'
+        run: |
+          linux/packaging/flatpak/test
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.gnome.Platform//50 org.gnome.Sdk//50 \
+            org.freedesktop.Sdk.Extension.rust-stable//25.08
+          linux/packaging/flatpak/build
+      - name: Checksum the verified package
+        run: |
+          cd target/packages
+          set -- *
+          test "$#" = 1
+          test -s "$1"
+          sha256sum "$1" > "$1.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clippy-${{ matrix.format }}-${{ matrix.arch }}
+          path: target/packages/*
+          if-no-files-found: error
