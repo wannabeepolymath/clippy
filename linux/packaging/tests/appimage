@@ -38,7 +38,7 @@ done
 
 app="$tmp/Clippy AppDir"
 mkdir -p "$app/usr/bin"
-cd "$app"
+cd -P "$app"
 id=io.github.wannabeepolymath.Clippy
 cp "$packaging/AppRun" .
 cat > usr/bin/gdk-pixbuf-query-loaders <<'STUB'
