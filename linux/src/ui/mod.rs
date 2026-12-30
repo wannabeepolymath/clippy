@@ -404,9 +404,8 @@ impl Inner {
                                     ui.settling.set(settling - 1);
                                     ui.window.queue_draw();
                                 }
-                                for section in [&ui.pins, &ui.history] {
-                                    section.request_visible(&ui.emit);
-                                }
+                                ui.pins.request_visible(&ui, true);
+                                ui.history.request_visible(&ui, false);
                             }
                         }
                     ));

@@ -17,7 +17,7 @@ pub(super) struct Section {
     store: super::model::Rows,
     selection: gtk::SingleSelection,
     factory: gtk::SignalListItemFactory,
-    bound: RefCell<HashMap<i64, glib::WeakRef<gtk::ListItem>>>,
+    pending_menus: RefCell<HashMap<i64, glib::WeakRef<gtk::ListItem>>>,
     thumbnails: RefCell<HashMap<i64, Thumbnail>>,
 }
 
@@ -44,34 +44,12 @@ impl Section {
             store,
             selection,
             factory,
-            bound: RefCell::default(),
+            pending_menus: RefCell::default(),
             thumbnails: RefCell::default(),
         }
     }
 
     pub fn connect(&self, ui: &Rc<Inner>, pinned: bool) {
-        // GTK sets up about 200 rows for a nine-row viewport. Add actions
-        // when a row approaches the viewport, even if it was bound long ago.
-        self.scroll
-            .vadjustment()
-            .connect_value_changed(glib::clone!(
-                #[weak]
-                ui,
-                move |_| {
-                    let section = if pinned { &ui.pins } else { &ui.history };
-                    for pos in section.menu_range() {
-                        let Some(id) = section.id(pos) else { break };
-                        let item = section
-                            .bound
-                            .borrow()
-                            .get(&id)
-                            .and_then(glib::WeakRef::upgrade);
-                        if let Some(item) = item {
-                            ensure_menu(&ui, &item, pinned);
-                        }
-                    }
-                }
-            ));
         self.factory.connect_setup(glib::clone!(
             #[weak]
             ui,
@@ -122,10 +100,16 @@ impl Section {
                     .expect("ListView item");
                 let section = if pinned { &ui.pins } else { &ui.history };
                 section.bind(item, pinned);
-                let id = data(item).borrow::<Row>().id;
-                section.bound.borrow_mut().insert(id, item.downgrade());
-                if section.menu_range().contains(&item.position()) {
+                // GTK preloads about 200 items. Prepare the first page immediately,
+                // then use allocated bounds as the user scrolls through taller rows.
+                if item.position() <= (section.scroll.max_content_height() / HEIGHT) as u32 {
                     ensure_menu(&ui, item, pinned);
+                } else {
+                    let id = data(item).borrow::<Row>().id;
+                    section
+                        .pending_menus
+                        .borrow_mut()
+                        .insert(id, item.downgrade());
                 }
             }
         ));
@@ -140,7 +124,7 @@ impl Section {
                 let data = data(item);
                 let row = data.borrow::<Row>();
                 let line = line(item);
-                let mut bound = section.bound.borrow_mut();
+                let mut bound = section.pending_menus.borrow_mut();
                 if bound.get(&row.id).and_then(glib::WeakRef::upgrade).as_ref() == Some(item) {
                     bound.remove(&row.id);
                 }
@@ -178,11 +162,6 @@ impl Section {
                 ui.activate(ui.offset(pinned) + position, SelectMode::Default);
             }
         ));
-    }
-
-    fn menu_range(&self) -> std::ops::Range<u32> {
-        let first = self.scroll.vadjustment().value() as u32 / HEIGHT as u32;
-        first.saturating_sub(1)..first + (self.scroll.max_content_height() / HEIGHT) as u32 + 2
     }
 
     fn bind(&self, item: &gtk::ListItem, pinned: bool) {
@@ -309,7 +288,24 @@ impl Section {
         }
     }
 
-    pub fn request_visible(&self, emit: &dyn Fn(Action)) {
+    pub fn request_visible(&self, ui: &Rc<Inner>, pinned: bool) {
+        let height = self.scroll.height() as f32;
+        let menus: Vec<_> = self
+            .pending_menus
+            .borrow()
+            .iter()
+            .filter_map(|(&id, weak)| {
+                let item = weak.upgrade()?;
+                let rect = item.child()?.compute_bounds(&self.scroll)?;
+                (rect.height() > 0. && rect.y() < height && rect.y() + rect.height() > 0.)
+                    .then_some((id, item))
+            })
+            .collect();
+        for (id, item) in menus {
+            self.pending_menus.borrow_mut().remove(&id);
+            ensure_menu(ui, &item, pinned);
+        }
+
         // A synchronous callback may hide the popup, replace the list or
         // supply more than one texture. Recheck each binding before emitting.
         let pending: Vec<_> = self
@@ -334,7 +330,7 @@ impl Section {
                 if rect.y() < self.scroll.height() as f32 && rect.y() + rect.height() > 0. {
                     thumb.requested = true;
                     drop(thumbnails);
-                    emit(Action::NeedThumbnail(id));
+                    (ui.emit)(Action::NeedThumbnail(id));
                 }
             }
         }
