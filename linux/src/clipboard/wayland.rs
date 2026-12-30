@@ -416,8 +416,9 @@ impl Dispatch<handle::ZwlrForeignToplevelHandleV1, Pending> for State {
             handle::Event::AppId { app_id } => pending.app_id = app_id,
             handle::Event::State { state } => {
                 pending.active = state
-                    .chunks_exact(4)
-                    .any(|item| item == (handle::State::Activated as u32).to_ne_bytes());
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&(handle::State::Activated as u32).to_ne_bytes());
             }
             handle::Event::Done if pending.active && !pending.app_id.is_empty() => {
                 s.focused = Some((window.clone(), pending.app_id.clone()));
