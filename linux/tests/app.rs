@@ -157,15 +157,19 @@ impl Session {
         assert!(child.wait().unwrap().success());
     }
 
-    fn paste(&self) -> String {
-        let result = if self.wayland {
+    fn selection(&self) -> std::process::Output {
+        if self.wayland {
             Command::new("wl-paste").args(["-n", "-t", TEXT]).output()
         } else {
             Command::new("xclip")
                 .args(["-selection", "clipboard", "-o"])
                 .output()
         }
-        .unwrap();
+        .unwrap()
+    }
+
+    fn paste(&self) -> String {
+        let result = self.selection();
         assert!(result.status.success());
         String::from_utf8(result.stdout).unwrap()
     }
@@ -1121,6 +1125,57 @@ fn pin_fixture(s: &Session) {
     }
 }
 
+fn quit_with_history(config: &str, signal: bool, clear_history: bool, clear_clipboard: bool) {
+    desktop(|s| {
+        pin_fixture(s);
+        let pin = s.history().pinned()[0].clone();
+        fs::write(s.config(), config).unwrap();
+        let mut app = s.start(&["--background"]);
+        s.copy("external note");
+        app.event("committed");
+        assert_eq!(s.titles().len(), 3);
+        assert_eq!(s.paste(), "external note");
+        if signal {
+            run("kill", &["-TERM", &app.child.id().to_string()]);
+        } else {
+            s.invoke(&["quit"]);
+        }
+        finish(&mut app.child);
+
+        // Reopen the on-disk history after the resident has released it.
+        let history = s.history();
+        assert_eq!(history.pinned(), &[pin]);
+        assert_eq!(history.unpinned().len(), if clear_history { 0 } else { 3 });
+        if clear_clipboard {
+            let selection = s.selection();
+            assert!(!selection.status.success() && selection.stdout.is_empty());
+        } else {
+            assert_eq!(s.paste(), "external note");
+        }
+    });
+}
+
+#[test]
+fn quit_keeps_history_unless_explicitly_enabled() {
+    quit_with_history("clear_system_clipboard = true", false, false, false);
+    quit_with_history("clear_on_quit = 'yes'", true, false, false);
+}
+
+#[test]
+fn quit_clears_only_unpinned_history_when_enabled() {
+    quit_with_history("clear_on_quit = true", false, true, false);
+}
+
+#[test]
+fn graceful_shutdown_can_also_clear_the_clipboard() {
+    quit_with_history(
+        "clear_on_quit = true\nclear_system_clipboard = true",
+        true,
+        true,
+        true,
+    );
+}
+
 fn check_bottom(s: &Session, app: &Resident) {
     s.popup(app);
     s.key("ctrl+End");
@@ -2038,6 +2093,8 @@ fn unsafe_directories_are_refused() {
 #[test]
 fn lost_clipboard_exits_and_restarts() {
     desktop(|s| {
+        seed(s, 1);
+        fs::write(s.config(), "clear_on_quit = true").unwrap();
         let mut app = if s.wayland {
             // Give GTK its own direct connection and proxy the data-control
             // handshake only. No clipboard payloads or FDs cross the proxy.
@@ -2108,6 +2165,7 @@ fn lost_clipboard_exits_and_restarts() {
                 .count(),
             1
         );
+        assert!(s.titles().iter().any(|title| title == "0"));
         let mut app = s.start(&["--background"]);
         s.copy("recovered");
         app.event("committed");

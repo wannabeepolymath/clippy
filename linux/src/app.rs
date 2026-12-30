@@ -158,6 +158,12 @@ impl App {
                 if let Some(timer) = app.checkpoint_timer.take() {
                     timer.remove();
                 }
+                if !app.disconnected.get()
+                    && app.config.borrow().linux.clear_on_quit
+                    && app.clear(false, Clipboard::clear).is_err()
+                {
+                    eprintln!("Clippy: could not clear history or the clipboard on quit");
+                }
                 app.checkpoint();
             }
         });
