@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+id=io.github.wannabeepolymath.Clippy
+
+fixture() {
+  mkdir -p "$root/$(dirname "$1")"
+  printf '%s\n' "$2" > "$root/$1"
+}
+fixture bin/clippy executable
+fixture share/licenses/clippy-clipboard/LICENSE MIT
+fixture "share/applications/$id.desktop" '[Desktop Entry]'
+fixture "share/metainfo/$id.metainfo.xml" "<component><id>$id</id></component>"
+for size in 32 64 128 256 512; do
+  fixture "share/icons/hicolor/${size}x${size}/apps/$id.png" PNG
+done
+
+reject() {
+  if sh verify "$root" "$1" "$2" 2>"$root/error"; then
+    echo "Unexpected success for $3" >&2
+    exit 1
+  fi
+  grep -Fq "$3" "$root/error"
+}
+sh verify "$root" 0.1.0 'Clippy 0.1.0'
+reject 0.1.0 'Clippy 0.1.1' 'Expected Clippy 0.1.0'
+reject '' 'Clippy ' 'Expected Clippy'
+rm "$root/share/icons/hicolor/64x64/apps/$id.png"
+reject 0.1.0 'Clippy 0.1.0' '64x64/apps/'
+fixture "share/icons/hicolor/64x64/apps/$id.png" PNG
+: > "$root/share/licenses/clippy-clipboard/LICENSE"
+reject 0.1.0 'Clippy 0.1.0' 'licenses/clippy-clipboard/LICENSE'
+echo 'Flatpak file and version checks passed'
