@@ -1,6 +1,12 @@
 name: Linux package candidates
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      retain_packages:
+        description: Upload verified packages and checksums as workflow artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +48,7 @@ jobs:
           test -f "$1"
           sha256sum "$1" > "$1.sha256"
       - uses: actions/upload-artifact@v4
+        if: inputs.retain_packages
         with:
           name: clippy-${{ matrix.format }}-${{ matrix.arch }}
           path: ${{ env.PACKAGES }}/*
@@ -85,6 +92,7 @@ jobs:
           test -s "$1"
           sha256sum "$1" > "$1.sha256"
       - uses: actions/upload-artifact@v4
+        if: inputs.retain_packages
         with:
           name: clippy-${{ matrix.format }}-${{ matrix.arch }}
           path: target/packages/*
