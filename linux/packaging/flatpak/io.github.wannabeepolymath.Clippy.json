@@ -13,6 +13,74 @@
   ],
   "modules": [
     {
+      "name": "leptonica",
+      "buildsystem": "cmake-ninja",
+      "builddir": true,
+      "config-opts": [
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DCMAKE_INSTALL_LIBDIR=lib",
+        "-DSTRICT_CONF=ON",
+        "-DENABLE_GIF=OFF",
+        "-DENABLE_JPEG=OFF",
+        "-DENABLE_TIFF=OFF",
+        "-DENABLE_WEBP=OFF",
+        "-DENABLE_OPENJPEG=OFF"
+      ],
+      "post-install": [
+        "install -Dm644 /run/build/leptonica/leptonica-license.txt /app/share/licenses/leptonica/LICENSE"
+      ],
+      "cleanup": ["/include", "/lib/cmake", "/lib/pkgconfig", "/lib/*.so"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/DanBloomberg/leptonica/archive/refs/tags/1.87.0.tar.gz",
+          "sha256": "fa2b40c5caea96d1bb93a97486262aed8731b69ce25a84a6bf5d25323e33f631"
+        }
+      ]
+    },
+    {
+      "name": "tesseract",
+      "buildsystem": "cmake-ninja",
+      "builddir": true,
+      "config-opts": [
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DCMAKE_INSTALL_LIBDIR=lib",
+        "-DCMAKE_INSTALL_RPATH=/app/lib",
+        "-DLeptonica_DIR=/app/lib/cmake/leptonica",
+        "-DTESSDATA_PREFIX=/app/share",
+        "-DBUILD_TRAINING_TOOLS=OFF",
+        "-DINSTALL_CONFIGS=OFF",
+        "-DGRAPHICS_DISABLED=ON",
+        "-DDISABLE_ARCHIVE=ON",
+        "-DDISABLE_CURL=ON",
+        "-DDISABLE_TIFF=ON"
+      ],
+      "post-install": [
+        "install -Dm644 /run/build/tesseract/LICENSE /app/share/licenses/tesseract/LICENSE",
+        "install -Dm644 /run/build/tesseract/eng.traineddata /app/share/tessdata/eng.traineddata",
+        "install -Dm644 /run/build/tesseract/LICENSE.fast /app/share/licenses/tessdata_fast/LICENSE"
+      ],
+      "cleanup": ["/include", "/lib/cmake", "/lib/pkgconfig", "/lib/*.so"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/tesseract-ocr/tesseract/archive/refs/tags/5.5.6.tar.gz",
+          "sha256": "0344a7f4dee60cb59aa3898537db71e704657e7ed5d1ab3d4abf21f15c8a6cdd"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/88169441a5a6de8aa40939d709b3db1ab4270774/eng.traineddata",
+          "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/88169441a5a6de8aa40939d709b3db1ab4270774/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "dest-filename": "LICENSE.fast"
+        }
+      ]
+    },
+    {
       "name": "clippy",
       "buildsystem": "simple",
       "build-options": {

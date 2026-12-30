@@ -5,7 +5,7 @@ use std::{rc::Rc, sync::atomic::Ordering};
 
 impl App {
     pub(super) fn start_recognition(self: &Rc<Self>, requests: Receiver<(i64, u64)>) {
-        if !std::path::Path::new("/usr/bin/tesseract").is_file() {
+        if !crate::ocr::tesseract().is_file() {
             return;
         }
         let weak = Rc::downgrade(self);
