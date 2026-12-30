@@ -142,6 +142,18 @@ impl Storage {
         result
     }
 
+    pub fn consume_pause(&self) -> Save {
+        // Preferences see the reset immediately. The worker processes the
+        // same transition before any subsequent settings edit or save.
+        {
+            let mut rows = self.borrow();
+            rows.settings.ignore_events = false;
+            rows.settings.ignore_only_next_event = false;
+        }
+        // History checks pause before content. Never queue the skipped bytes.
+        self.save(Vec::new())
+    }
+
     pub fn contents(&self, id: i64) -> Receiver<Result<Vec<Content>>> {
         let (done, result) = async_channel::bounded(1);
         let _ = self.commands.send_blocking(Command::Read(id, done));

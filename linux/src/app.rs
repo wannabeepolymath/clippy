@@ -270,20 +270,8 @@ impl App {
         }
         let once = history.settings().ignore_events && history.settings().ignore_only_next_event;
         drop(history);
-        // Include our own writes so selecting an old entry moves it to the top.
-        let contents = snapshot
-            .contents
-            .into_iter()
-            .map(|(kind, data)| Content { kind, data })
-            .collect();
-        let save = self.history.save(contents);
         if once {
-            // Finish consuming the pause before another preferences edit.
-            // This path just resets flags in History::add, without a write.
-            if !matches!(save.recv_blocking(), Ok(Ok(None))) {
-                eprintln!("Clippy: could not consume recording pause");
-                return None;
-            }
+            let save = self.history.consume_pause();
             // The one-shot pause ends at this offer, even if another is queued.
             self.ignored_through.set(Some(snapshot.change));
             let mut config = self.config.borrow_mut();
@@ -297,13 +285,31 @@ impl App {
                 window.resume_recording();
             }
             mark("applied");
-            return None;
+            return Some(save);
         }
-        Some(save)
+        // Include our own writes so selecting an old entry moves it to the top.
+        let contents = snapshot
+            .contents
+            .into_iter()
+            .map(|(kind, data)| Content { kind, data })
+            .collect();
+        Some(self.history.save(contents))
     }
 
     fn recorded(self: &Rc<Self>, added: Option<i64>) {
-        self.stale.set(true);
+        // Coalesce a burst, but don't keep an evicted row on screen for
+        // the duration of the next write. A batch-end refresh clears stale.
+        if !self.stale.replace(true) && self.popup.is_visible() {
+            let weak = Rc::downgrade(self);
+            self.window.add_tick_callback(move |_, _| {
+                if let Some(app) = weak.upgrade() {
+                    if app.stale.get() && app.popup.is_visible() {
+                        app.refresh();
+                    }
+                }
+                glib::ControlFlow::Break
+            });
+        }
         if let Some(id) = added {
             if let Some(timer) = self.checkpoint_timer.take() {
                 timer.remove();
