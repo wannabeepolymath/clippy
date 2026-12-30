@@ -42,6 +42,7 @@ pub enum SelectMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Query(String),
+    CopyQuery,
     Select { id: i64, mode: SelectMode },
     Delete(i64),
     TogglePin(i64),
@@ -244,9 +245,13 @@ impl Popup {
         }
     }
 
+    pub fn clear_search(&self) {
+        self.0.search.set_text("");
+    }
+
     pub fn show(&self) {
         self.0.key_group.set(None);
-        self.0.search.set_text("");
+        self.clear_search();
         self.0.reset(None);
         self.0.ignore_pointer_entry();
         self.0.window.present();
@@ -408,11 +413,9 @@ impl Inner {
         self.history.scroll.set_visible(history != 0);
         self.separator.set_visible(pins != 0 && history != 0);
         self.empty.set_visible(pins + history == 0);
-        self.empty.set_label(if self.search.text().is_empty() {
-            EMPTY
-        } else {
-            NO_MATCHES
-        });
+        let searching = !self.search.text().is_empty();
+        self.empty
+            .set_label(if searching { NO_MATCHES } else { EMPTY });
         if let (Some(pos), Some(last)) = (keep, self.count().checked_sub(1)) {
             self.highlight(pos.min(last), true);
             return;
@@ -420,12 +423,12 @@ impl Inner {
         for section in [&self.pins, &self.history] {
             section.reset_scroll();
         }
-        let first = if history > 0 {
-            self.offset(false)
-        } else if pins > 0 {
-            0
-        } else {
+        let first = if pins + history == 0 {
             gtk::INVALID_LIST_POSITION
+        } else if !searching && history > 0 {
+            self.offset(false)
+        } else {
+            0
         };
         self.highlight(first, false);
     }
@@ -501,6 +504,11 @@ impl Inner {
         } else if mode == SelectMode::Default {
             if let Some(index) = self.footer_selection.get() {
                 self.buttons[index].emit_clicked();
+            } else if position == gtk::INVALID_LIST_POSITION
+                && self.count() == 0
+                && !self.search.text().is_empty()
+            {
+                (self.emit)(Action::CopyQuery);
             }
         }
     }
@@ -557,11 +565,10 @@ mod tests {
             Some(Action::Query("abc".into()))
         );
         popup.set_rows(vec![], vec![]);
+        ui.activate(0, SelectMode::Default); // A stale row activation is not Enter.
+        assert!(actions.borrow().is_empty());
         ui.activate(ui.position(), SelectMode::Default);
-        assert!(
-            actions.borrow().is_empty(),
-            "Enter on no results must not clear history"
-        );
+        assert_eq!(actions.take(), [Action::CopyQuery]);
         popup.set_rows(vec![pin], vec![]);
         assert_eq!(ui.row_id(ui.position()), Some(42));
         popup.set_rows(vec![], vec![image.clone()]);

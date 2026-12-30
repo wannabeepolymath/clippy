@@ -106,9 +106,24 @@ fn query_scrolls_to_visible_first_match() {
         assert_eq!(log.borrow_mut().pop(), Some(Action::Query("p".into())));
         popup.set_rows(vec![row(42)], (1..=18).map(row).collect());
         settle();
+        assert!(visible(&popup.0.pins));
+        keys("Return Down Return Down");
+        assert!(log.borrow().ends_with(&[selected(42), selected(1)]));
+        assert!(visible(&popup.0.history));
+
+        popup.set_pins_position(PinTo::Bottom);
+        keys("l");
+        popup.set_rows(vec![row(42)], (1..=18).map(row).collect());
+        settle();
         keys("Return");
         assert_eq!(log.borrow_mut().pop(), Some(selected(1)));
         assert!(visible(&popup.0.history));
+
+        popup.set_pins_position(PinTo::Top);
+        keys("Escape");
+        popup.set_rows(vec![row(42)], (1..=20).map(row).collect());
+        keys("Return");
+        assert_eq!(log.borrow_mut().pop(), Some(selected(1)));
     });
 }
 
@@ -144,15 +159,18 @@ fn refresh_keeps_id_or_nearest_position() {
 fn footer_requires_explicit_tab_and_plain_enter() {
     check(|popup, log| {
         keys("End Down Return");
-        keys("z");
         popup.set_rows(vec![], vec![]);
         keys("Home Return End Return Page_Down Return Down Return ctrl+n Return");
+        assert_eq!(log.take(), [selected(20)]);
+        keys("z");
+        popup.set_rows(vec![], vec![]);
+        keys("Down ctrl+Return alt+Return alt+shift+Return alt+1 Return");
         keys("Tab ctrl+Return alt+Return alt+shift+Return Return Tab Return");
         assert_eq!(
             *log.borrow(),
             [
-                selected(20),
                 Action::Query("z".into()),
+                Action::CopyQuery,
                 Action::Clear,
                 Action::ClearAll
             ]
