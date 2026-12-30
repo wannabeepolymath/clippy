@@ -222,3 +222,17 @@ fn discovery_rejects_partial_oversized_and_stalled_output() {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
+
+#[test]
+fn failed_discovery_is_retried_and_success_is_cached() {
+    let cache = std::sync::OnceLock::new();
+    assert_eq!(cached_languages(&cache, || None), None);
+    assert_eq!(
+        cached_languages(&cache, || Some("deu+eng".into())),
+        Some("deu+eng")
+    );
+    assert_eq!(
+        cached_languages(&cache, || panic!("unexpected discovery")),
+        Some("deu+eng")
+    );
+}

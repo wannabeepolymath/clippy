@@ -2688,3 +2688,58 @@ fn wayland_foreground_can_exclude_but_never_authorize_a_copy() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires ImageMagick, DejaVu Sans and English and German Tesseract models"]
+fn recognized_screenshot_in_desktop_language() {
+    desktop(|s| {
+        let image = Command::new("convert")
+            .args([
+                "-size",
+                "760x180",
+                "xc:white",
+                "-fill",
+                "black",
+                "-font",
+                "DejaVu-Sans",
+                "-pointsize",
+                "58",
+                "-gravity",
+                "center",
+                "-annotate",
+                "+0+0",
+                "Grüße aus München",
+                "png:-",
+            ])
+            .output()
+            .unwrap();
+        assert!(image.status.success());
+        let app = s.launch(s.command().env("LANGUAGE", "de_DE").arg("--background"));
+        let source = Clipboard::connect(|_| {}).unwrap();
+        source
+            .set(vec![("image/png".into(), image.stdout)])
+            .unwrap();
+        app.event("recognized");
+        assert_eq!(s.titles(), ["Grüße aus München"]);
+    });
+}
+
+#[test]
+fn wayland_one_copy_pause_is_consumed_even_for_an_excluded_window() {
+    desktop(|s| {
+        if !s.wayland {
+            return;
+        }
+        fs::write(s.config(), "ignored_apps = ['io.github.wannabeepolymath.Clippy']\nignore_events = true\nignore_only_next_event = true").unwrap();
+        let app = s.start(&["--background"]);
+        preferences(s, &app);
+        thread::sleep(Duration::from_millis(300));
+        s.copy("excluded and paused");
+        app.event("applied");
+        s.key("Escape");
+        thread::sleep(Duration::from_millis(350));
+        s.copy("second");
+        app.event("committed");
+        assert_eq!(s.titles(), ["second"]);
+    });
+}
