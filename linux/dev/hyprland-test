@@ -1,0 +1,113 @@
+"""Run inside the disposable NixOS VM, launched by Hyprland on tty1."""
+import json
+import os
+import select
+import sqlite3
+import subprocess as sp
+import time
+from contextlib import closing
+from pathlib import Path
+
+if not __debug__ or not Path("/etc/hyprland-test").samefile(__file__):
+    raise SystemExit("Requires the Hyprland test guest with assertions enabled")
+
+# No fallback to the X11 clipboard or XTEST.
+os.environ.pop("DISPLAY", None)
+os.environ.update(GDK_BACKEND="wayland", GSK_RENDERER="cairo", CLIPPY_TIMING="1")
+home = Path.home()
+db = home / ".local/share/clippy/history.sqlite"
+config = home / ".config/clippy/config.toml"
+target = home / "received"
+clip, control, private = b"amber-721", b"indigo-465", b"synthetic-private-739"
+
+
+def run(*args):
+    return sp.check_output(args, timeout=6)
+
+
+def hypr(command):
+    return json.loads(run("hyprctl", "-j", command))
+
+
+def wait(label, check):
+    end = time.monotonic() + 8
+    while time.monotonic() < end:
+        if check():
+            print(label, "PASS")
+            return
+        time.sleep(.1)
+    raise TimeoutError(label)
+
+
+def popup():
+    layers = hypr("layers")[monitor]["levels"]["3"]
+    return any(layer["namespace"] == "clippy" and layer["pid"] == app.pid
+               and layer["w"] > 0 and layer["h"] > 0 for layer in layers)
+
+
+def event(name):
+    while select.select([app.stdout], [], [], 10)[0]:
+        line = app.stdout.readline()
+        if not line:
+            raise RuntimeError("Clippy exited before " + name)
+        if line.endswith(f" {name}\n".encode()):
+            return
+    raise TimeoutError(name)
+
+
+def recorded(text):
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        return conn.execute("SELECT 1 FROM contents WHERE kind='text/plain' AND data=?",
+                            (text,)).fetchone()
+
+
+def copy(text, sensitive=False):
+    flags = ["--sensitive"] if sensitive else []
+    sp.run(["wl-copy", *flags, "--type", "text/plain"], input=text, check=True, timeout=6)
+    assert run("wl-paste", "-n", "--type", "text/plain") == text
+    if sensitive:
+        hint = "x-kde-passwordManagerHint"
+        assert hint.encode() in run("wl-paste", "--list-types").splitlines()
+        assert run("wl-paste", "-n", "--type", hint) == b"secret"
+        time.sleep(1)
+        assert not recorded(text)
+    else:
+        wait(f"recorded {text!r}", lambda: recorded(text))
+
+
+print(run("hyprctl", "version").decode())
+monitor = next(m["name"] for m in hypr("monitors") if m["dpmsStatus"] and not m["disabled"])
+assert any(status.read_text().strip() == "connected"
+           for status in Path("/sys/class/drm").glob(f"card*-{monitor}/status"))
+assert not db.exists() and not target.exists()
+config.parent.mkdir(parents=True)
+config.write_text("paste_by_default = true\npaste_with_shift = true\n")
+app = sp.Popen(["clippy", "--background"], stdout=sp.PIPE, bufsize=0)
+event("ready")
+assert not popup()
+copy(clip)
+copy(private, sensitive=True)
+copy(control)
+
+# Receive raw input. Only Clippy sends Ctrl+Shift+V, foot's paste shortcut.
+terminal = sp.Popen(["foot", "--app-id=smoke-target", "sh", "-c",
+                     "stty raw -echo && exec cat >received"], cwd=home)
+wait("focused paste target", lambda: target.exists()
+     and hypr("activewindow").get("class") == "smoke-target")
+run("clippy", "toggle")
+event("paint")
+wait("toggle opens overlay", popup)
+run("clippy", "toggle")
+event("closed")
+wait("toggle closes overlay", lambda: not popup())
+run("clippy", "toggle")
+event("paint")
+wait("reopened overlay", popup)
+run("wtype", "amber", "-s", "400", "-k", "Return")
+wait("automatic paste of older clip", lambda: not popup() and target.read_bytes() == clip)
+assert terminal.poll() is None and run("wl-paste", "-n") == clip
+run("clippy", "quit")
+assert app.wait(timeout=6) == 0
+assert recorded(clip) and recorded(control) and not recorded(private)
+assert all(private not in file.read_bytes() for file in db.parent.glob("history.sqlite*"))
+print("marked private copy absent from history PASS")
