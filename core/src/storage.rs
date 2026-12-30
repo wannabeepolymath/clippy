@@ -1,5 +1,5 @@
-use crate::{content::display_title, Content, Item, Result, Settings, TEXT, URI_LIST};
-use rusqlite::{ffi, params, Connection, OpenFlags, Transaction};
+use crate::{content, Content, Item, Result, Settings, TEXT, URI_LIST};
+use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension, Transaction};
 use std::{cmp::Reverse, collections::HashSet, path::Path};
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -82,11 +82,21 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
             std::ptr::without_provenance_mut(frames),
         );
     }
-    if version == 1 {
-        return Ok(());
-    }
-
     let tx = db.transaction()?;
+    if version == 0 {
+        create_v1(&tx)?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ocr (
+            item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+            text TEXT NOT NULL
+        );",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn create_v1(tx: &Transaction) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,15 +121,15 @@ pub fn initialize(db: &mut Connection) -> Result<()> {
         CREATE INDEX duplicates ON contents(digest, kind, item_id);
         PRAGMA user_version=1;",
     )?;
-    tx.commit()?;
     Ok(())
 }
 
 pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Item>)> {
     // The covering metadata index keeps even large BLOB pages out of this query.
     let mut stmt = tx.prepare(
-        "SELECT i.id, title, application, first_ms, last_ms, copies, pin, kind
+        "SELECT i.id, title, application, first_ms, last_ms, copies, pin, kind, o.text
          FROM items i JOIN contents c ON c.item_id=i.id
+         LEFT JOIN ocr o ON o.item_id=i.id AND i.title=''
          ORDER BY seq, i.id, c.position",
     )?;
     let mut rows = stmt.query([])?;
@@ -132,7 +142,14 @@ pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Ite
         }
         items.push(Item {
             id,
-            title: display_title(row.get_ref(1)?.as_str()?, settings.show_special_symbols),
+            title: match row.get_ref(8)?.as_str_or_null()? {
+                Some(text) => {
+                    content::display_title(&content::shortened(text), settings.show_special_symbols)
+                }
+                None => {
+                    content::display_title(row.get_ref(1)?.as_str()?, settings.show_special_symbols)
+                }
+            },
             application: row.get(2)?,
             first_copied_at: row.get(3)?,
             last_copied_at: row.get(4)?,
@@ -148,6 +165,14 @@ pub fn load(tx: &Transaction, settings: &Settings) -> Result<(Vec<Item>, Vec<Ite
         unpinned.truncate(settings.size);
     }
     Ok((pinned, unpinned))
+}
+
+pub fn recognized_text(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT text FROM ocr WHERE item_id=?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?)
 }
 
 pub fn contents(db: &Connection, id: i64) -> Result<Vec<Content>> {

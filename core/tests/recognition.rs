@@ -1,0 +1,183 @@
+use clippy_core::*;
+
+// A synthetic one-pixel PNG.
+fn screenshot() -> Content {
+    Content {
+        kind: "image/png".into(),
+        data: b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde\
+                \0\0\0\x0cIDATx\x9cc\xe0\xad\xd8\x08\0\x01\xcc\x017\x7f\x89\xed\x13\
+                \0\0\0\0IEND\xaeB\x60\x82"
+            .to_vec(),
+    }
+}
+
+#[test]
+fn a_named_screenshot_still_matches_the_original_copy() -> Result<()> {
+    let mut h = History::in_memory(Settings::default())?;
+    let id = h.add(vec![screenshot()], Some("Spectacle"), 1)?.unwrap();
+    assert!(h.unpinned()[0].title.is_empty());
+    h.edit(id, Some("Train receipt"), None, false)?;
+    assert_eq!(h.add(vec![screenshot()], None, 2)?, Some(id));
+    assert_eq!(h.unpinned()[0].title, "Train receipt");
+    assert_eq!(h.contents(id)?, [screenshot()]);
+    Ok(())
+}
+
+fn digest() -> [u8; 32] {
+    *blake3::hash(&screenshot().data).as_bytes()
+}
+
+#[test]
+fn recognition_survives_reopen_rename_and_recopy_until_the_image_is_cleared() -> Result<()> {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let root = std::env::temp_dir().join(format!("clippy-ocr-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let dir = TempDir(root);
+    let path = dir.0.join("history.sqlite");
+    let open = || History::open(&path, Settings::default());
+    let mut h = open()?;
+    let id = h.add(vec![screenshot()], Some("Spectacle"), 4)?.unwrap();
+    h.set_pin(id, "x")?;
+    h.add(vec![screenshot()], None, 5)?;
+    let other = Content {
+        data: vec![1, 2],
+        ..screenshot()
+    };
+    let unpinned = h.add(vec![other.clone()], None, 6)?.unwrap();
+    let note = Content {
+        kind: TEXT.into(),
+        data: b"Timetable".to_vec(),
+    };
+    let second = h.add(vec![note], None, 7)?.unwrap();
+    h.set_pin(second, "y")?;
+    let mut expected = h.pinned().to_vec();
+    drop(h);
+
+    // Simulate an existing v1 history, before the optional table existed.
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("DROP TABLE IF EXISTS ocr")?;
+    let mut h = open()?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        1
+    );
+    let raw = "Train 124\nCafé\t₹300 ";
+    assert!(h.recognize(id, &digest(), raw)?);
+    let alias: String = db.query_row("SELECT title FROM items WHERE id=?1", [id], |r| r.get(0))?;
+    assert!(alias.is_empty());
+    expected[0].title = "Train 124⏎Café⇥₹300·".into();
+    assert_eq!(h.pinned(), expected);
+    assert!(h.recognize(unpinned, blake3::hash(&other.data).as_bytes(), "Bus")?);
+    drop(h);
+
+    let mut h = open()?;
+    assert_eq!(h.pinned(), expected);
+    assert_eq!(h.search("café")[0].id, id);
+    assert_eq!(h.contents(id)?, [screenshot()]);
+    assert!(!h.recognize(id, &digest(), "replacement")?);
+    h.edit(id, Some("Receipt"), None, false)?;
+    drop(h);
+    let mut h = open()?;
+    assert_eq!(h.pinned()[0].title, "Receipt");
+    assert_eq!(h.recognized_text(id)?.as_deref(), Some(raw));
+    h.edit(id, Some(""), None, false)?;
+    assert_eq!(h.pinned(), expected);
+    assert_eq!(h.add(vec![screenshot()], None, 7)?, Some(id));
+    assert_eq!(h.pinned()[0].number_of_copies, 3);
+    h.clear()?;
+    assert_eq!(h.recognized_text(unpinned)?, None);
+    assert_eq!(h.recognized_text(id)?.as_deref(), Some(raw));
+    h.clear_all()?;
+    assert_eq!(h.recognized_text(id)?, None);
+    Ok(())
+}
+
+#[test]
+fn only_the_original_untitled_png_can_receive_a_result() -> Result<()> {
+    let mut h = History::in_memory(Settings::default())?;
+    let id = h.add(vec![screenshot()], None, 1)?.unwrap();
+    let mut wrong = digest();
+    wrong[31] ^= 1;
+    assert!(!h.recognize(id, &wrong, "stale")?);
+    h.edit(id, Some("My title"), None, false)?;
+    assert!(!h.recognize(id, &digest(), "late")?);
+    assert_eq!(h.unpinned()[0].title, "My title");
+    assert_eq!(h.recognized_text(id)?, None);
+    h.delete(id)?;
+    assert!(!h.recognize(id, &digest(), "gone")?);
+    let jpeg = Content {
+        kind: "image/jpeg".into(),
+        ..screenshot()
+    };
+    for parts in [vec![jpeg.clone()], vec![screenshot(), jpeg]] {
+        let id = h.add(parts, None, 2)?.unwrap();
+        assert!(h.unpinned()[0].title.is_empty());
+        assert!(!h.recognize(id, &digest(), "mixed or non-PNG")?);
+        assert_eq!(h.recognized_text(id)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn recognition_checks_current_recording_filters_without_spending_a_pause() -> Result<()> {
+    let mut h = History::in_memory(Settings::default())?;
+    let id = h.add(vec![screenshot()], Some("Spectacle"), 1)?.unwrap();
+    for once in [false, true] {
+        let paused = Settings {
+            ignore_events: true,
+            ignore_only_next_event: once,
+            ..Settings::default()
+        };
+        h.set_settings(paused.clone())?;
+        assert!(!h.recognize(id, &digest(), "late")?);
+        assert!(h.settings() == &paused);
+    }
+    assert_eq!(h.add(vec![screenshot()], None, 2)?, None);
+    assert!(!h.settings().ignore_events);
+    for kind in [IMAGE, "image/png", TEXT] {
+        h.set_settings(Settings {
+            ignored_kinds: vec![kind.into()],
+            ..Settings::default()
+        })?;
+        assert!(!h.recognize(id, &digest(), "private")?);
+    }
+    for kind in [IMAGE, TEXT] {
+        h.set_settings(Settings {
+            enabled_kinds: vec![kind.into()],
+            ..Settings::default()
+        })?;
+        assert!(!h.recognize(id, &digest(), "disabled")?);
+    }
+    h.set_settings(Settings {
+        ignored_apps: vec!["Spectacle".into()],
+        ..Settings::default()
+    })?;
+    assert!(!h.recognize(id, &digest(), "private")?);
+    h.set_settings(Settings {
+        ignore_regexp: vec![r"^OTP: \d{6}$".into()],
+        ..Settings::default()
+    })?;
+    assert!(!h.recognize(id, &digest(), "OTP: 123456\n\0")?);
+    assert_eq!(h.recognized_text(id)?, None);
+    assert!(h.recognize(id, &digest(), "Invoice: 123456\n")?);
+    Ok(())
+}
+
+#[test]
+fn the_limit_applies_to_raw_bytes_before_display_shortening() -> Result<()> {
+    let mut h = History::in_memory(Settings::default())?;
+    let id = h.add(vec![screenshot()], None, 1)?.unwrap();
+    let limit = "é".repeat(8192);
+    assert!(!h.recognize(id, &digest(), " \n\t\u{200b}")?);
+    assert!(!h.recognize(id, &digest(), &format!("{limit}x"))?);
+    assert_eq!(h.recognized_text(id)?, None);
+    assert!(h.recognize(id, &digest(), &limit)?);
+    assert_eq!(h.recognized_text(id)?, Some(limit));
+    assert_eq!(h.unpinned()[0].title, "é".repeat(1000));
+    Ok(())
+}
