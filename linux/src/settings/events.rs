@@ -157,6 +157,32 @@ fn entries(stack: &gtk::Stack) -> Vec<gtk::Entry> {
 
 #[gtk::test]
 #[ignore = "isolated Xvfb"]
+fn privacy_explains_the_effect_of_source_rules_without_changing_them() {
+    for (allowlist, listed, expected) in [
+        (false, false, None),
+        (false, true, Some("App exclusions are inactive")),
+        (true, true, Some("Recording is blocked")),
+        (true, false, Some("Recording is blocked")),
+    ] {
+        let mut c = Config::default();
+        c.history.ignore_all_apps_except_listed = allowlist;
+        if listed {
+            c.history.ignored_apps.push("example.app".into());
+        }
+        check(c, 2, |stack, calls| {
+            let labels = widgets::<gtk::Label>(&stack.visible_child().unwrap());
+            let notice = labels.iter().find(|l| l.text().contains("source app"));
+            assert_eq!(notice.is_some(), expected.is_some());
+            if let Some(prefix) = expected {
+                assert!(notice.unwrap().text().starts_with(prefix));
+            }
+            assert_eq!(calls.get(), 0);
+        });
+    }
+}
+
+#[gtk::test]
+#[ignore = "isolated Xvfb"]
 fn rows_commit_on_enter_or_blur_and_escape_restores() {
     let mut c = Config::default();
     c.history.ignore_regexp = vec!["hello".into(), "hello".into()];
