@@ -62,6 +62,8 @@ pub(super) enum Edit {
 pub(super) type Save = Receiver<Result<Option<i64>>>;
 
 enum Command {
+    #[cfg(test)]
+    Hold(std::sync::mpsc::Receiver<()>),
     Save(Vec<Content>, Sender<Result<Option<i64>>>),
     Read(i64, Sender<Result<Vec<Content>>>),
     Edit(Edit, Sender<Result<()>>),
@@ -86,6 +88,10 @@ impl Storage {
             .spawn(move || {
                 while let Ok(request) = requests.recv_blocking() {
                     match request {
+                        #[cfg(test)]
+                        Command::Hold(release) => {
+                            let _ = release.recv_timeout(std::time::Duration::from_secs(3));
+                        }
                         Command::Save(contents, done) => {
                             let result = history.add(contents, None, gtk::glib::real_time() / 1000);
                             if let Ok(id) = result {
@@ -150,6 +156,13 @@ impl Storage {
 
     pub fn checkpoint(&self) {
         let _ = self.commands.send_blocking(Command::Checkpoint);
+    }
+
+    #[cfg(test)]
+    pub fn hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel();
+        self.commands.send_blocking(Command::Hold(wait)).unwrap();
+        release
     }
 
     pub fn stopped(&self) -> bool {

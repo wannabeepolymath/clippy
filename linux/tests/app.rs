@@ -841,6 +841,48 @@ END;
 }
 
 #[test]
+fn a_slow_following_copy_does_not_leave_an_evicted_row_visible() {
+    desktop(|s| {
+        fs::write(s.config(), "size = 1").unwrap();
+        let app = s.start(&["--background"]);
+        s.copy("old");
+        app.event("committed");
+        s.popup(&app);
+        let delay = r#"import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("""
+CREATE TABLE delay(data BLOB);
+CREATE TRIGGER slow BEFORE INSERT ON items BEGIN
+    INSERT INTO delay VALUES (zeroblob(4194304));
+    SELECT (WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4000000)
+            SELECT sum(i) FROM n);
+END;
+""")"#;
+        run("python3", &["-c", delay, s.database().to_str().unwrap()]);
+        let wal = s.database().with_extension("sqlite-wal");
+        let size = || fs::metadata(&wal).map_or(0, |m| m.len());
+        let before = size();
+        s.copy("first");
+        let end = Instant::now() + TIMEOUT;
+        while size() <= before {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(2));
+        }
+        s.copy("second");
+        app.event("committed");
+        loop {
+            let line = app.events.recv_timeout(TIMEOUT).unwrap();
+            assert!(!line.ends_with(" committed"), "no refresh between commits");
+            if line.ends_with(" rows") {
+                break;
+            }
+        }
+        app.event("committed");
+        assert_eq!(s.titles(), ["second"]);
+    });
+}
+
+#[test]
 fn busy_main_loop_bounds_pending_copies() {
     desktop(|s| {
         // Fill the timing pipe after paint so the first commit stalls GTK

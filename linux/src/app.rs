@@ -1123,6 +1123,30 @@ mod delayed_copy {
 
     #[gtk::test]
     #[ignore = "headless desktop and fresh XDG directories"]
+    fn pause_next_does_not_wait_for_a_busy_history_worker() {
+        let app = start();
+        app.preferences();
+        let switch = gtk::Window::list_toplevels()
+            .iter()
+            .find_map(next_copy_switch)
+            .unwrap();
+        switch.set_active(true);
+        let at = app.clipboard.changes.current();
+        let release = app.history.hold();
+        let _pending = app.start_record(external(at + 1, "private"));
+        assert!(!switch.is_active());
+        assert!(!app.history.borrow().settings().ignore_events);
+        assert!(
+            release.send(()).is_ok(),
+            "GTK waited for the history worker"
+        );
+        app.record(external(at + 2, "public")).unwrap();
+        assert!(recorded(&app, "public"));
+        assert!(!recorded(&app, "private"));
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
     fn earlier_selection_cannot_consume_one_copy_pause() {
         check_pause(true);
     }
