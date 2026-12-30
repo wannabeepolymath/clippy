@@ -297,6 +297,15 @@ fn recognition_rechecks_stored_image_and_caption_before_commit() -> Result<()> {
     };
     let original = *blake3::hash(&isolated.data).as_bytes();
     let alone = h.add(vec![isolated], None, 2)?.unwrap();
+    db.execute(
+        "UPDATE contents SET kind='image/jpeg' WHERE item_id=?1",
+        [alone],
+    )?;
+    assert!(!h.recognize(alone, &original, "retyped")?);
+    db.execute(
+        "UPDATE contents SET kind='image/png' WHERE item_id=?1",
+        [alone],
+    )?;
     db.execute("INSERT INTO contents SELECT item_id,1,'image/jpeg',digest,data FROM contents WHERE item_id=?1", [alone])?;
     assert!(!h.recognize(alone, &original, "ambiguous")?);
     let html = Content {
