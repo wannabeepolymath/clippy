@@ -1,4 +1,4 @@
-use crate::{content::display_title, Content, Item, Result, Settings};
+use crate::{content::display_title, Content, Item, Result, Settings, TEXT, URI_LIST};
 use rusqlite::{ffi, params, Connection, OpenFlags, Transaction};
 use std::{cmp::Reverse, collections::HashSet, path::Path};
 
@@ -160,6 +160,43 @@ pub fn contents(db: &Connection, id: i64) -> Result<Vec<Content>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Return whether the stored formats were replaced. Read only the plain bytes,
+/// even when the clip has large additional representations.
+pub fn edit_text(tx: &Transaction, item: &Item, text: &str, allow_flatten: bool) -> Result<bool> {
+    if item.kinds.iter().filter(|k| *k == TEXT).count() != 1 {
+        return Err("Expected a single plain text representation".into());
+    }
+    let unchanged = tx.query_row(
+        "SELECT data FROM contents WHERE item_id=?1 AND kind=?2",
+        params![item.id, TEXT],
+        |row| Ok(std::str::from_utf8(row.get_ref(0)?.as_blob()?)? == text),
+    )?;
+    if unchanged {
+        return Ok(false);
+    }
+    if item.has_image() || item.kinds.iter().any(|k| k == URI_LIST) {
+        return Err("Cannot edit the content of an image or file".into());
+    }
+    if item.kinds.len() > 1 && !allow_flatten {
+        return Err("Changing the text would discard other formats".into());
+    }
+
+    let contents = [Content {
+        kind: TEXT.into(),
+        data: text.as_bytes().to_vec(),
+    }];
+    let hashes = [blake3::hash(text.as_bytes())];
+    if candidates(tx, &contents, &hashes)?
+        .iter()
+        .any(|&id| id != item.id)
+    {
+        return Err("Another clip already contains this text".into());
+    }
+    tx.execute("DELETE FROM contents WHERE item_id=?1", [item.id])?;
+    store_contents(tx, item.id, &contents, &hashes)?;
+    Ok(true)
 }
 
 // Intersect the postings for each (kind, full 256-bit BLAKE3 digest).

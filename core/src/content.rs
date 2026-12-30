@@ -306,7 +306,7 @@ fn bounded(s: &str) -> &str {
     &s[..s.floor_char_boundary(MAX_TITLE_BYTES)]
 }
 
-fn shortened(s: &str) -> String {
+pub(crate) fn shortened(s: &str) -> String {
     // An attachment placeholder has no object in a plain-text label. Filter
     // just that scalar, preserving adjacent marks, joiners and directionality.
     bounded(s)

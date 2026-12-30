@@ -252,6 +252,171 @@ fn subset_repeat_preserves_pin_source_and_all_bytes() -> Result<()> {
 }
 
 #[test]
+fn edit_plain_text_keeps_the_title_and_reindexes_the_new_bytes() -> Result<()> {
+    let dir = TempDir::new("edit-plain");
+    let settings = Settings {
+        show_special_symbols: false,
+        ..Settings::default()
+    };
+    let mut h = History::open(&dir.path(), settings.clone())?;
+    let id = add(&mut h, "draft", 1);
+    let other = add(&mut h, "other", 1);
+    let mut expected = h.unpinned().to_vec();
+    h.edit(id, None, Some("revised"), false)?;
+    assert_eq!(h.unpinned(), expected);
+    assert_eq!(h.contents(id)?, [plain("revised")]);
+
+    h.edit(id, Some(" Reply\tto\nZoë "), None, false)?;
+    expected[0].title = "Reply\tto\nZoë".into();
+    assert_eq!(h.unpinned(), expected);
+    assert_eq!(hits(&h, "reply"), [id]);
+    let text = "Merci, Zoë!\n明日";
+    h.edit(id, None, Some(text), false)?;
+    assert_eq!(h.unpinned(), expected);
+    assert_eq!(h.contents(other)?, [plain("other")]);
+    drop(h);
+
+    let mut h = History::open(&dir.path(), settings)?;
+    assert_eq!(h.unpinned(), expected);
+    assert_eq!(h.contents(id)?, [plain(text)]);
+    h.set_settings(Settings::default())?;
+    assert_eq!(h.unpinned()[0].title, "·Reply⇥to⏎Zoë·");
+    assert_eq!(add(&mut h, text, 2), id);
+    assert_ne!(add(&mut h, "draft", 3), id);
+    assert_ne!(add(&mut h, "revised", 4), id);
+    Ok(())
+}
+
+#[test]
+fn edit_rich_pin_preserves_formats_until_a_confirmed_change() -> Result<()> {
+    let dir = TempDir::new("edit-rich");
+    let mut h = History::open(&dir.path(), Settings::default())?;
+    let rich = vec![
+        part(HTML, "<b>receipt</b>"),
+        plain("receipt"),
+        part(RTF, r"{\rtf1 receipt}"),
+        part("app/source", [0, 255]),
+    ];
+    let id = h.add(rich.clone(), Some("Writer"), 1)?.unwrap();
+    h.set_pin(id, "r")?;
+    let other = add(&mut h, "other", 2);
+    h.toggle_pin(other)?;
+    assert_eq!(add(&mut h, "receipt", 3), id);
+    let mut expected = h.pinned().to_vec();
+    h.edit(id, Some("Expenses"), None, false)?;
+    expected[0].title = "Expenses".into();
+    assert_eq!(h.contents(id)?, rich);
+    for allow in [false, true] {
+        h.edit(id, None, Some("receipt"), allow)?;
+        assert_eq!(h.contents(id)?, rich);
+    }
+    assert!(h.edit(id, Some("Lost"), Some("invoice"), false).is_err());
+    assert_eq!(h.pinned(), expected);
+    assert_eq!(h.contents(id)?, rich);
+
+    h.edit(id, Some(" May "), Some("invoice"), true)?;
+    expected[0].title = "·May·".into();
+    expected[0].kinds = vec![TEXT.into()];
+    assert_eq!(h.pinned(), expected);
+    assert_eq!(h.contents(id)?, [plain("invoice")]);
+    drop(h);
+    let mut h = History::open(&dir.path(), Settings::default())?;
+    assert_eq!(h.pinned(), expected);
+    assert_eq!(h.contents(id)?, [plain("invoice")]);
+    assert_eq!(h.contents(other)?, [plain("other")]);
+    assert_eq!(add(&mut h, "invoice", 4), id);
+    Ok(())
+}
+
+#[test]
+fn edit_requires_a_known_item_and_an_editable_plain_text_body() -> Result<()> {
+    let mut h = memory();
+    let id = add(&mut h, "note", 1);
+    h.edit(id, None, None, false)?;
+    h.delete(id)?;
+    assert!(h.edit(id, None, None, false).is_err());
+    assert!(h.edit(id, Some("gone"), None, false).is_err());
+    assert!(h.edit(id, None, Some("gone"), true).is_err());
+
+    for original in [
+        vec![part(HTML, "<b>note</b>")],
+        vec![part(RTF, r"{\rtf1 memo}")],
+        vec![part(TEXT, [0xff]), part(HTML, "<b>fallback</b>")],
+        vec![plain("one"), plain("another")],
+        vec![part("image/jpeg", [0xff, 0xd8])],
+        vec![plain("photo"), part("image/png", [137, 80, 78, 71])],
+        vec![part(URI_LIST, "file:///tmp/notes"), plain("notes")],
+    ] {
+        let id = h.add(original.clone(), None, 2)?.unwrap();
+        h.edit(id, Some("Alias"), None, false)?;
+        assert!(hits(&h, "Alias").contains(&id));
+        let before = h.unpinned().to_vec();
+        assert!(h.edit(id, Some("Lost"), Some("change"), true).is_err());
+        assert_eq!(h.unpinned(), before);
+        assert_eq!(h.contents(id)?, original);
+    }
+    let id = h
+        .add(vec![plain("ok"), part("app/source", [0])], None, 3)?
+        .unwrap();
+    assert!(h.edit(id, None, Some("change"), false).is_err());
+    h.edit(id, None, Some("change"), true)?;
+    assert_eq!(h.contents(id)?, [plain("change")]);
+    Ok(())
+}
+
+#[test]
+fn edit_rejects_collisions_with_other_plain_and_rich_clips() -> Result<()> {
+    let mut h = memory();
+    let first = add(&mut h, "first", 1);
+    let rich = vec![part(HTML, "<i>second</i>"), plain("second")];
+    let second = h.add(rich.clone(), Some("Writer"), 2)?.unwrap();
+    h.toggle_pin(second)?;
+    let id = add(&mut h, "third", 3);
+    let pins = h.pinned().to_vec();
+    let regular = h.unpinned().to_vec();
+    for text in ["first", "second"] {
+        assert!(h.edit(id, Some("Lost"), Some(text), true).is_err());
+        assert_eq!(h.pinned(), pins);
+        assert_eq!(h.unpinned(), regular);
+        assert_eq!(h.contents(first)?, [plain("first")]);
+        assert_eq!(h.contents(second)?, rich);
+        assert_eq!(h.contents(id)?, [plain("third")]);
+    }
+    h.edit(id, Some("second"), Some("fourth"), false)?;
+    assert_eq!(h.contents(id)?, [plain("fourth")]);
+    Ok(())
+}
+
+#[test]
+fn edit_rolls_back_title_contents_and_list_on_commit_failure() -> Result<()> {
+    let dir = TempDir::new("edit-rollback");
+    let mut h = History::open(&dir.path(), Settings::default())?;
+    let original = vec![plain("old"), part(HTML, "<b>old</b>")];
+    let id = h.add(original.clone(), None, 1)?.unwrap();
+    let before = h.unpinned().to_vec();
+    let db = Connection::open(dir.path())?;
+    // Let all writes succeed, then fail the deferred constraint at COMMIT.
+    db.execute_batch(
+        "CREATE TABLE pending (id INTEGER REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fail AFTER UPDATE OF title ON items BEGIN
+           INSERT INTO pending VALUES (-1);
+         END;",
+    )?;
+    assert!(h.edit(id, Some("Alias"), Some("new"), true).is_err());
+    assert_eq!(h.unpinned(), before);
+    assert_eq!(h.contents(id)?, original);
+    drop(h);
+    let mut h = History::open(&dir.path(), Settings::default())?;
+    assert_eq!(h.unpinned(), before);
+    assert_eq!(h.contents(id)?, original);
+    db.execute_batch("DROP TRIGGER fail")?;
+    h.edit(id, Some("Alias"), Some("new"), true)?;
+    assert_eq!(h.unpinned()[0].title, "Alias");
+    assert_eq!(h.contents(id)?, [plain("new")]);
+    Ok(())
+}
+
+#[test]
 fn repeated_kind_and_incoming_superset_must_match_every_part() -> Result<()> {
     let mut h = memory();
     let a = part(URI_LIST, "file:///a");
