@@ -27,8 +27,8 @@ fn tesseract_path(flatpak: bool) -> &'static Path {
 }
 
 /// Called on the OCR worker. Missing Tesseract or language data just skips this image.
-pub(super) fn recognize(png: &[u8]) -> Option<String> {
-    let image = raster(png, 16 * 1024 * 1024, 24_000_000)?;
+pub(super) fn recognize(kind: &str, data: &[u8]) -> Option<String> {
+    let image = raster(kind, data, 16 * 1024 * 1024, 24_000_000)?;
     run(
         &mut Command::new(tesseract()),
         &image,
@@ -36,16 +36,18 @@ pub(super) fn recognize(png: &[u8]) -> Option<String> {
     )
 }
 
-fn raster(png: &[u8], max_bytes: usize, max_pixels: i64) -> Option<Vec<u8>> {
+fn raster(kind: &str, data: &[u8], max_bytes: usize, max_pixels: i64) -> Option<Vec<u8>> {
     // Some decoders accept a truncated image once the pixel rows are complete.
-    if png.len() > max_bytes
-        || !png.starts_with(b"\x89PNG\r\n\x1a\n")
-        || !png.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
+    if data.len() > max_bytes
+        || !clippy_core::IMAGE_TYPES.contains(&kind)
+        || kind == "image/png"
+            && (!data.starts_with(b"\x89PNG\r\n\x1a\n")
+                || !data.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82"))
     {
         return None;
     }
 
-    let loader = PixbufLoader::with_type("png").ok()?;
+    let loader = PixbufLoader::with_mime_type(kind).ok()?;
     let allowed = Rc::new(Cell::new(false));
     let accept = allowed.clone();
     loader.connect_size_prepared(move |loader, width, height| {
@@ -55,13 +57,17 @@ fn raster(png: &[u8], max_bytes: usize, max_pixels: i64) -> Option<Vec<u8>> {
         }
         accept.set(true);
     });
-    let written = loader.write(png);
+    let written = loader.write(data);
     written.and(loader.close()).ok()?;
     if !allowed.get() {
         return None;
     }
     // Give Tesseract a single raster, never the original clipboard container.
-    loader.pixbuf()?.save_to_bufferv("png", &[]).ok()
+    let pixels = loader.pixbuf()?;
+    if i64::from(pixels.width()) * i64::from(pixels.height()) > max_pixels {
+        return None;
+    }
+    pixels.save_to_bufferv("png", &[]).ok()
 }
 
 fn run(command: &mut Command, input: &[u8], timeout: Duration) -> Option<String> {

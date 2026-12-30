@@ -34,13 +34,7 @@ const TEXT: &[&str] = &[
     "TEXT",
 ];
 const RTF: &[&str] = &["text/rtf", "application/rtf"];
-const IMAGES: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "image/bmp",
-    "image/tiff",
-];
+const IMAGES: &[&str] = clippy_core::IMAGE_TYPES;
 type Contents = Vec<(String, Vec<u8>)>;
 type Offers = HashMap<String, Arc<Vec<u8>>>;
 type Choices<T> = Vec<(&'static str, T)>;

@@ -29,24 +29,27 @@ fn sends_only_the_decoded_pixels_at_both_limits() {
     let png = pixels
         .save_to_bufferv("png", &[("tEXt::Comment", "omit me")])
         .unwrap();
-    let clean = raster(&png, png.len(), 6).unwrap();
+    let clean = raster("image/png", &png, png.len(), 6).unwrap();
     assert!(!clean.windows(7).any(|w| w == b"omit me"));
     let decoded = Pixbuf::from_read(std::io::Cursor::new(clean)).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (3, 2));
     assert_eq!(decoded.read_pixel_bytes(), pixels.read_pixel_bytes());
-    assert!(raster(&png, png.len() - 1, 6).is_none());
-    assert!(raster(&png, png.len(), 5).is_none());
+    assert!(raster("image/png", &png, png.len() - 1, 6).is_none());
+    assert!(raster("image/png", &png, png.len(), 5).is_none());
 }
 
 #[test]
-fn skips_other_formats_and_damaged_pngs() {
+fn uses_the_advertised_format_and_skips_damaged_pngs() {
     let pixels = image();
     let bmp = pixels.save_to_bufferv("bmp", &[]).unwrap();
     let mut png = pixels.save_to_bufferv("png", &[]).unwrap();
-    assert!(raster(&bmp, 4096, 6).is_none());
-    assert!(raster(&png[..png.len() - 12], 4096, 6).is_none());
+    assert!(raster("image/png", &bmp, 4096, 6).is_none());
+    assert!(raster("image/bmp", &bmp, 4096, 6).is_some());
+    assert!(raster("image/bmp", &bmp, 4096, 5).is_none());
+    assert!(raster("image/svg+xml", b"<svg/>", 4096, 6).is_none());
+    assert!(raster("image/png", &png[..png.len() - 12], 4096, 6).is_none());
     png[24] = 0; // invalid bit depth
-    assert!(raster(&png, 4096, 6).is_none());
+    assert!(raster("image/png", &png, 4096, 6).is_none());
 }
 
 // Only tests use a shell. A static script takes the place of Tesseract.

@@ -78,7 +78,7 @@ enum Command {
     Save(Vec<Content>, Sender<Result<Option<i64>>>),
     Read(i64, Sender<Result<Vec<Content>>>),
     Draft(i64, Sender<Result<Draft>>),
-    Png(i64, Sender<Result<Option<Vec<u8>>>>),
+    OcrImage(i64, Sender<Result<Option<Content>>>),
     Recognize(i64, [u8; 32], String, Sender<Result<bool>>),
     RecognizedText(i64, Sender<Result<Option<String>>>),
     Edit(Edit, Sender<Result<()>>),
@@ -130,8 +130,8 @@ impl Storage {
                                 let _ = done.try_send(draft);
                             }
                         }
-                        Command::Png(id, done) => {
-                            let _ = done.try_send(history.png_for_recognition(id));
+                        Command::OcrImage(id, done) => {
+                            let _ = done.try_send(history.image_for_recognition(id));
                         }
                         Command::Recognize(id, digest, text, done) => {
                             let result = history.recognize(id, &digest, &text);
@@ -234,8 +234,8 @@ impl Storage {
         result.recv().await?
     }
 
-    pub async fn png(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        self.request(|done| Command::Png(id, done)).await
+    pub async fn ocr_image(&self, id: i64) -> Result<Option<Content>> {
+        self.request(|done| Command::OcrImage(id, done)).await
     }
 
     pub async fn draft(&self, id: i64) -> Result<Draft> {

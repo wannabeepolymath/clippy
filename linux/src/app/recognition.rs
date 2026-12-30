@@ -18,14 +18,15 @@ impl App {
                 if !current() {
                     continue;
                 }
-                let Ok(Some(png)) = app.history.png(id).await else {
+                let Ok(Some(image)) = app.history.ocr_image(id).await else {
                     continue;
                 };
                 if !current() {
                     continue;
                 }
                 let result = gio::spawn_blocking(move || {
-                    crate::ocr::recognize(&png).map(|text| (*blake3::hash(&png).as_bytes(), text))
+                    crate::ocr::recognize(&image.kind, &image.data)
+                        .map(|text| (*blake3::hash(&image.data).as_bytes(), text))
                 })
                 .await;
                 if let Ok(Some((digest, text))) = result {
@@ -49,7 +50,8 @@ impl App {
             .pinned()
             .iter()
             .chain(rows.unpinned())
-            .any(|item| item.id == id && item.title.is_empty() && item.kinds == ["image/png"])
+            .find(|item| item.id == id)
+            .is_some_and(|item| item.recognition_kind().is_some())
         {
             let _ = self.ocr.try_send((id, self.ocr_epoch.get()));
         }

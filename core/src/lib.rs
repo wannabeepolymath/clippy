@@ -27,7 +27,27 @@ pub struct Item {
     pub kinds: Vec<String>,
 }
 
+/// Ordered by the preferred representation when a clipboard offers several.
+pub const IMAGE_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    "image/heic",
+];
+
 impl Item {
+    pub fn recognition_kind(&self) -> Option<&str> {
+        let mut images = self.kinds.iter().filter(|k| k.starts_with("image/"));
+        let kind = images.next()?.as_str();
+        (!self.has_recognized_text
+            && images.next().is_none()
+            && IMAGE_TYPES.contains(&kind)
+            && (self.title.is_empty() || self.kinds.len() > 1))
+            .then_some(kind)
+    }
+
     pub fn has_image(&self) -> bool {
         self.kinds.iter().any(|k| k.starts_with("image/"))
     }
@@ -227,23 +247,43 @@ impl History {
         storage::recognized_text(&self.db, id)
     }
 
-    /// Fetch only an eligible screenshot. Never materialize over-limit blobs.
     pub fn png_for_recognition(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .image_for_recognition(id)?
+            .filter(|c| c.kind == "image/png")
+            .map(|c| c.data))
+    }
+
+    /// Never materialize oversized images or follow file URLs.
+    pub fn image_for_recognition(&self, id: i64) -> Result<Option<Content>> {
         use rusqlite::OptionalExtension;
+        let Some(kind) = self
+            .pinned
+            .iter()
+            .chain(&self.unpinned)
+            .find(|i| i.id == id)
+            .and_then(Item::recognition_kind)
+        else {
+            return Ok(None);
+        };
         Ok(self
             .db
             .query_row(
-                "SELECT c.data FROM contents c JOIN items i ON i.id=c.item_id
-             WHERE i.id=?1 AND i.title='' AND c.kind='image/png' AND length(c.data)<=16777216
-             AND NOT EXISTS(SELECT 1 FROM ocr WHERE item_id=i.id)
-             AND (SELECT count(*) FROM contents WHERE item_id=i.id)=1",
-                [id],
-                |row| row.get(0),
+                "SELECT c.data FROM contents c
+             WHERE c.item_id=?1 AND c.kind=?2 AND length(c.data)<=16777216
+             AND NOT EXISTS(SELECT 1 FROM ocr WHERE item_id=?1)",
+                params![id, kind],
+                |row| {
+                    Ok(Content {
+                        kind: kind.into(),
+                        data: row.get(0)?,
+                    })
+                },
             )
             .optional()?)
     }
 
-    /// Attach text once to the original untitled PNG. Stale or filtered results
+    /// Attach text once to the original image. Stale or filtered results
     /// return false without changing the history or consuming a one-copy pause.
     pub fn recognize(&mut self, id: i64, digest: &[u8; 32], text: &str) -> Result<bool> {
         let Some(item) = self
@@ -254,24 +294,53 @@ impl History {
         else {
             return Ok(false);
         };
+        let Some(kind) = item.recognition_kind() else {
+            return Ok(false);
+        };
         if !self.settings.accepts_recognition(
             item.application.as_deref(),
+            &item.kinds,
             text,
             &self.ignore_patterns,
         ) {
             return Ok(false);
         }
-        // Check the stored BLAKE3 digest and title in the write itself, without
-        // reading the image a second time or adding a clipboard representation.
-        let inserted = self.db.execute(
+        // A mixed copy keeps its supplied caption if OCR fails. Replace only
+        // the automatic caption, never a name supplied by the user.
+        let tx = self.db.transaction()?;
+        let mut caption = String::new();
+        if !item.title.is_empty() {
+            let mut stmt = tx.prepare(
+                "SELECT kind, data FROM contents WHERE item_id=?1 AND kind<>?2
+                 AND length(data)<=1048576 ORDER BY position",
+            )?;
+            let parts = stmt
+                .query_map(params![id, kind], |row| {
+                    Ok(Content {
+                        kind: row.get(0)?,
+                        data: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if parts.len() + 1 != item.kinds.len() {
+                return Ok(false);
+            }
+            caption = content::title_source(&parts);
+        }
+        let inserted = tx.execute(
             "INSERT INTO ocr(item_id, text)
              SELECT i.id, ?3 FROM items i JOIN contents c ON c.item_id=i.id
-             WHERE i.id=?1 AND i.title='' AND c.kind='image/png' AND c.digest=?2
-             AND (SELECT count(*) FROM contents WHERE item_id=i.id)=1
+             WHERE i.id=?1 AND i.title=?5 AND c.kind=?4 AND c.digest=?2
+             AND length(c.data)<=16777216
+             AND (SELECT count(*) FROM contents WHERE item_id=i.id AND kind GLOB 'image/*')=1
              ON CONFLICT(item_id) DO NOTHING",
-            params![id, digest, text],
+            params![id, digest, text, kind, caption],
         )?;
         if inserted > 0 {
+            if !caption.is_empty() {
+                tx.execute("UPDATE items SET title='' WHERE id=?1", [id])?;
+            }
+            tx.commit()?;
             item.has_recognized_text = true;
             item.title = content::display_title(
                 &content::shortened(text),

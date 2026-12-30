@@ -117,6 +117,7 @@ impl Settings {
     pub(crate) fn accepts_recognition(
         &self,
         app: Option<&str>,
+        kinds: &[String],
         text: &str,
         patterns: &[IgnoreRule],
     ) -> bool {
@@ -124,8 +125,8 @@ impl Settings {
             return false;
         }
         let plain = text.trim_end_matches('\0');
-        [TEXT, "image/png"]
-            .iter()
+        std::iter::once(TEXT)
+            .chain(kinds.iter().map(String::as_str))
             .all(|kind| matches(&self.enabled_kinds, kind) && !self.ignores_kind(kind))
             && nonblank(plain)
             && !patterns.iter().any(|p| p.ignored(plain))
