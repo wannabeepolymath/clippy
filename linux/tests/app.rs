@@ -1325,6 +1325,86 @@ fn double_toggle_leaves_popup_hidden() {
 }
 
 #[test]
+fn unmatched_search_copies_verbatim_and_obeys_ignore_patterns() {
+    desktop(|s| {
+        fs::write(
+            s.config(),
+            "ignore_regexp = ['^x$']\npaste_by_default = true",
+        )
+        .unwrap();
+        let app = s.start(&["--background"]);
+        s.popup(&app);
+        s.key("x");
+        app.event("rows");
+        s.enter();
+        app.event("rows"); // Search cleared.
+        app.event("rows"); // Clipboard echo processed.
+        assert_eq!(s.paste(), "x");
+        assert!(s.titles().is_empty());
+
+        let text = "  new note  ";
+        s.type_text(text);
+        s.enter();
+        app.event("committed");
+        assert_eq!(s.paste(), text);
+        let history = s.history();
+        assert_eq!(history.unpinned().len(), 1);
+        let item = &history.unpinned()[0];
+        assert_eq!(item.number_of_copies, 1);
+        assert_eq!(history.contents(item.id).unwrap()[0].data, text.as_bytes());
+        s.key("Escape");
+        app.event("closed");
+    });
+}
+
+#[test]
+fn unmatched_search_preserves_one_copy_pause() {
+    desktop(|s| {
+        fs::write(
+            s.config(),
+            "ignore_events = true\nignore_only_next_event = true",
+        )
+        .unwrap();
+        let app = s.start(&["--background"]);
+        s.popup(&app);
+        s.key("q");
+        app.event("rows");
+        s.enter();
+        app.event("rows");
+        app.event("rows");
+        assert_eq!(s.paste(), "q");
+        assert!(s.titles().is_empty());
+        s.copy("private draft");
+        app.event("applied");
+        s.copy("public draft");
+        app.event("committed");
+        assert_eq!(s.titles(), ["public draft"]);
+    });
+}
+
+#[test]
+fn toggling_a_pin_during_search_restores_the_full_list() {
+    desktop(|s| {
+        pin_fixture(s);
+        let app = s.start(&["--background"]);
+        s.popup(&app);
+        // Both "pinned" and "new" match e. The pin is displayed first.
+        for (key, pins) in [("e", 0), ("o", 1)] {
+            s.key(key);
+            app.event("rows");
+            s.key("ctrl+shift+p");
+            app.event("query");
+            app.event("rows");
+            assert_eq!(s.history().pinned().len(), pins);
+        }
+        assert_eq!(s.history().pinned()[0].title, "old");
+        s.enter();
+        app.event("closed");
+        assert_eq!(s.paste(), "new");
+    });
+}
+
+#[test]
 fn immediate_selection_uses_new_query() {
     desktop(|s| {
         let app = s.start(&["--background"]);

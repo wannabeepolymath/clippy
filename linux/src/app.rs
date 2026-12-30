@@ -6,7 +6,7 @@ use clippy::{
     tray::{Tray, TrayAction},
     ui::{Action, Popup, Preview, PreviewContent, Row, SelectMode},
 };
-use clippy_core::{without_formatting, Content, History, Item, Result};
+use clippy_core::{without_formatting, Content, History, Item, Result, TEXT};
 use gtk::{gdk, gdk_pixbuf::PixbufLoader, gio, glib, prelude::*};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -354,7 +354,15 @@ impl App {
                     self.refresh();
                 }
             }
-            Action::Select { .. } if self.waiting.get().is_some() => {}
+            Action::Select { .. } | Action::CopyQuery if self.waiting.get().is_some() => {}
+            Action::CopyQuery => {
+                // Let the clipboard echo go through the usual recording filters.
+                let text = self.query.borrow().as_bytes().to_vec();
+                if !text.is_empty() {
+                    self.clipboard.set(vec![(TEXT.into(), text)])?;
+                    self.popup.clear_search();
+                }
+            }
             Action::Select { id, mode } => {
                 let start = Instant::now();
                 let ticket = self
@@ -396,8 +404,17 @@ impl App {
                 self.refresh();
             }
             Action::TogglePin(id) => {
-                self.history.borrow_mut().toggle_pin(id)?;
-                self.refresh();
+                let changed = {
+                    let mut history = self.history.borrow_mut();
+                    let before = history.pinned().len();
+                    history.toggle_pin(id)?;
+                    history.pinned().len() != before
+                };
+                if changed && !self.query.borrow().is_empty() {
+                    self.popup.clear_search();
+                } else {
+                    self.refresh();
+                }
             }
             Action::Clear | Action::ClearAll => self.confirm_clear(action == Action::ClearAll),
             Action::Preferences => {
