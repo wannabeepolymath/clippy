@@ -50,6 +50,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub struct Snapshot {
     /// Foreign change count when this selection was announced.
     pub change: u64,
+    /// Local X11 selection owner's executable name, if known. A clipboard
+    /// manager or helper can own a copy made by a different application.
+    pub application: Option<String>,
     /// All advertised types, including those we never request.
     pub offered: Vec<String>,
     pub contents: Vec<(String, Vec<u8>)>,

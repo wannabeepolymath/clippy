@@ -92,7 +92,7 @@ impl App {
         })?;
         let mut config = config::startup()?;
         if config.history.ignore_all_apps_except_listed || !config.history.ignored_apps.is_empty() {
-            eprintln!("Clippy: Linux cannot identify source apps. App exclusions cannot match and allowlist mode blocks all recording.");
+            eprintln!("Clippy: App filters use the local X11 clipboard owner and cannot identify source apps reliably. Unknown owners bypass exclusions and are blocked by allowlists.");
         }
         let mut history = History::open(&database, config.history.clone())?;
         // Load without eviction until we know if an implicit default is safe.
@@ -301,7 +301,7 @@ impl App {
             .into_iter()
             .map(|(kind, data)| Content { kind, data })
             .collect();
-        Some(self.history.save(contents))
+        Some(self.history.save(contents, snapshot.application))
     }
 
     fn recorded(self: &Rc<Self>, added: Option<i64>) {
@@ -1210,10 +1210,13 @@ mod delayed_copy {
         let digest = *blake3::hash(&data).as_bytes();
         let id = app
             .history
-            .save(vec![Content {
-                kind: "image/png".into(),
-                data,
-            }])
+            .save(
+                vec![Content {
+                    kind: "image/png".into(),
+                    data,
+                }],
+                None,
+            )
             .recv_blocking()
             .unwrap()
             .unwrap()

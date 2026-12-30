@@ -2,10 +2,12 @@ use super::{
     wait, Commands, Offers, Result, Snapshot, HINT, IMAGES, MARKER, MAX_BYTES, RTF, TEXT, TIMEOUT,
 };
 use rustix::event::{PollFd, PollFlags};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use rustix::net::{getsockname, AddressFamily};
+use std::{collections::HashMap, env, sync::Arc, time::Instant};
 use x11rb::{
     connection::Connection,
     protocol::{
+        res::{ClientIdMask, ClientIdSpec, ConnectionExt as _},
         xfixes::{ConnectionExt as _, SelectionEventMask},
         xproto::*,
         Event,
@@ -23,6 +25,7 @@ pub(super) struct X11 {
     conn: RustConnection,
     root: Window,
     owner: Window,
+    selection_owner: Window,
     set_sequence: u64,
     atoms: HashMap<&'static str, Atom>,
     data: HashMap<Atom, Arc<Vec<u8>>>,
@@ -116,6 +119,7 @@ impl X11 {
             conn,
             root,
             owner,
+            selection_owner: NONE,
             set_sequence: 0,
             atoms,
             data: HashMap::new(),
@@ -136,6 +140,59 @@ impl X11 {
             x.conn.flush()?;
         }
         Ok(x)
+    }
+
+    fn local_pid(&self, window: Window) -> Option<u32> {
+        let spec = ClientIdSpec {
+            client: window,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        };
+        let reply = self.conn.res_query_client_ids(&[spec]).ok()?.reply().ok()?;
+        let [id] = reply.ids.as_slice() else {
+            return None;
+        };
+        let [pid] = id.value.as_slice() else {
+            return None;
+        };
+        (id.spec.mask == spec.mask && *pid > 0).then_some(*pid)
+    }
+
+    fn can_identify_owner(&self) -> Result<bool> {
+        // XRes PIDs are relative to the X server. Don't interpret a remote
+        // server's PID or an XWayland bridge as the source of a local copy.
+        if getsockname(self.conn.stream())?.address_family() != AddressFamily::UNIX
+            || env::var_os("WAYLAND_DISPLAY").is_some()
+            || env::var_os("WAYLAND_SOCKET").is_some()
+            || env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
+            || env::var_os("FLATPAK_ID").is_some()
+            || env::var_os("SNAP").is_some()
+            || std::path::Path::new("/.flatpak-info").try_exists()?
+            || self.conn.query_extension(b"XWAYLAND")?.reply()?.present
+        {
+            return Ok(false);
+        }
+        let version = self.conn.res_query_version(1, 2)?.reply()?;
+        // Check that even our own connection agrees with our PID namespace.
+        Ok((version.server_major, version.server_minor) >= (1, 2)
+            && self.local_pid(self.owner) == Some(std::process::id()))
+    }
+
+    fn application(&self) -> Option<String> {
+        let pid = self.local_pid(self.selection_owner)?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let name = exe.file_name()?.to_str()?;
+        if !exe.is_absolute() || name.ends_with(" (deleted)") {
+            return None;
+        }
+        // A transfer can span many requests. Never label it with a
+        // replacement owner's executable.
+        let current = self
+            .conn
+            .get_selection_owner(self.atoms["CLIPBOARD"])
+            .ok()?
+            .reply()
+            .ok()?;
+        (current.owner == self.selection_owner).then(|| name.to_owned())
     }
 
     pub(super) fn observer() -> Option<Self> {
@@ -507,6 +564,7 @@ impl X11 {
                 self.selected = Instant::now();
                 self.privacy.replace(self.selected);
                 self.privacy.checking = e.owner != NONE && e.owner != self.owner;
+                self.selection_owner = e.owner;
                 self.snapshot = Snapshot {
                     change: self.changes.current(),
                     from_clippy: e.owner == self.owner,
@@ -564,13 +622,19 @@ impl X11 {
         mut commands: Commands,
         callback: &mut dyn FnMut(Snapshot),
     ) -> Result<()> {
+        let identify = self.can_identify_owner().unwrap_or(false);
         loop {
             self.drain()?;
             let now = Instant::now();
             if self.read.is_none() && !self.snapshot.contents.is_empty() {
                 self.privacy
                     .classify(&mut self.snapshot, self.selected, now);
+                if identify && !self.snapshot.from_clippy && !self.snapshot.concealed {
+                    self.snapshot.application = self.application();
+                }
                 callback(std::mem::take(&mut self.snapshot));
+                // Replies above may have queued new X events inside x11rb.
+                continue;
             }
             while let Some((&key, _)) = self.sends.iter().find(|(_, s)| s.deadline <= now) {
                 self.stop_send(key)?;
