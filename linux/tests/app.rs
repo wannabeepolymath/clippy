@@ -1491,6 +1491,45 @@ fn unmatched_search_preserves_one_copy_pause() {
 }
 
 #[test]
+fn saved_clip_editor_cancels_or_saves_the_original_pinned_clip() {
+    desktop(|s| {
+        pin_fixture(s);
+        let original = s.history().pinned()[0].clone();
+        let mut app = s.start(&["--background"]);
+        for save in [false, true] {
+            s.popup(&app);
+            s.key("F2");
+            app.event("editor");
+            s.focus_target("^Edit Clip$");
+            s.key("ctrl+a");
+            s.type_text("alias");
+            s.key("Tab");
+            s.key("ctrl+a");
+            s.type_text("replacement");
+            if save {
+                s.key("ctrl+Return");
+                app.event("edited");
+            } else {
+                s.key("Escape");
+                app.event("editor-closed");
+                assert_eq!(s.history().pinned(), std::slice::from_ref(&original));
+            }
+        }
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let history = s.history();
+        let mut expected = original;
+        expected.title = "alias".into();
+        assert_eq!(
+            history.contents(expected.id).unwrap()[0].data,
+            b"replacement"
+        );
+        assert_eq!(history.pinned(), &[expected]);
+        assert_eq!(s.titles(), ["new", "old"]);
+    });
+}
+
+#[test]
 fn toggling_a_pin_during_search_restores_the_full_list() {
     desktop(|s| {
         pin_fixture(s);
