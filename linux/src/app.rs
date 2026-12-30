@@ -277,6 +277,15 @@ impl App {
             return None;
         }
         let once = history.settings().ignore_events && history.settings().ignore_only_next_event;
+        // The focused Wayland window need not be the writer. It can only veto.
+        if !once
+            && snapshot.foreground.as_ref().is_some_and(|app| {
+                !history.settings().ignore_all_apps_except_listed
+                    && history.settings().ignored_apps.contains(app)
+            })
+        {
+            return None;
+        }
         drop(history);
         if once {
             let save = self.history.consume_pause();

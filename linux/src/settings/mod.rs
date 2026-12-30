@@ -541,11 +541,6 @@ impl Editor {
 
     fn privacy(self: &Rc<Self>, page: &gtk::Box, initial: &Config) -> (gtk::Switch, gtk::Switch) {
         let rows = group(page, RECORDING);
-        if initial.history.ignore_all_apps_except_listed {
-            rows.append(&hint(APP_ALLOWLIST));
-        } else if !initial.history.ignored_apps.is_empty() {
-            rows.append(&hint(APP_EXCLUSIONS));
-        }
         let paused = initial.history.ignore_events;
         let once = paused && initial.history.ignore_only_next_event;
         let pause = toggle(&rows, PAUSE, "", paused && !once);

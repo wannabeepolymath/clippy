@@ -1,26 +1,50 @@
 use super::*;
 use clippy_core::Settings;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    Pattern,
+    Type,
+    App,
+}
+
 pub(super) fn lists(page: &gtk::Box, editor: &Rc<Editor>, settings: &Settings) {
     let defaults = Settings::default().ignored_kinds;
-    for patterns in [true, false] {
-        let (title, description, add, items) = if patterns {
-            (
-                PATTERNS,
-                PATTERN_HINT,
-                ADD_PATTERN,
-                settings.ignore_regexp.clone(),
-            )
-        } else {
-            let custom = settings
-                .ignored_kinds
-                .iter()
-                .filter(|s| !defaults.contains(s))
-                .cloned()
-                .collect();
-            (TYPES, TYPE_HINT, ADD_TYPE, custom)
-        };
+    let custom = settings
+        .ignored_kinds
+        .iter()
+        .filter(|s| !defaults.contains(s))
+        .cloned()
+        .collect();
+    for (rule, title, description, add, items) in [
+        (
+            Rule::Pattern,
+            PATTERNS,
+            PATTERN_HINT,
+            ADD_PATTERN,
+            settings.ignore_regexp.clone(),
+        ),
+        (Rule::Type, TYPES, TYPE_HINT, ADD_TYPE, custom),
+        (
+            Rule::App,
+            APPS,
+            APP_HINT,
+            ADD_APP,
+            settings.ignored_apps.clone(),
+        ),
+    ] {
         let group = group(page, title);
+        if rule == Rule::App {
+            let mode = toggle(
+                &group,
+                APP_ALLOWLIST,
+                APP_MODE_HINT,
+                settings.ignore_all_apps_except_listed,
+            );
+            editor.bind(&mode, |config, value| {
+                config.history.ignore_all_apps_except_listed = value
+            });
+        }
         let contents = gtk::Box::new(Vertical, 8);
         contents.add_css_class("preference");
         group.append(&contents);
@@ -34,7 +58,7 @@ pub(super) fn lists(page: &gtk::Box, editor: &Rc<Editor>, settings: &Settings) {
         contents.append(&add);
         let list = Rc::new(List {
             editor: editor.clone(),
-            patterns,
+            rule,
             items: RefCell::new(Vec::new()),
         });
         for item in items {
@@ -48,7 +72,7 @@ pub(super) fn lists(page: &gtk::Box, editor: &Rc<Editor>, settings: &Settings) {
 
 struct List {
     editor: Rc<Editor>,
-    patterns: bool,
+    rule: Rule,
     items: RefCell<Vec<String>>,
 }
 
@@ -57,10 +81,10 @@ impl List {
         // A blank draft must never become a regex matching every copy.
         let items = self.items.borrow();
         let values = items.iter().filter(|s| !s.trim().is_empty()).cloned();
-        self.editor.change(|c| {
-            if self.patterns {
-                c.history.ignore_regexp = values.collect();
-            } else {
+        self.editor.change(|c| match self.rule {
+            Rule::App => c.history.ignored_apps = values.collect(),
+            Rule::Pattern => c.history.ignore_regexp = values.collect(),
+            Rule::Type => {
                 let defaults = Settings::default().ignored_kinds;
                 c.history.ignored_kinds.retain(|k| defaults.contains(k));
                 c.history.ignored_kinds.extend(values);
@@ -78,10 +102,10 @@ impl List {
             .child(&body)
             .build();
         let line = gtk::Box::new(Horizontal, 8);
-        let (name, remove) = if self.patterns {
-            (PATTERNS, REMOVE_PATTERN)
-        } else {
-            (TYPES, REMOVE_TYPE)
+        let (name, remove) = match self.rule {
+            Rule::Pattern => (PATTERNS, REMOVE_PATTERN),
+            Rule::Type => (TYPES, REMOVE_TYPE),
+            Rule::App => (APPS, REMOVE_APP),
         };
         let entry = gtk::Entry::builder()
             .text(value.replace('\0', "␀"))
@@ -107,10 +131,10 @@ impl List {
             button_label.update_property(&[Property::Label(&format!("{remove} {text}"))]);
             let reason = if !entry.is_editable() {
                 Some(NULL_ROW.into())
-            } else if list.patterns {
+            } else if list.rule == Rule::Pattern {
                 diagnostic(&text)
             } else {
-                builtin(&text).then(|| BUILTIN.into())
+                (list.rule == Rule::Type && builtin(&text)).then(|| BUILTIN.into())
             };
             error.set_visible(reason.is_some());
             if let Some(reason) = reason {
@@ -136,7 +160,7 @@ impl List {
             }
             if cancel {
                 entry.set_text(&list.items.borrow()[index]);
-            } else if list.patterns || !builtin(&text) {
+            } else if list.rule != Rule::Type || !builtin(&text) {
                 list.items.borrow_mut()[index] = text.into();
                 list.save();
             }

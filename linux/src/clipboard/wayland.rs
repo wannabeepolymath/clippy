@@ -29,6 +29,10 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1 as wlr_offer, zwlr_data_control_source_v1 as wlr_source,
 };
 
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1 as handle, zwlr_foreign_toplevel_manager_v1 as manager,
+};
+
 pub(super) struct Wayland {
     queue: EventQueue<State>,
     set: Box<dyn Fn(Offers)>,
@@ -46,6 +50,7 @@ struct State {
     finished: bool,
     names: Vec<String>,
     snapshot: Snapshot,
+    focused: Option<(handle::ZwlrForeignToplevelHandleV1, String)>,
     selected: Option<Instant>,
     reads: Vec<Incoming>,
     writes: Vec<Outgoing>,
@@ -124,6 +129,7 @@ impl State {
             .is_some();
         if !self.snapshot.from_clippy {
             self.changes.advance();
+            self.snapshot.foreground = self.focused.as_ref().map(|(_, app)| app.clone());
         }
         self.snapshot.change = self.changes.current();
         self.selected = Some(Instant::now());
@@ -262,6 +268,8 @@ impl Wayland {
                     .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
                     .map_err(|_| "neither ext nor wlr data-control is advertised")?),
             };
+        // Optional on wlroots compositors. Never request activation or retain titles.
+        let _ = globals.bind::<manager::ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=1, ());
         // Ignore the initial selection just as on X11. Watch changes from now on.
         let observer = X11::observer();
         let mut state = State::default();
@@ -365,6 +373,64 @@ impl Wayland {
                 s.clearing = false;
                 let _ = command.reply.send(Ok(change));
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    app_id: String,
+    active: bool,
+}
+
+type Pending = std::sync::Mutex<Window>;
+impl Dispatch<manager::ZwlrForeignToplevelManagerV1, ()> for State {
+    event_created_child!(State, manager::ZwlrForeignToplevelManagerV1, [
+        manager::EVT_TOPLEVEL_OPCODE => (handle::ZwlrForeignToplevelHandleV1, Pending::default())
+    ]);
+    fn event(
+        s: &mut Self,
+        _: &manager::ZwlrForeignToplevelManagerV1,
+        event: manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, manager::Event::Finished) {
+            s.focused = None;
+        }
+    }
+}
+
+impl Dispatch<handle::ZwlrForeignToplevelHandleV1, Pending> for State {
+    fn event(
+        s: &mut Self,
+        window: &handle::ZwlrForeignToplevelHandleV1,
+        event: handle::Event,
+        data: &Pending,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut pending = data.lock().unwrap();
+        match event {
+            handle::Event::AppId { app_id } => pending.app_id = app_id,
+            handle::Event::State { state } => {
+                pending.active = state
+                    .chunks_exact(4)
+                    .any(|item| item == (handle::State::Activated as u32).to_ne_bytes());
+            }
+            handle::Event::Done if pending.active && !pending.app_id.is_empty() => {
+                s.focused = Some((window.clone(), pending.app_id.clone()));
+            }
+            handle::Event::Done | handle::Event::Closed => {
+                if s.focused.as_ref().is_some_and(|(w, _)| w == window) {
+                    s.focused = None;
+                }
+                if matches!(event, handle::Event::Closed) {
+                    window.destroy();
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -324,7 +324,7 @@ fn create_defaults(file: &Path) -> Result<()> {
         output,
         "# Uncomment settings to change them. Restart Clippy to apply changes."
     )?;
-    writeln!(output, "# Linux cannot identify source apps. ignored_apps has no effect and ignore_all_apps_except_listed blocks all recording.")?;
+    writeln!(output, "# ignored_apps matches exact X11 clipboard owner names. Wayland focus can exclude only. Allowlist mode skips unknown owners.")?;
     for line in toml::to_string(&Config::default())?.lines() {
         writeln!(output, "# {line}")?;
     }

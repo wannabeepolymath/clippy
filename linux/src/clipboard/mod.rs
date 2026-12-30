@@ -47,6 +47,8 @@ pub struct Snapshot {
     /// Local X11 selection owner's executable name, if known. A clipboard
     /// manager or helper can own a copy made by a different application.
     pub application: Option<String>,
+    /// A compositor focus observation can suppress a copy, never authorize it.
+    pub foreground: Option<String>,
     /// All advertised types, including those we never request.
     pub offered: Vec<String>,
     pub contents: Vec<(String, Vec<u8>)>,
