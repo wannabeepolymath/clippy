@@ -66,6 +66,7 @@ func fixtures() -> [Clip] {
            Part(type: "org.nspasteboard.source", value: Array("org.example.capture".utf8))
          ]),
     Clip(title: "No shortcut", first: first, last: last, pin: "", contents: []),
+    Clip(title: "Another pin", first: first, last: last, pin: "", contents: [text("second")]),
     Clip(title: "Personal alias", application: "Editor", first: first, last: last,
          copies: 4294967296, contents: [text("repeat")]),
     Clip(title: "Edit me", first: first, last: bits(700000001.5),
@@ -134,13 +135,13 @@ if restoring {
   let snapshots = try JSONDecoder().decode([[Clip]].self, from: FileHandle.standardInput.readDataToEndOfFile())
   var expected = snapshots[0]
   expected.swapAt(0, 1)
-  expected[2].copies += 1
-  expected[2].last = bits(700000001.765)  // Repeat within the same millisecond.
-  expected[3].title = "Edited alias"
-  expected[3].contents = [text("new body")]
-  expected.remove(at: 4)
+  expected[3].copies += 1
+  expected[3].last = bits(700000001.765)  // Repeat within the same millisecond.
+  expected[4].title = "Edited alias"
+  expected[4].contents = [text("new body")]
+  expected.remove(at: 5)
   expected.insert(Clip(title: "new copy", application: "Writer", first: bits(700000003.5),
-                       last: bits(700000003.5), contents: [text("new copy")]), at: 2)
+                       last: bits(700000003.5), contents: [text("new copy")]), at: 3)
   precondition(snapshots[0] != expected && snapshots[0].contains { $0.title == "Delete me" })
   precondition(snapshots[1] == expected)
   try save(snapshots[1], to: folder, restoring: true)

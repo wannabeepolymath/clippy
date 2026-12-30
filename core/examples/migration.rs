@@ -185,3 +185,21 @@ fn main() -> Result<()> {
     serde_json::to_writer(io::stdout(), &export(&open()?)?)?;
     Ok(())
 }
+
+#[test]
+fn new_representations_keep_their_pasteboard_types() {
+    for (mime, pasteboard) in [
+        (TEXT, PLAIN),
+        ("text/html", "public.html"),
+        ("text/rtf", "public.rtf"),
+        ("image/png", "public.png"),
+        ("image/jpeg", "public.jpeg"),
+        ("image/heic", "public.heic"),
+        ("image/tiff", "public.tiff"),
+        ("image/webp", "org.webmproject.webp"),
+        ("image/bmp", "com.microsoft.bmp"),
+        ("application/x-local", "application/x-local"),
+    ] {
+        assert_eq!(pasteboard_type(mime), pasteboard);
+    }
+}
