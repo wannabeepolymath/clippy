@@ -66,12 +66,14 @@ pub(super) enum Edit {
 }
 
 pub(super) type Save = Receiver<Result<Option<i64>>>;
+pub(super) type Draft = (String, Vec<Content>);
 
 enum Command {
     #[cfg(test)]
     Hold(std::sync::mpsc::Receiver<()>),
     Save(Vec<Content>, Sender<Result<Option<i64>>>),
     Read(i64, Sender<Result<Vec<Content>>>),
+    Draft(i64, Sender<Result<Draft>>),
     Png(i64, Sender<Result<Option<Vec<u8>>>>),
     Recognize(i64, [u8; 32], String, Sender<Result<bool>>),
     RecognizedText(i64, Sender<Result<Option<String>>>),
@@ -115,6 +117,14 @@ impl Storage {
                         }
                         Command::Read(id, done) => {
                             let _ = done.try_send(history.contents(id));
+                        }
+                        Command::Draft(id, done) => {
+                            if !done.is_closed() {
+                                let draft = history.raw_title(id).and_then(|title| {
+                                    history.contents(id).map(|contents| (title, contents))
+                                });
+                                let _ = done.try_send(draft);
+                            }
                         }
                         Command::Png(id, done) => {
                             let _ = done.try_send(history.png_for_recognition(id));
@@ -204,6 +214,10 @@ impl Storage {
 
     pub async fn png(&self, id: i64) -> Result<Option<Vec<u8>>> {
         self.request(|done| Command::Png(id, done)).await
+    }
+
+    pub async fn draft(&self, id: i64) -> Result<Draft> {
+        self.request(|done| Command::Draft(id, done)).await
     }
 
     pub async fn recognize(&self, id: i64, digest: [u8; 32], text: String) -> Result<bool> {

@@ -116,12 +116,12 @@ impl App {
         window.add_controller(keys);
         window.present();
 
-        let contents = self.history.contents(id);
         let weak = Rc::downgrade(self);
-        let window = window.downgrade();
-        glib::spawn_future_local(async move {
-            let result = contents.recv().await;
-            let (Some(app), Some(window)) = (weak.upgrade(), window.upgrade()) else {
+        let editor = window.downgrade();
+        let load = glib::spawn_future_local(async move {
+            let Some(app) = weak.upgrade() else { return };
+            let result = app.history.draft(id).await;
+            let Some(window) = editor.upgrade() else {
                 return;
             };
             let rows = app.history.borrow();
@@ -130,15 +130,19 @@ impl App {
                 .iter()
                 .chain(rows.unpinned())
                 .find(|item| item.id == id);
-            let (Some(item), Ok(Ok(contents))) = (item, result) else {
+            let (Some(item), Ok((raw, contents))) = (item, result) else {
                 status.set_text("Could not load this clip. It may have been removed.");
                 return;
             };
-            let original_title = item.title.replace('\0', "�");
+            let original_title = raw.replace('\0', "�");
             let image = item.has_image();
             drop(rows);
             title.set_text(&original_title);
-            title.set_sensitive(!image);
+            let can_rename = !image && raw == original_title;
+            title.set_sensitive(can_rename);
+            if raw != original_title {
+                title.set_tooltip_text(Some("Titles containing a null character are read-only."));
+            }
             let original = match editable_text(&contents) {
                 Ok(text) => {
                     body.buffer().set_text(text);
@@ -152,9 +156,11 @@ impl App {
                 }
             };
             let extra_formats = contents.len() > 1;
-            save.set_sensitive(!image);
-            if !image {
+            save.set_sensitive(can_rename || original.is_some());
+            if can_rename {
                 title.grab_focus();
+            } else if original.is_some() {
+                body.grab_focus();
             }
             save.connect_clicked(glib::clone!(
                 #[weak]
@@ -167,7 +173,7 @@ impl App {
                 status,
                 move |_| {
                     let title = title.text().to_string();
-                    let title = (!image && title != original_title).then_some(title);
+                    let title = (can_rename && title != original_title).then_some(title);
                     let text = original.as_ref().and_then(|original| {
                         let buffer = body.buffer();
                         let (start, end) = buffer.bounds();
@@ -193,6 +199,7 @@ impl App {
             ));
             mark("editor");
         });
+        window.connect_hide(move |_| load.abort());
     }
 }
 

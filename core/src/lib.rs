@@ -215,6 +215,13 @@ impl History {
         storage::contents(&self.db, id)
     }
 
+    /// The stored title before trimming or substituting visible whitespace.
+    pub fn raw_title(&self, id: i64) -> Result<String> {
+        Ok(self
+            .db
+            .query_row("SELECT title FROM items WHERE id=?1", [id], |r| r.get(0))?)
+    }
+
     /// Return the original multiline text, independently of any title edits.
     pub fn recognized_text(&self, id: i64) -> Result<Option<String>> {
         storage::recognized_text(&self.db, id)
