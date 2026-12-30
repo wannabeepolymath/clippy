@@ -30,7 +30,7 @@ ln -s "$id.png" "$app/.DirIcon"
 lib=$app/usr/lib
 mkdir -p "$lib"
 cp -a /usr/lib/*-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders "$lib/"
-cp /usr/lib/*-linux-gnu/gdk-pixbuf-2.0/2.10.0/gdk-pixbuf-query-loaders "$app/usr/bin/"
+cp /usr/lib/*-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders "$app/usr/bin/"
 cd /usr/share
 cp -a icons/Adwaita "$app/usr/share/icons/"
 cp --parents icons/hicolor/index.theme glib-2.0/schemas/gschemas.compiled mime/mime.cache "$app/usr/share/"
