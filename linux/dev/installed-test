@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Run only inside a disposable installed-test image. See linux/README.md."""
 import os, signal, sqlite3, subprocess as sp, sys, tempfile, time, traceback
+from contextlib import closing
 from pathlib import Path
 
 desk = sys.argv[1]
@@ -229,7 +230,8 @@ def launch():
     sleep(.4)
 
 def recorded(data, kind="text/plain"):
-    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+    # Release the reader before a restart can replace the WAL and shared memory.
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
         return any(data in row[0] for row in conn.execute("SELECT data FROM contents WHERE kind=?", (kind,)))
 
 def copy(text):
@@ -435,9 +437,11 @@ def tray():
     keys(1)
     event(2)
     copy("paused")
+    assert not recorded(b"paused")
     event(2)
     copy("resumed")
-    assert not recorded(b"paused") and recorded(b"resumed")
+    wait(lambda: recorded(b"resumed"))
+    assert not recorded(b"paused")
     event(3)
     assert find("Show tray icon")
     event(4)
