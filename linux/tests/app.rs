@@ -400,10 +400,19 @@ fn formatted_selection_obeys_settings(session: &Session) {
         let _ = tx.send(s);
     })
     .unwrap();
-    for (plain, shortcut) in [(false, false), (true, false), (false, true)] {
+    for (paste, strip, key, plain) in [
+        (false, false, "Return", false),
+        (false, true, "Return", true),
+        (true, false, "Return", false),
+        (true, true, "Return", true),
+        (false, false, "alt+shift+Return", true),
+        (true, true, "alt+shift+Return", true),
+        (true, true, "ctrl+Return", false),
+        (false, true, "alt+Return", false),
+    ] {
         fs::write(
             session.config(),
-            format!("remove_formatting_by_default = {plain}"),
+            format!("paste_by_default = {paste}\nremove_formatting_by_default = {strip}"),
         )
         .unwrap();
         let mut app = session.start(&["--background"]);
@@ -417,15 +426,10 @@ fn formatted_selection_obeys_settings(session: &Session) {
         session.invoke(&["toggle"]);
         app.event("paint");
         session.focus();
-        if shortcut {
-            session.key("alt+shift+Return");
-        } else {
-            session.enter();
-        }
+        session.key(key);
         app.event("closed");
-        let plain = plain || shortcut;
         let picked = rx.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(picked.contents.len(), if plain { 1 } else { 2 });
+        assert_eq!(picked.contents.len(), if plain { 1 } else { 2 }, "{key}");
         assert!(picked.contents.contains(&rich[0]));
         assert_eq!(picked.contents.contains(&rich[1]), !plain);
         session.invoke(&["quit"]);
