@@ -1143,6 +1143,27 @@ mod delayed_copy {
 
     #[gtk::test]
     #[ignore = "headless desktop and fresh XDG directories"]
+    fn cancelling_editor_loads_cannot_block_the_popup() {
+        let app = start();
+        app.record(external(1, "editable")).unwrap();
+        let id = app.history.borrow().unpinned()[0].id;
+        let release = app.history.hold();
+        for _ in 0..9 {
+            app.edit_clip(id);
+            let editor = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.title().as_deref() == Some("Edit Clip"))
+                .unwrap();
+            editor.close();
+        }
+        assert!(release.send(()).is_ok(), "editor blocked on a full queue");
+        app.record(external(2, "next")).unwrap();
+        assert!(recorded(&app, "editable") && recorded(&app, "next"));
+    }
+
+    #[gtk::test]
+    #[ignore = "headless desktop and fresh XDG directories"]
     fn pause_next_does_not_wait_for_a_busy_history_worker() {
         let app = start();
         app.preferences();
