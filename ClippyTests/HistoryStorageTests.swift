@@ -332,3 +332,68 @@ extension SharedStateTests.HistoryTests {
     #expect(try reader.fetchCount(FetchDescriptor<HistoryItemContent>()) == 3)
   }
 }
+
+// Keep the on-disk tests independent of HistoryTests' shared history and preferences.
+@MainActor
+final class HistoryStorageRoundTripTests {
+  private let directory: URL
+
+  init() throws {
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appending(path: "clippy-history-\(UUID())")
+    try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    self.directory = directory
+  }
+
+  deinit {
+    try? FileManager.default.removeItem(at: directory)
+  }
+
+  func openStore(_ body: (ModelContext) throws -> Void) throws {
+    try autoreleasepool {
+      let config = ModelConfiguration(url: directory.appending(path: "history.sqlite"), cloudKitDatabase: .none)
+      let container = try ModelContainer(for: HistoryItem.self, configurations: config)
+      try body(ModelContext(container))
+    }
+  }
+
+  func insertText(_ text: String, into context: ModelContext) -> HistoryItem {
+    let content = HistoryItemContent(type: NSPasteboard.PasteboardType.string.rawValue, value: Data(text.utf8))
+    let item = HistoryItem(contents: [content])
+    context.insert(item)
+    item.title = text
+    return item
+  }
+
+  @Test("Deleting an item removes only its own representations across a second reopen")
+  func deleteAfterReopen() throws {
+    try openStore { context in
+      let removed = insertText("remove", into: context)
+      removed.contents.append(HistoryItemContent(
+        type: NSPasteboard.PasteboardType.html.rawValue,
+        value: Data("<b>remove</b>".utf8)
+      ))
+      _ = insertText("keep", into: context)
+      try context.save()
+    }
+
+    try openStore { context in
+      let items = try context.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.map(\.title).sorted() == ["keep", "remove"])
+      let removed = try #require(items.first { $0.title == "remove" })
+      #expect(removed.contents.count == 2)
+      context.delete(removed)
+      try context.save()
+    }
+
+    try openStore { context in
+      let items = try context.fetch(FetchDescriptor<HistoryItem>())
+      #expect(items.map(\.title) == ["keep"])
+      let kept = try #require(items.first)
+      #expect(kept.text == "keep")
+      let contents = try context.fetch(FetchDescriptor<HistoryItemContent>())
+      #expect(contents.map(\.value) == [Data("keep".utf8)])
+      #expect(contents.first?.item === kept)
+    }
+  }
+}
