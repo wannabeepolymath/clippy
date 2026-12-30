@@ -34,6 +34,29 @@ If X11 disconnects, the same 60-second limit starts for the current owner.
 Clippy keeps checking recent fingerprints against Wayland copies and retries
 the connection on later copies, at most once every five seconds.
 
+## App filters and image search
+
+In Preferences → Privacy, enter executable names such as `firefox` for native
+X11. Names are case-sensitive. The clipboard owner can be a helper or a
+clipboard manager. Identification needs local XRes 1.2 and access to the
+owner’s executable. Unknown owners are recorded unless **Record only listed
+apps** is on. This option blocks all recording on Wayland and in Flatpak.
+
+On desktops with the wlroots foreign toplevel protocol, exclusions can also
+match the focused Wayland app ID. A background app can make a copy while
+another window has focus. Pause recording for sensitive content.
+
+To search image text offline, install Tesseract and language data for the
+languages you use. Restart Clippy after adding languages. It uses up to two
+preferred supported languages plus English when available. The Flatpak
+includes English, French, German, Hindi and Spanish.
+
+Clippy recognizes PNG, JPEG, TIFF, BMP, WebP and HEIC when the corresponding
+GdkPixbuf loaders are installed. On Debian 13, install `webp-pixbuf-loader`
+and `heif-gdk-pixbuf` for WebP and HEIC. Images above 16 MiB or 24 megapixels
+are skipped. Clippy preserves the copied bytes and never opens a file path
+for OCR. Press Ctrl+Shift+C on a recognized image to copy just its text.
+
 ## Build and install
 
 Use a current stable Rust toolchain, a C compiler, pkg-config and development

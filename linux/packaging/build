@@ -21,7 +21,9 @@ if [ "$1" = arch ]; then
 fi
 
 revision=1
+image_loaders=", webp-pixbuf-loader, heif-gdk-pixbuf"
 if [ "$1" = noble ]; then
+  image_loaders=
   revision=1~ubuntu24.04.1
   cargo build --locked --release -p clippy --no-default-features
 else
@@ -49,7 +51,7 @@ Version: $version-$revision
 Architecture: $(dpkg --print-architecture)
 Maintainer: Clippy contributors <noreply@github.com>
 Depends: ${deps#shlibs:Depends=}
-Recommends: tesseract-ocr, tesseract-ocr-eng
+Recommends: tesseract-ocr, tesseract-ocr-eng$image_loaders
 Description: Clipboard manager with searchable local history
 CONTROL
 dpkg-deb --build pkg /out
