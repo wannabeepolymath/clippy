@@ -112,7 +112,9 @@ impl App {
             if snapshot.concealed || !snapshot.from_clippy {
                 current.fetch_add(1, Ordering::SeqCst);
             }
-            if !snapshot.concealed && tx.try_send(snapshot).is_err() {
+            // A stalled UI can drain several distinct copies in one millisecond.
+            // Timestamp them here, before the bounded queue and the disk worker.
+            if !snapshot.concealed && tx.try_send((snapshot, glib::real_time() / 1000)).is_err() {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
         })
@@ -170,8 +172,8 @@ impl App {
                 // Stop accepting new copies. The worker finishes the active
                 // save first, then these copies, then any clear on quit.
                 pending.close();
-                while let Ok(copy) = pending.try_recv() {
-                    if app.record(copy).is_err() {
+                while let Ok((copy, copied_at)) = pending.try_recv() {
+                    if app.record_at(copy, copied_at).is_err() {
                         eprintln!("Clippy: cannot save clipboard entry on quit");
                     }
                 }
@@ -204,9 +206,9 @@ impl App {
                 let Some(app) = weak.upgrade() else { break };
                 let batch = std::iter::once(snapshot)
                     .chain(std::iter::from_fn(|| snapshots.try_recv().ok()));
-                for copy in batch.take(MAX_PENDING_COPIES) {
+                for (copy, copied_at) in batch.take(MAX_PENDING_COPIES) {
                     // Leave the other four payloads in the bounded channel.
-                    if let Some(save) = app.start_record(copy) {
+                    if let Some(save) = app.start_record(copy, copied_at) {
                         let result = save.recv().await;
                         if app.history.stopped() {
                             return;
@@ -247,14 +249,19 @@ impl App {
         Ok(app)
     }
 
+    #[cfg(test)]
     fn record(self: &Rc<Self>, snapshot: Snapshot) -> Result<()> {
-        if let Some(save) = self.start_record(snapshot) {
+        self.record_at(snapshot, glib::real_time() / 1000)
+    }
+
+    fn record_at(self: &Rc<Self>, snapshot: Snapshot, copied_at: i64) -> Result<()> {
+        if let Some(save) = self.start_record(snapshot, copied_at) {
             self.recorded(save.recv_blocking()??);
         }
         Ok(())
     }
 
-    fn start_record(&self, snapshot: Snapshot) -> Option<storage::Save> {
+    fn start_record(&self, snapshot: Snapshot, copied_at: i64) -> Option<storage::Save> {
         let history = self.history.borrow();
         let mut ignored = self.ignored_through.get();
         // While paused, History::add can consume a one-copy pause but never
@@ -310,7 +317,7 @@ impl App {
             .into_iter()
             .map(|(kind, data)| Content { kind, data })
             .collect();
-        Some(self.history.save(contents, snapshot.application))
+        Some(self.history.save(contents, snapshot.application, copied_at))
     }
 
     fn recorded(self: &Rc<Self>, added: Option<i64>) {
@@ -1225,6 +1232,7 @@ mod delayed_copy {
                     data,
                 }],
                 None,
+                1,
             )
             .recv_blocking()
             .unwrap()
@@ -1282,7 +1290,7 @@ mod delayed_copy {
         switch.set_active(true);
         let at = app.clipboard.changes.current();
         let release = app.history.hold();
-        let _pending = app.start_record(external(at + 1, "private"));
+        let _pending = app.start_record(external(at + 1, "private"), 1);
         assert!(!switch.is_active());
         assert!(!app.history.borrow().settings().ignore_events);
         assert!(
