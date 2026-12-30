@@ -3,6 +3,10 @@ name: Linux package candidates
 on:
   workflow_dispatch:
     inputs:
+      hyprland_only:
+        description: Run only the Hyprland VM smoke test
+        type: boolean
+        default: false
       retain_packages:
         description: Upload verified packages and checksums as workflow artifacts
         type: boolean
@@ -12,7 +16,28 @@ permissions:
   contents: read
 
 jobs:
+  hyprland:
+    if: inputs.hyprland_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise Clippy on Hyprland with virtio-gpu
+        shell: bash
+        run: |
+          test -c /dev/kvm
+          git archive HEAD Cargo.toml Cargo.lock core linux |
+            docker run --rm -i --device=/dev/kvm -w /src nixos/nix:2.32.4 bash -euc '
+              tar -xf -
+              exec nix-build linux/dev/hyprland.nix --no-out-link --cores 3 \
+                --option sandbox false --option build-users-group "" \
+                -I nixpkgs=https://releases.nixos.org/nixos/26.05/nixos-26.05.16325.404a3a3e461a/nixexprs.tar.xz
+            '
+
   package:
+    if: ${{ !inputs.hyprland_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +80,7 @@ jobs:
           if-no-files-found: error
 
   portable:
+    if: ${{ !inputs.hyprland_only }}
     strategy:
       fail-fast: false
       matrix:
