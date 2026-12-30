@@ -394,7 +394,7 @@ impl Editor {
 
     fn general(self: &Rc<Self>, page: &gtk::Box, initial: &Config, error: gtk::Label) {
         let rows = group(page, BEHAVIOR);
-        row(&rows, LOGIN, "", &login::switch(error));
+        let shortcut_command = login::add_row(&rows, error);
         self.choice(
             &rows,
             SEARCH,
@@ -473,13 +473,16 @@ impl Editor {
         );
         row(&rows, DELAY, "", &delay);
 
+        let Some(shortcut_command) = shortcut_command else {
+            return;
+        };
         let rows = group(page, SHORTCUT);
         let content = gtk::Box::new(Vertical, 8);
         content.add_css_class("preference");
         content.append(&hint(SHORTCUT_HINT));
         let line = gtk::Box::new(Horizontal, 8);
         let command = gtk::Entry::builder()
-            .text(COMMAND)
+            .text(shortcut_command)
             .editable(false)
             .hexpand(true)
             .css_classes(["monospace"])
@@ -487,7 +490,7 @@ impl Editor {
         command.update_property(&[Property::Label(SHORTCUT)]);
         line.append(&command);
         let copy = icon_button("edit-copy-symbolic", COPY);
-        copy.connect_clicked(|b| b.clipboard().set_text(COMMAND));
+        copy.connect_clicked(move |b| b.clipboard().set_text(&command.text()));
         line.append(&copy);
         content.append(&line);
         rows.append(&content);

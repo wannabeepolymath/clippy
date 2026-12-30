@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
-usr=${APPDIR:-$(CDPATH= cd "$(dirname "$0")" && pwd)}/usr
+# An extracted AppRun may have inherited another AppImage's environment.
+appdir=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
+if ! [ "${APPDIR:-}" -ef "$appdir" ]; then unset APPIMAGE; fi
+export APPDIR="$appdir"
+usr=$APPDIR/usr
 export LD_LIBRARY_PATH="$usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export XDG_DATA_DIRS="$usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 

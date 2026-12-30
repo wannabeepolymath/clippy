@@ -1,11 +1,77 @@
 use super::strings::*;
 use clippy_core::Result;
 use gtk::{glib, prelude::*};
-use std::{env, fs, io::ErrorKind, path::Path};
+use std::{
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 const ICON: &str = "io.github.wannabeepolymath.Clippy";
 const GROUP: &str = "Desktop Entry";
 const MARKER: &str = "X-Clippy-Managed";
+
+fn launcher(
+    exe: &Path,
+    appdir: Option<&Path>,
+    image: Option<&Path>,
+    temp: &Path,
+) -> Option<(PathBuf, String)> {
+    let Some(dir) = appdir
+        .filter(|d| d.is_absolute() && d.parent().is_some() && d.join("usr/bin/clippy") == exe)
+    else {
+        return Some((exe.to_owned(), COMMAND.into()));
+    };
+    // Never persist the mount itself, even if its AppRun is currently accessible.
+    let path = match image {
+        Some(path) if path.is_absolute() && !path.starts_with(dir) && path.is_file() => {
+            path.to_owned()
+        }
+        None if !dir.starts_with(temp) && dir.join("AppRun").is_file() => dir.join("AppRun"),
+        _ => return None,
+    };
+    let shortcut = format!("{} toggle", glib::shell_quote(&path).to_str()?);
+    Some((path, shortcut))
+}
+
+pub(super) fn add_row(rows: &gtk::Box, error: gtk::Label) -> Option<String> {
+    if Path::new("/.flatpak-info").is_file() {
+        return Some(flatpak_row(rows));
+    }
+    let launch = env::current_exe().ok().and_then(|exe| {
+        launcher(
+            &exe,
+            env::var_os("APPDIR").as_deref().map(Path::new),
+            env::var_os("APPIMAGE").as_deref().map(Path::new),
+            &env::temp_dir(),
+        )
+    });
+    let Some((path, shortcut)) = launch else {
+        help(rows, LOGIN_UNAVAILABLE);
+        return None;
+    };
+    super::row(rows, LOGIN, "", &switch(error, path));
+    Some(shortcut)
+}
+
+fn help(rows: &gtk::Box, detail: &str) {
+    let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    labels.add_css_class("preference");
+    labels.append(&gtk::Label::builder().label(LOGIN).xalign(0.).build());
+    let hint = super::hint(detail);
+    hint.set_selectable(true);
+    hint.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    labels.append(&hint);
+    rows.append(&labels);
+}
+
+fn flatpak_row(rows: &gtk::Box) -> String {
+    help(
+        rows,
+        &format!("{LOGIN_FLATPAK}\nflatpak run {ICON} --background"),
+    );
+    format!("flatpak run {ICON} toggle")
+}
 
 fn sync(file: &Path, executable: &Path, desired: Option<bool>) -> Result<bool> {
     let entry = glib::KeyFile::new();
@@ -69,14 +135,12 @@ fn sync(file: &Path, executable: &Path, desired: Option<bool>) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn switch(error: gtk::Label) -> gtk::Switch {
+fn switch(error: gtk::Label, exe: PathBuf) -> gtk::Switch {
     let button = gtk::Switch::new();
     let file = glib::user_config_dir().join("autostart/clippy.desktop");
     let banner = error.clone();
     button.connect_unmap(move |_| banner.set_visible(false));
-    let apply = move |button: &gtk::Switch, desired: Option<bool>| match env::current_exe()
-        .map_err(Into::into)
-        .and_then(|exe| sync(&file, &exe, desired))
+    let apply = move |button: &gtk::Switch, desired: Option<bool>| match sync(&file, &exe, desired)
     {
         Ok(active) => {
             error.set_visible(false);
@@ -96,6 +160,81 @@ pub(super) fn switch(error: gtk::Label) -> gtk::Switch {
         b.unblock_signal(&changed);
     });
     button
+}
+
+#[test]
+fn native_launch_ignores_inherited_appimage_paths() {
+    let exe = Path::new("/usr/bin/clippy");
+    for dir in [
+        None,
+        Some(Path::new("/opt/Other.AppDir")),
+        Some(Path::new("/")),
+    ] {
+        let (path, shortcut) =
+            launcher(exe, dir, Some(Path::new("/bin/sh")), Path::new("/tmp")).unwrap();
+        assert_eq!(path, exe);
+        assert_eq!(shortcut, "clippy toggle");
+    }
+}
+
+#[test]
+fn portable_launch_uses_the_image_or_permanent_extraction() {
+    let root = env::temp_dir().join(glib::uuid_string_random().as_str());
+    let dir = root.join("Clippy AppDir");
+    fs::create_dir_all(dir.join("usr/bin")).unwrap();
+    let exe = dir.join("usr/bin/clippy");
+    let image = root.join("Clippy's $Apps.AppImage");
+    let run = dir.join("AppRun");
+    for path in [&exe, &image, &run] {
+        fs::write(path, b"").unwrap();
+    }
+    let temp = root.join("tmp");
+    let native = Path::new("/usr/local/bin/clippy");
+    assert_eq!(
+        launcher(native, Some(&dir), Some(&image), &temp).unwrap().0,
+        native
+    );
+    for (source, expected) in [(Some(image.as_path()), &image), (None, &run)] {
+        let (path, shortcut) = launcher(&exe, Some(&dir), source, &temp).unwrap();
+        assert_eq!(&path, expected);
+        assert_eq!(
+            glib::shell_parse_argv(shortcut).unwrap(),
+            [expected.as_os_str(), "toggle".as_ref()]
+        );
+        let file = root.join("clippy.desktop");
+        sync(&file, &exe, Some(true)).unwrap();
+        assert!(sync(&file, &path, None).unwrap());
+        let entry = glib::KeyFile::new();
+        entry
+            .load_from_file(file, glib::KeyFileFlags::NONE)
+            .unwrap();
+        assert_eq!(
+            glib::shell_parse_argv(entry.string(GROUP, "Exec").unwrap()).unwrap(),
+            [expected.as_os_str(), "--background".as_ref()]
+        );
+    }
+    assert!(launcher(&exe, Some(&dir), None, &root).is_none());
+    for invalid in [Path::new("Clippy.AppImage"), &run, &root.join("missing")] {
+        assert!(launcher(&exe, Some(&dir), Some(invalid), &temp).is_none());
+    }
+    fs::remove_file(run).unwrap();
+    assert!(launcher(&exe, Some(&dir), None, &temp).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[gtk::test]
+#[ignore = "headless desktop"]
+fn flatpak_shows_manual_startup_instead_of_a_switch() {
+    use super::tests::widgets;
+    let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    assert_eq!(flatpak_row(&rows), format!("flatpak run {ICON} toggle"));
+    assert!(widgets::<gtk::Switch>(&rows).is_empty());
+    assert!(widgets::<gtk::Label>(&rows)
+        .iter()
+        .any(|label| label.is_selectable()
+            && label
+                .text()
+                .contains(&format!("flatpak run {ICON} --background"))));
 }
 
 #[test]
