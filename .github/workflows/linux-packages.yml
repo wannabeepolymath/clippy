@@ -31,8 +31,15 @@ jobs:
           git archive HEAD Cargo.toml Cargo.lock core linux |
             docker run --rm -i --device=/dev/kvm -w /src nixos/nix:2.32.4 bash -euc '
               tar -xf -
+              # Give the unprivileged builders access to the mapped device in this container.
+              gid=$(stat -c %g /dev/kvm)
+              builders=$(grep "^nixbld[0-9]" /etc/passwd | cut -d: -f1 | paste -sd, -)
+              test -n "$builders"
+              if [ "$gid" != 0 ]; then
+                echo "clippy-kvm:x:$gid:$builders" >> /etc/group
+              fi
               exec nix-build linux/dev/hyprland.nix --no-out-link --cores 3 \
-                --option sandbox false --option build-users-group "" \
+                --option sandbox false --option build-users-group nixbld \
                 -I nixpkgs=https://releases.nixos.org/nixos/26.05/nixos-26.05.16325.404a3a3e461a/nixexprs.tar.xz
             '
 

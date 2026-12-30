@@ -9,6 +9,7 @@ let
     cargoBuildFlags = [ "--locked" "-p" "clippy" ];
     buildType = "debug";
     CARGO_PROFILE_DEV_DEBUG = "0";
+    preUnpack = ''export HOME="$TMPDIR"'';
     nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
     buildInputs = with pkgs; [ gtk4 gtk4-layer-shell libxkbcommon ];
     doCheck = false;
