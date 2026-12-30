@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+case ${1-} in
+  x86_64) platform=linux/amd64; machine='Advanced Micro Devices X86-64' ;;
+  arm64) platform=linux/arm64; machine=AArch64 ;;
+  *) echo "Usage: $0 x86_64|arm64" >&2; exit 2 ;;
+esac
+version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
+file=$PWD/target/packages/Clippy-$version-$1.AppImage
+[ -f "$file" ] && [ -x "$file" ] || { echo "Missing executable: $file" >&2; exit 1; }
+image=clippy-appimage-verify-$1
+docker build --platform "$platform" -t "$image" --target verify -f linux/packaging/Dockerfile.appimage linux/packaging
+exec docker run --rm -i --init --network none --platform "$platform" --user 1000:1000 \
+  -v "$file":/Clippy.AppImage:ro -v "$PWD/linux":/linux:ro -v "$PWD/LICENSE":/LICENSE:ro -w /tmp -e HOME=/tmp \
+  "$image" sh -es -- "$version" "$machine" <<'EOF_CONTAINER'
+/Clippy.AppImage --appimage-extract > /dev/null
+cd squashfs-root
+for file in /Clippy.AppImage usr/bin/clippy; do
+  readelf -h "$file" | grep -F "$2"
+done
+/linux/packaging/tests/appimage-layout .
+desktop-file-validate ./*.desktop
+cmp /linux/assets/*.desktop ./*.desktop
+cmp /linux/assets/*.metainfo.xml usr/share/metainfo/*.metainfo.xml
+cmp /LICENSE usr/share/licenses/clippy-clipboard/LICENSE
+cmp /linux/assets/hicolor/256x256/apps/*.png .DirIcon
+for icon in /linux/assets/hicolor/*/apps/*.png; do
+  cmp "$icon" "usr/share/icons/${icon#/linux/assets/}"
+done
+LD_LIBRARY_PATH="$PWD/usr/lib" ldd usr/bin/clippy > /tmp/deps
+if grep 'not found' /tmp/deps; then exit 1; fi
+grep -F "libgtk-4.so.1 => $PWD/usr/lib/" /tmp/deps
+grep -F "libgtk4-layer-shell.so.0 => $PWD/usr/lib/" /tmp/deps
+[ "$(/Clippy.AppImage --appimage-extract-and-run --version)" = "Clippy $1" ]
+
+export GSK_RENDERER=cairo GTK_A11Y=none
+for backend in x11 wayland; do
+  GDK_BACKEND=$backend timeout 45 /linux/dev/headless "$backend" sh -ec '
+    ./AppRun --background &
+    pid=$!
+    gdbus wait --session --timeout 15 io.github.wannabeepolymath.Clippy
+    ./AppRun toggle
+    ./AppRun
+    kill -0 "$pid"
+    ./AppRun quit
+    wait "$pid"
+  '
+  echo "Verified Clippy $1 on $backend"
+done
+EOF_CONTAINER

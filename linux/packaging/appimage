@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+case ${1-} in
+  x86_64) platform=linux/amd64 ;;
+  arm64) platform=linux/arm64 ;;
+  *) echo "Usage: $0 x86_64|arm64" >&2; exit 2 ;;
+esac
+image=clippy-appimage-$1
+target=$image-$(printf %s "$PWD" | cksum | cut -d' ' -f1)
+mkdir -p target/packages
+docker build --platform "$platform" -t "$image" --target build -f linux/packaging/Dockerfile.appimage linux/packaging
+exec docker run --rm -i --init --platform "$platform" -v "$PWD":/src:ro -w /src \
+  -v "$PWD/target/packages":/out -v "$target":/target -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
+  -v clippy-cargo-registry:/usr/local/cargo/registry -e CARGO_HOME=/usr/local/cargo \
+  "$image" sh -es -- "$1" <<'EOF_CONTAINER'
+cargo build --locked --release -p clippy
+version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
+app=/tmp/Clippy.AppDir
+id=io.github.wannabeepolymath.Clippy
+sh linux/packaging/install "$app" licenses/clippy-clipboard/LICENSE
+install -Dm644 /runtime.LICENSE "$app/usr/share/licenses/type2-runtime/LICENSE"
+install -Dm644 /gtk4-layer-shell-1.0.4/LICENSE "$app/usr/share/licenses/gtk4-layer-shell/LICENSE"
+install -m755 linux/packaging/AppRun "$app/"
+ln -s "usr/share/applications/$id.desktop" "$app/$id.desktop"
+ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$app/$id.png"
+ln -s "$id.png" "$app/.DirIcon"
+
+# GTK loads pixbuf modules dynamically. Include their dependencies alongside Clippy's.
+lib=$app/usr/lib
+mkdir -p "$lib"
+cp -a /usr/lib/*-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders "$lib/"
+cp /usr/lib/*-linux-gnu/gdk-pixbuf-2.0/2.10.0/gdk-pixbuf-query-loaders "$app/usr/bin/"
+cd /usr/share
+cp -a icons/Adwaita "$app/usr/share/icons/"
+cp --parents icons/hicolor/index.theme glib-2.0/schemas/gschemas.compiled mime/mime.cache "$app/usr/share/"
+ldd "$app"/usr/bin/* "$lib"/loaders/*.so > /tmp/deps
+if grep 'not found' /tmp/deps; then exit 1; fi
+awk '/=> \// {print $3}' /tmp/deps | sort -u > /tmp/libs
+while read -r path; do
+  case ${path##*/} in
+    libc.so.*|libm.so.*|libmvec.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|\
+    libGL*|libEGL*|libOpenGL*|libvulkan*|libdrm*|libgbm*|libstdc++*|libgcc_s*) continue ;;
+  esac
+  cp -L "$path" "$lib/"
+done < /tmp/libs
+
+/src/linux/packaging/tests/appimage-layout "$app"
+mksquashfs "$app" /tmp/payload -noappend -all-root -comp gzip -processors 3 -no-progress
+out=Clippy-$version-$1.AppImage
+cat /runtime /tmp/payload > "/tmp/$out"
+chmod 755 "/tmp/$out"
+cp "/tmp/$out" /out/
+echo "Created target/packages/$out"
+EOF_CONTAINER

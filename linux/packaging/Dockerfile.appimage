@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1
+FROM scratch AS runtime-amd64
+ADD --checksum=sha256:2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 /runtime
+FROM scratch AS runtime-arm64
+ADD --checksum=sha256:00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-aarch64 /runtime
+FROM runtime-${TARGETARCH} AS runtime
+
+FROM ubuntu:24.04 AS build
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates cargo-1.97 gcc libc6-dev pkg-config libgtk-4-dev libxkbcommon-dev \
+    meson ninja-build libwayland-dev wayland-protocols squashfs-tools \
+    libgtk-4-common gsettings-desktop-schemas adwaita-icon-theme librsvg2-common shared-mime-info
+ENV PATH=/usr/lib/rust-1.97/bin:$PATH
+# Noble lacks gtk4-layer-shell. Build Debian's upstream source against Noble's GTK.
+ADD --checksum=sha256:7fe327dc3740e4b6f5edfd855e23f84b1ac1ec6854b731047b95df7feb46498b \
+    https://deb.debian.org/debian/pool/main/g/gtk4-layer-shell/gtk4-layer-shell_1.0.4.orig.tar.gz /layer.tar.gz
+RUN tar xzf /layer.tar.gz && meson setup /build /gtk4-layer-shell-1.0.4 --prefix=/usr \
+    --buildtype=release -Dintrospection=false -Dvapi=false && meson install -C /build && ldconfig
+ADD --checksum=sha256:aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1 \
+    https://raw.githubusercontent.com/AppImage/type2-runtime/20251108/LICENSE /runtime.LICENSE
+COPY --from=runtime /runtime /runtime
+
+FROM ubuntu:24.04 AS verify
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    binutils desktop-file-utils dbus-daemon libglib2.0-bin fonts-dejavu-core xvfb xauth sway
