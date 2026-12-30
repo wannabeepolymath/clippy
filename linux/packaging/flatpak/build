@@ -26,6 +26,7 @@ cd "$src"
 cargo vendor --locked vendor > .cargo/config.toml
 version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
 cd "$work"
+flatpak-builder --arch="$arch" --sandbox --download-only --disable-rofiles-fuse app "$id.json"
 flatpak-builder --arch="$arch" --sandbox --disable-download --disable-rofiles-fuse \
   --repo=repo app "$id.json"
 actual=$(flatpak build --runtime --readonly --nosocket=x11 --nosocket=wayland app /app/bin/clippy --version)
@@ -35,7 +36,7 @@ sh "$here/verify" app/files "$version" "$actual"
 # with the same cleared environment and stdin protocol as the OCR worker.
 for expected in Lighthouse ''; do
   flatpak build --readonly --nosocket=x11 --nosocket=wayland app sh -ec '
-    pango-view --no-display --background=white --font="Sans 44" --margin=40 \
+    pango-view --no-display --background=white --font="DejaVu Sans 44" --margin=40 \
       --text="$1" --output=/tmp/ocr.png
     cat /tmp/ocr.png
   ' sh "$expected" > ocr.png
