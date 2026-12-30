@@ -195,7 +195,10 @@ impl Storage {
 
     async fn request<T>(&self, make: impl FnOnce(Sender<Result<T>>) -> Command) -> Result<T> {
         let (done, result) = async_channel::bounded(1);
-        self.commands.send(make(done)).await?;
+        self.commands
+            .send(make(done))
+            .await
+            .map_err(|_| "History worker stopped")?;
         result.recv().await?
     }
 
