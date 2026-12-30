@@ -194,6 +194,23 @@ fn main() -> Result<()> {
         Some(repeat)
     );
     history.add(plain("new copy"), Some("Writer"), 1_678_307_203_500)?;
+    let picture = Content {
+        kind: "image/jpeg".into(),
+        data: vec![255, 216, 255, 217],
+    };
+    let caption = Content {
+        kind: "text/html".into(),
+        data: b"<p>Receipt</p>".to_vec(),
+    };
+    let digest = blake3::hash(&picture.data);
+    let new_image = history
+        .add(vec![picture, caption], Some("Viewer"), 1_678_307_204_500)?
+        .unwrap();
+    assert!(history.recognize(new_image, digest.as_bytes(), "Receipt\nTotal")?);
+    assert_eq!(
+        export(&history)?[history.pinned().len()].title,
+        "Receipt\nTotal"
+    );
     history.delete(delete)?;
     drop(history);
     serde_json::to_writer(io::stdout(), &export(&open()?)?)?;

@@ -147,6 +147,11 @@ if restoring {
   expected.remove(at: 5)
   expected.insert(Clip(title: "new copy", application: "Writer", first: bits(700000003.5),
                        last: bits(700000003.5), contents: [text("new copy")]), at: 3)
+  expected.insert(Clip(title: "Receipt\nTotal", application: "Viewer", first: bits(700000004.5),
+                       last: bits(700000004.5), contents: [
+                         Part(type: "public.jpeg", value: [255, 216, 255, 217]),
+                         Part(type: "public.html", value: Array("<p>Receipt</p>".utf8))
+                       ]), at: 3)
   precondition(snapshots[0] != expected && snapshots[0].contains { $0.title == "Delete me" })
   precondition(snapshots[1] == expected)
   try save(snapshots[1], to: folder, restoring: true)
