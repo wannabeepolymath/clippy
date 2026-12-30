@@ -237,3 +237,28 @@ fn checks_the_actual_image_type_and_all_companion_filters() -> Result<()> {
     assert_eq!(h.contents(id)?, parts);
     Ok(())
 }
+
+#[test]
+fn late_recognition_preserves_a_renamed_mixed_copy_and_skips_large_images() -> Result<()> {
+    let mut h = History::in_memory(Settings::default())?;
+    let parts = vec![
+        screenshot(),
+        Content {
+            kind: TEXT.into(),
+            data: b"Caption".to_vec(),
+        },
+    ];
+    let id = h.add(parts, None, 1)?.unwrap();
+    h.edit(id, Some("Trip notes"), None, false)?;
+    assert!(!h.recognize(id, &digest(), "Schedule")?);
+    assert_eq!(h.unpinned()[0].title, "Trip notes");
+    let large = Content {
+        kind: "image/png".into(),
+        data: vec![1; 16 * 1024 * 1024 + 1],
+    };
+    let hash = *blake3::hash(&large.data).as_bytes();
+    let id = h.add(vec![large], None, 2)?.unwrap();
+    assert_eq!(h.png_for_recognition(id)?, None);
+    assert!(!h.recognize(id, &hash, "Large")?);
+    Ok(())
+}
