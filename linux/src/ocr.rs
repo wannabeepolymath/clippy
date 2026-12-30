@@ -71,13 +71,22 @@ fn raster(kind: &str, data: &[u8], max_bytes: usize, max_pixels: i64) -> Option<
 }
 
 fn languages() -> Option<&'static str> {
-    static LANGUAGES: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    LANGUAGES
-        .get_or_init(|| {
-            let installed = run(&mut Command::new(tesseract()), None, Duration::from_secs(2))?;
-            select_languages(&gtk::glib::language_names(), &installed)
-        })
-        .as_deref()
+    static LANGUAGES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    cached_languages(&LANGUAGES, || {
+        let installed = run(&mut Command::new(tesseract()), None, Duration::from_secs(2))?;
+        select_languages(&gtk::glib::language_names(), &installed)
+    })
+}
+
+// A timeout or a missing model may resolve before the next copy.
+fn cached_languages(
+    cache: &std::sync::OnceLock<String>,
+    discover: impl FnOnce() -> Option<String>,
+) -> Option<&str> {
+    if cache.get().is_none() {
+        let _ = cache.set(discover()?);
+    }
+    cache.get().map(String::as_str)
 }
 
 fn select_languages(locales: &[impl AsRef<str>], installed: &str) -> Option<String> {
