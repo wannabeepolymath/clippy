@@ -1,18 +1,23 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
-platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+image_usage=' [image]'
+. linux/packaging/platform
 name=clippy-clipboard
 version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
-format=${1-}
-image=${2-}
-cd target/packages
+cd "$packages"
 case $format in
-  deb) image=${image:-debian:13}; set -- "${name}_$version-1_"*.deb ;;
-  noble) image=${image:-ubuntu:24.04}; set -- "${name}_$version-1~ubuntu24.04.1_"*.deb ;;
-  rpm) image=${image:-fedora:45}; set -- "$name-$version-1."*.rpm ;;
-  arch) image=${image:-archlinux:latest}; platform=linux/amd64; set -- "$name-$version-1-x86_64.pkg.tar.zst" ;;
-  *) echo "Usage: $0 deb|noble|rpm|arch [image]" >&2; exit 2 ;;
+  deb) image=${image:-debian:13}; set -- "${name}_$version-1_$arch.deb" ;;
+  noble) image=${image:-ubuntu:24.04}; set -- "${name}_$version-1~ubuntu24.04.1_$arch.deb" ;;
+  rpm)
+    image=${image:-fedora:45}
+    case $arch in
+      amd64) machine=x86_64 ;;
+      arm64) machine=aarch64 ;;
+      *) machine=$arch ;;
+    esac
+    set -- "$name-$version-1."*".$machine.rpm" ;;
+  arch) image=${image:-archlinux:latest}; set -- "$name-$version-1-x86_64.pkg.tar.zst" ;;
 esac
 [ "$#" = 1 ] && [ -f "$1" ] || { echo "Expected one $format package for $name $version" >&2; exit 1; }
 exec docker run --rm -i --init --platform "$platform" -v "$PWD/$1:/tmp/$1:ro" \

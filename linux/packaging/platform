@@ -1,0 +1,37 @@
+# Shared by build and verify. Explicit targets get their own output directory.
+usage() {
+  echo "Usage: $0 deb|noble|rpm|arch [--platform linux/amd64|linux/arm64]${image_usage-}" >&2
+  exit 2
+}
+
+format=${1-}
+case $format in
+  deb|noble|rpm|arch) shift ;;
+  *) usage ;;
+esac
+
+packages=target/packages
+if [ "${1-}" = --platform ]; then
+  platform=${2-}
+  case $format:$platform in
+    arch:linux/arm64) usage ;;
+    *:linux/amd64|*:linux/arm64) shift 2 ;;
+    *) usage ;;
+  esac
+  packages=$packages/$format/${platform#linux/}
+elif [ "$format" = arch ]; then
+  platform=linux/amd64
+else
+  platform=
+fi
+
+if [ -n "${image_usage-}" ]; then
+  [ "$#" -le 1 ] || usage
+  image=${1-}
+  case $image in -*) usage ;; esac
+else
+  [ "$#" -eq 0 ] || usage
+fi
+
+platform=${platform:-$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')}
+arch=${platform#linux/}
