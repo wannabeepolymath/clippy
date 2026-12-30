@@ -1498,6 +1498,8 @@ fn saved_clip_editor_cancels_or_saves_the_original_pinned_clip() {
         let mut app = s.start(&["--background"]);
         for save in [false, true] {
             s.popup(&app);
+            // Opening without a query highlights the newest unpinned clip.
+            s.key("Home");
             s.key("F2");
             app.event("editor");
             s.focus_target("^Edit Clip$");
