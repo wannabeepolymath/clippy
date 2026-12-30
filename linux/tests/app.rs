@@ -1896,15 +1896,25 @@ type Items = async_channel::Receiver<String>;
 
 fn with_panel(test: impl AsyncFnOnce(&Session, &gio::DBusConnection, &Items)) {
     desktop(|s| {
-        glib::MainContext::new().block_on(async {
+        let context = glib::MainContext::new();
+        let (bus, items, watcher) = context.block_on(async {
             let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).unwrap();
             let (tx, items) = async_channel::unbounded();
             let watcher = watch(&bus, tx, Default::default());
             own(&bus, true).await;
-            test(s, &bus, &items).await;
-            own(&bus, false).await;
-            bus.unregister_object(watcher).unwrap();
+            (bus, items, watcher)
         });
+        // The session bus is shared by all cases. A failed assertion must
+        // not leave this fake watcher registered for the next test.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            context.block_on(test(s, &bus, &items));
+        }));
+        let removed = bus.unregister_object(watcher);
+        context.block_on(own(&bus, false));
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        removed.unwrap();
     });
 }
 
@@ -2369,7 +2379,7 @@ fn automatic_reset_preserves_edits_after_preferences() {
 #[test]
 fn pause_survives_failed_trim() {
     with_panel(async |s, bus, items| {
-        let app = s.start(&["--background"]);
+        let mut app = s.start(&["--background"]);
         let name = registered(items).await;
         for text in ["older", "newer"] {
             s.copy(text);
@@ -2393,11 +2403,15 @@ sqlite3.connect(sys.argv[1]).execute("CREATE TRIGGER fail BEFORE DELETE ON items
         assert!(config.history.ignore_events && config.history.size == 1);
         s.copy("private");
         thread::sleep(Duration::from_millis(200));
-        assert_eq!(s.titles().len(), 2);
         assert!(paused(bus, &name).await);
         assert!(fs::read_to_string(s.root.join("stderr"))
             .unwrap()
             .contains("could not update clipboard history settings"));
+        // Opening another History checkpoints the WAL. Inspect after the
+        // resident has drained pending copies and completed its checkpoint.
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        assert_eq!(s.titles(), ["newer", "older"]);
     });
 }
 
