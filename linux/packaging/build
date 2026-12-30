@@ -1,20 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/../.."
-platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
-case ${1-} in
-  deb|noble|rpm) ;;
-  arch) platform=linux/amd64 ;;
-  *) echo "Usage: $0 deb|noble|rpm|arch" >&2; exit 2 ;;
-esac
-image=clippy-pkg-$1
+image_usage=
+. linux/packaging/platform
+image=clippy-pkg-$format-$arch
 target=$image-$(printf %s "$PWD" | cksum | cut -d' ' -f1)
-mkdir -p target/packages
-docker build --platform "$platform" --target "$1" -t "$image" linux/packaging
+mkdir -p "$packages"
+docker build --platform "$platform" --target "$format" -t "$image" linux/packaging
 exec docker run --rm -i --init --platform "$platform" -v "$PWD":/src:ro -w /src \
-  -v "$PWD/target/packages":/out -v "$target":/target -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
-  -v clippy-cargo-registry:/usr/local/cargo/registry -e CARGO_HOME=/usr/local/cargo \
-  "$image" sh -es -- "$1" <<'EOF'
+  -v "$PWD/$packages":/out -v "$target":/target -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
+  -v "clippy-cargo-registry-$arch":/usr/local/cargo/registry -e CARGO_HOME=/usr/local/cargo \
+  "$image" sh -es -- "$format" <<'EOF'
 if [ "$1" = arch ]; then
   chown builder /target
   cp linux/packaging/PKGBUILD /home/builder/

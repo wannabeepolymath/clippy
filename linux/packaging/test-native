@@ -1,0 +1,90 @@
+#!/bin/sh
+# Exercise the real packaging entry points with disposable packages and a fake Docker CLI.
+set -eu
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/linux/packaging" "$tmp/target/packages"
+cp linux/packaging/build linux/packaging/verify linux/packaging/platform "$tmp/linux/packaging/"
+cd "$tmp"
+echo 'version = "1.2.3"' >linux/Cargo.toml
+cat > docker <<'MOCK'
+#!/bin/sh
+echo "$*" >>"$LOG"
+if [ "$1" = version ]; then echo linux/arm64; fi
+if [ "$1" = run ]; then sh -n; fi
+MOCK
+chmod +x docker
+export LOG="$PWD/calls" PATH="$PWD/linux/packaging:$PWD:$PATH"
+
+reject() {
+  : >calls
+  status=0
+  "$@" 2>error || status=$?
+  [ "$status" = 2 ] && [ ! -s calls ] || { echo "Expected usage error before Docker: $*"; exit 1; }
+}
+
+for script in build verify; do
+  reject "$script" other
+  reject "$script" deb --platform
+  reject "$script" deb --platform linux/386
+  reject "$script" deb --platform darwin/arm64
+  reject "$script" arch --platform linux/arm64
+  reject "$script" rpm --unknown
+done
+reject build noble extra
+reject verify noble ubuntu:24.04 extra
+
+check() {
+  grep -F -- "$1" calls >/dev/null || { cat calls; echo "Missing $1"; exit 1; }
+}
+
+out=target/packages
+touch "$out/clippy-clipboard_1.2.3-1_arm64.deb" "$out/clippy-clipboard_1.2.3-1_amd64.deb"
+build deb
+verify deb ubuntu:26.04
+check "$out:/out"
+check 'clippy-clipboard_1.2.3-1_arm64.deb:ro ubuntu:26.04'
+build arch
+touch "$out/clippy-clipboard-1.2.3-1-x86_64.pkg.tar.zst"
+verify arch
+check 'build --platform linux/amd64 --target arch'
+check 'x86_64.pkg.tar.zst:ro archlinux:latest'
+
+for arch in amd64 arm64; do
+  case $arch in
+    amd64) machine=x86_64 ;;
+    arm64) machine=aarch64 ;;
+  esac
+  for format in deb noble rpm arch; do
+    case $format in
+      deb) file="clippy-clipboard_1.2.3-1_$arch.deb"; image=debian:13 ;;
+      noble) file="clippy-clipboard_1.2.3-1~ubuntu24.04.1_$arch.deb"; image=ubuntu:24.04 ;;
+      rpm) file="clippy-clipboard-1.2.3-1.fc45.$machine.rpm"; image=fedora:45 ;;
+      arch) [ "$arch" = amd64 ] || continue
+        file=clippy-clipboard-1.2.3-1-x86_64.pkg.tar.zst; image=archlinux:latest ;;
+    esac
+    : >calls
+    build "$format" --platform "linux/$arch"
+    dir="$out/$format/$arch"
+    check "build --platform linux/$arch --target $format -t clippy-pkg-$format-$arch"
+    check "run --rm -i --init --platform linux/$arch"
+    check "$dir:/out -v clippy-pkg-$format-$arch-"
+    check "clippy-cargo-registry-$arch:/usr/local/cargo/registry"
+    if grep -q '^version ' calls; then exit 1; fi
+    : >calls
+    touch "$dir/$file"
+    verify "$format" --platform "linux/$arch"
+    check "run --rm -i --init --platform linux/$arch"
+    check "$dir/$file:/tmp/$file:ro $image"
+    if grep -q '^version ' calls; then exit 1; fi
+  done
+done
+
+# Only a foreign RPM remains in the target directory.
+dir="$out/rpm/arm64"
+mv "$dir/clippy-clipboard-1.2.3-1.fc45.aarch64.rpm" "$dir/clippy-clipboard-1.2.3-1.fc45.x86_64.rpm"
+: >calls
+if verify rpm --platform linux/arm64 2>error; then exit 1; fi
+grep -q 'Expected one rpm package' error
+test ! -s calls

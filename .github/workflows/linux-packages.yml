@@ -1,0 +1,48 @@
+name: Linux package candidates
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, noble, rpm, arch]
+        arch: [amd64, arm64]
+        exclude:
+          - format: arch
+            arch: arm64
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      FORMAT: ${{ matrix.format }}
+      PLATFORM: linux/${{ matrix.arch }}
+      PACKAGES: target/packages/${{ matrix.format }}/${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: linux/packaging/test-native
+      - run: linux/packaging/build "$FORMAT" --platform "$PLATFORM"
+      - name: Test installation, launch and removal
+        run: |
+          linux/packaging/verify "$FORMAT" --platform "$PLATFORM"
+          if [ "$FORMAT" = deb ]; then
+            linux/packaging/verify deb --platform "$PLATFORM" ubuntu:26.04
+            linux/packaging/verify deb --platform "$PLATFORM" ubuntu:26.10
+          fi
+      - name: Checksum the verified package
+        run: |
+          cd "$PACKAGES"
+          set -- *
+          test "$#" = 1
+          test -f "$1"
+          sha256sum "$1" > "$1.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clippy-${{ matrix.format }}-${{ matrix.arch }}
+          path: ${{ env.PACKAGES }}/*
+          if-no-files-found: error
