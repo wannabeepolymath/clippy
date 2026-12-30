@@ -67,7 +67,17 @@ impl App {
             let Ok(Some(text)) = app.history.recognized_text(id).await else {
                 return;
             };
-            if app.generation.load(Ordering::SeqCst) == ticket
+            // A delete can complete after the worker has returned the text
+            // but before GTK receives it. Never recreate that clip via echo.
+            let still_present = {
+                let rows = app.history.borrow();
+                rows.pinned()
+                    .iter()
+                    .chain(rows.unpinned())
+                    .any(|item| item.id == id && item.has_recognized_text)
+            };
+            if still_present
+                && app.generation.load(Ordering::SeqCst) == ticket
                 && app.clipboard.changes.current() == change
                 && app.popup.is_visible()
                 && app
