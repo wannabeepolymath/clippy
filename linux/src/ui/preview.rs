@@ -85,7 +85,7 @@ impl Pane {
         self.shown().is_some() && position == Some(gtk::PositionType::Bottom)
     }
 
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }

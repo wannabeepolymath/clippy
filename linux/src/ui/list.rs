@@ -67,6 +67,7 @@ impl Section {
                     .ellipsize(pango::EllipsizeMode::End)
                     .build();
                 line.append(&title);
+                line.append(&clip_menu(&ui, item, pinned));
                 let motion = gtk::EventControllerMotion::new();
                 // React to real pointer movement, not rows scrolling under the cursor.
                 motion.connect_motion(glib::clone!(
@@ -111,7 +112,15 @@ impl Section {
                 let data = data(item);
                 let row = data.borrow::<Row>();
                 let line = line(item);
-                // Keep the label and motion controller across binds.
+                let menu = line
+                    .last_child()
+                    .and_downcast::<gtk::MenuButton>()
+                    .expect("clip actions");
+                if let Some(popover) = menu.popover() {
+                    popover.popdown();
+                    menu.set_popover(gtk::Popover::NONE);
+                }
+                // Keep the label, menu button and motion controller across binds.
                 if pinned {
                     line.remove(&line.first_child().expect("pin"));
                 }
@@ -127,8 +136,8 @@ impl Section {
                     }
                     line.remove(&icon);
                 }
-                if let Some(child) = line.first_child().and_then(|title| title.next_sibling()) {
-                    line.remove(&child);
+                if let Some(hint) = menu.prev_sibling().filter(|w| w.has_css_class("hint")) {
+                    line.remove(&hint);
                 }
             }
         ));
@@ -193,7 +202,7 @@ impl Section {
         if let Some(key) = key {
             let hint = gtk::Label::new(Some(&format!("Alt+{key}")));
             hint.add_css_class("hint");
-            line.append(&hint);
+            line.insert_child_after(&hint, Some(&title));
         }
     }
 
@@ -304,6 +313,71 @@ fn data(item: &gtk::ListItem) -> glib::BoxedAnyObject {
 
 fn line(item: &gtk::ListItem) -> gtk::Box {
     item.child().and_downcast().expect("row container")
+}
+
+fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuButton {
+    let menu = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Clip actions")
+        .has_frame(false)
+        .focus_on_click(false)
+        .valign(gtk::Align::Center)
+        .build();
+    menu.update_property(&[Property::Label("Clip actions")]);
+    // Only materialize actions for an open menu. The highlight can move
+    // independently, and GTK can recycle this ListItem during a refresh.
+    menu.set_create_popup_func(glib::clone!(
+        #[weak]
+        ui,
+        #[weak]
+        item,
+        move |menu| {
+            let Some(data) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                return;
+            };
+            let id = data.borrow::<Row>().id;
+            // A delayed preview can cover the list on narrow screens.
+            ui.preview.cancel();
+            let actions = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let popover = gtk::Popover::builder().child(&actions).build();
+            let pin = if pinned { "Unpin" } else { "Pin" };
+            for (label, action) in [(pin, Action::TogglePin(id)), ("Delete", Action::Delete(id))] {
+                let button = gtk::Button::with_label(label);
+                button.add_css_class("flat");
+                button.connect_clicked(glib::clone!(
+                    #[weak]
+                    ui,
+                    #[weak]
+                    item,
+                    #[weak]
+                    menu,
+                    move |button| {
+                        let section = if pinned { &ui.pins } else { &ui.history };
+                        if !button.is_mapped()
+                            || !button.is_sensitive()
+                            || !menu.is_active()
+                            || section.id(item.position()) != Some(id)
+                        {
+                            return;
+                        }
+                        menu.popdown();
+                        (ui.emit)(action.clone());
+                    }
+                ));
+                actions.append(&button);
+            }
+            popover.connect_closed(glib::clone!(
+                #[weak]
+                ui,
+                move |_| {
+                    ui.search.grab_focus();
+                    ui.schedule_preview();
+                }
+            ));
+            menu.set_popover(Some(&popover));
+        }
+    ));
+    menu
 }
 
 fn highlights(row: &Row) -> Option<pango::AttrList> {
