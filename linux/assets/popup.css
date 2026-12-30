@@ -36,6 +36,13 @@ window.clippy-popup {
   padding: 0 11px;
 }
 
+.clippy-popup row menubutton > button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: inherit;
+}
+
 .clippy-popup row:selected,
 .clippy-popup button.current {
   background: @theme_selected_bg_color;

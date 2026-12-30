@@ -444,6 +444,93 @@ fn descendant<T: IsA<gtk::Widget>>(widget: &impl IsA<gtk::Widget>) -> Option<T> 
     None
 }
 
+fn click(widget: &impl IsA<gtk::Widget>, parent: &impl IsA<gtk::Widget>, x: i32, y: i32) {
+    let bounds = widget.compute_bounds(parent).unwrap();
+    run(&format!(
+        "xdotool mousemove {} {} click 1",
+        x + (bounds.x() + bounds.width() / 2.) as i32,
+        y + (bounds.y() + bounds.height() / 2.) as i32
+    ));
+}
+
+fn open_actions(ui: &Inner, section: &Section) -> (gtk::Button, gtk::Button) {
+    settle();
+    let menu = descendant::<gtk::MenuButton>(&section.scroll).unwrap();
+    assert!(gtk::test_accessible_has_property(
+        &menu,
+        gtk::AccessibleProperty::Label
+    ));
+    click(&menu, &ui.window, 0, 0);
+    let popover = menu.popover().unwrap();
+    assert!(popover.is_mapped());
+    let actions = popover.child().unwrap();
+    let pin = actions.first_child().and_downcast::<gtk::Button>().unwrap();
+    let delete = actions.last_child().and_downcast::<gtk::Button>().unwrap();
+    assert_eq!(delete.label().as_deref(), Some("Delete"));
+    (pin, delete)
+}
+
+#[gtk::test]
+#[ignore = "linux/dev/widget-tests"]
+fn clip_menu_uses_the_opened_row_even_when_the_highlight_moves() {
+    check(|popup, log| {
+        let ui = &popup.0;
+        popup.set_rows(vec![], vec![row(73), row(42)]);
+        let (pin, _) = open_actions(ui, &ui.history);
+        assert_eq!(pin.label().as_deref(), Some("Pin"));
+        pin.emit_clicked();
+        assert_eq!(log.take(), [Action::TogglePin(73)]);
+
+        // A pin need not have an assigned shortcut.
+        popup.set_rows(vec![row(73)], vec![row(42)]);
+        let (unpin, _) = open_actions(ui, &ui.pins);
+        assert_eq!(unpin.label().as_deref(), Some("Unpin"));
+        unpin.emit_clicked();
+        assert_eq!(log.take(), [Action::TogglePin(73)]);
+
+        popup.set_rows(vec![], vec![row(42), row(73)]);
+        let (_, delete) = open_actions(ui, &ui.history);
+        ui.highlight(1, false);
+        let pane = delete.native().and_downcast::<gtk::Popover>().unwrap();
+        let surface = pane.surface().and_downcast::<gdk::Popup>().unwrap();
+        click(&delete, &pane, surface.position_x(), surface.position_y());
+        assert_eq!(log.take(), [Action::Delete(42)]);
+        keys("x");
+        assert_eq!(log.take(), [Action::Query("x".into())]);
+        let title = descendant::<gtk::Label>(&ui.history.scroll).unwrap();
+        click(&title, &ui.window, 0, 0);
+        assert_eq!(log.take(), [selected(42)]);
+    });
+}
+
+#[gtk::test]
+#[ignore = "linux/dev/widget-tests"]
+fn clip_menu_drops_disabled_and_recycled_actions() {
+    check(|popup, log| {
+        let ui = &popup.0;
+        popup.set_rows(vec![], vec![row(91)]);
+        let (pin, delete) = open_actions(ui, &ui.history);
+        delete.set_sensitive(false);
+        delete.emit_clicked();
+        delete.set_sensitive(true);
+        assert!(log.borrow().is_empty());
+
+        popup.set_rows(vec![], vec![row(92)]);
+        let (_, current) = open_actions(ui, &ui.history);
+        assert!(!delete.is_mapped());
+        delete.emit_clicked();
+        pin.emit_clicked();
+        current.emit_clicked();
+        assert_eq!(log.take(), [Action::Delete(92)]);
+
+        let (_, removed) = open_actions(ui, &ui.history);
+        popup.set_rows(vec![], vec![]);
+        settle();
+        removed.emit_clicked();
+        assert!(log.borrow().is_empty());
+    });
+}
+
 #[gtk::test]
 #[ignore = "linux/dev/widget-tests"]
 fn preview_follows_selection_and_drops_stale_replies() {
