@@ -108,6 +108,29 @@ impl Settings {
             .collect()
     }
 
+    fn ignores_app(&self, app: Option<&str>) -> bool {
+        let listed = app.is_some_and(|app| self.ignored_apps.iter().any(|s| s == app));
+        listed != self.ignore_all_apps_except_listed
+    }
+
+    // Recognition is a delayed result, never the next clipboard event.
+    pub(crate) fn accepts_recognition(
+        &self,
+        app: Option<&str>,
+        text: &str,
+        patterns: &[IgnoreRule],
+    ) -> bool {
+        if self.ignore_events || self.ignores_app(app) || text.len() > MAX_TITLE_BYTES {
+            return false;
+        }
+        let plain = text.trim_end_matches('\0');
+        [TEXT, "image/png"]
+            .iter()
+            .all(|kind| matches(&self.enabled_kinds, kind) && !self.ignores_kind(kind))
+            && nonblank(plain)
+            && !patterns.iter().any(|p| p.ignored(plain))
+    }
+
     pub(crate) fn accept(
         &mut self,
         contents: &mut Vec<Content>,
@@ -122,8 +145,7 @@ impl Settings {
             return false;
         }
 
-        let listed = app.is_some_and(|app| self.ignored_apps.iter().any(|s| s == app));
-        if listed != self.ignore_all_apps_except_listed {
+        if self.ignores_app(app) {
             return false;
         }
 

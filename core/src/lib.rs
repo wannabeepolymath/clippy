@@ -214,6 +214,48 @@ impl History {
         storage::contents(&self.db, id)
     }
 
+    /// Return the original multiline text, independently of any title edits.
+    pub fn recognized_text(&self, id: i64) -> Result<Option<String>> {
+        storage::recognized_text(&self.db, id)
+    }
+
+    /// Attach text once to the original untitled PNG. Stale or filtered results
+    /// return false without changing the history or consuming a one-copy pause.
+    pub fn recognize(&mut self, id: i64, digest: &[u8; 32], text: &str) -> Result<bool> {
+        let Some(item) = self
+            .pinned
+            .iter_mut()
+            .chain(&mut self.unpinned)
+            .find(|i| i.id == id)
+        else {
+            return Ok(false);
+        };
+        if !self.settings.accepts_recognition(
+            item.application.as_deref(),
+            text,
+            &self.ignore_patterns,
+        ) {
+            return Ok(false);
+        }
+        // Check the stored BLAKE3 digest and title in the write itself, without
+        // reading the image a second time or adding a clipboard representation.
+        let inserted = self.db.execute(
+            "INSERT INTO ocr(item_id, text)
+             SELECT i.id, ?3 FROM items i JOIN contents c ON c.item_id=i.id
+             WHERE i.id=?1 AND i.title='' AND c.kind='image/png' AND c.digest=?2
+             AND (SELECT count(*) FROM contents WHERE item_id=i.id)=1
+             ON CONFLICT(item_id) DO NOTHING",
+            params![id, digest, text],
+        )?;
+        if inserted > 0 {
+            item.title = content::display_title(
+                &content::shortened(text),
+                self.settings.show_special_symbols,
+            );
+        }
+        Ok(inserted > 0)
+    }
+
     /// Edit a clip in place. Omitted fields keep their values, including the title
     /// when only the text changes. Changing text requires a single UTF-8 plain text
     /// body, no images or files, and permission to discard any additional formats
@@ -236,9 +278,14 @@ impl History {
             Some(text) => storage::edit_text(&tx, item, text, allow_flatten)?,
             None => false,
         };
-        let title = title.map(content::shortened);
+        let mut title = title.map(content::shortened);
         if let Some(raw) = &title {
             tx.execute("UPDATE items SET title=?1 WHERE id=?2", params![raw, id])?;
+            if raw.is_empty() {
+                if let Some(text) = storage::recognized_text(&tx, id)? {
+                    title = Some(content::shortened(&text));
+                }
+            }
         }
         tx.commit()?;
         if text_changed {
