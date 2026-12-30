@@ -788,6 +788,59 @@ fn toggle_returns_to_confirmation() {
 }
 
 #[test]
+fn popup_and_search_stay_live_during_an_incoming_write() {
+    desktop(|s| {
+        let mut app = s.start(&["--background"]);
+        s.copy("existing note");
+        app.event("committed");
+        s.popup(&app);
+        s.invoke(&["toggle"]);
+        app.event("closed");
+
+        // Force a spill to the WAL, then keep the transaction open long enough
+        // to drive GTK. The ordering of events, not a latency threshold, matters.
+        let slow = r#"import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("""
+CREATE TABLE delay(data BLOB);
+CREATE TRIGGER slow BEFORE INSERT ON items BEGIN
+    INSERT INTO delay VALUES (zeroblob(4194304));
+    SELECT (WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4000000)
+            SELECT sum(i) FROM n);
+END;
+""")"#;
+        run("python3", &["-c", slow, s.database().to_str().unwrap()]);
+        let wal = s.database().with_extension("sqlite-wal");
+        let len = || fs::metadata(&wal).map_or(0, |m| m.len());
+        let before = len();
+        s.copy("incoming note");
+        let deadline = Instant::now() + TIMEOUT;
+        while len() <= before {
+            assert!(Instant::now() < deadline, "writer did not start");
+            thread::sleep(Duration::from_millis(2));
+        }
+        s.invoke(&["toggle"]);
+        let before_commit = |event: &str| loop {
+            let line = app.events.recv_timeout(TIMEOUT).unwrap();
+            let name = line.split_once(' ').unwrap().1;
+            assert_ne!(name, "committed", "GTK stalled before {event}");
+            if name == event {
+                break;
+            }
+        };
+        before_commit("paint");
+        s.focus();
+        s.type_text("x");
+        before_commit("query");
+        before_commit("rows");
+        app.event("committed");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        assert_eq!(s.titles(), ["incoming note", "existing note"]);
+    });
+}
+
+#[test]
 fn busy_main_loop_bounds_pending_copies() {
     desktop(|s| {
         // Fill the timing pipe after paint so the first commit stalls GTK
