@@ -3,9 +3,12 @@ set -eu
 cd "$1"
 id=io.github.wannabeepolymath.Clippy
 files="bin/clippy share/licenses/clippy-clipboard/LICENSE
-bin/tesseract share/tessdata/eng.traineddata
+bin/tesseract
 share/licenses/leptonica/LICENSE share/licenses/tesseract/LICENSE share/licenses/tessdata_fast/LICENSE
 share/applications/$id.desktop share/metainfo/$id.metainfo.xml"
+for lang in eng hin fra deu spa; do
+  files="$files share/tessdata/$lang.traineddata"
+done
 for size in 32 64 128 256 512; do
   files="$files share/icons/hicolor/${size}x${size}/apps/$id.png"
 done

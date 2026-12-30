@@ -12,7 +12,11 @@ fixture() {
 fixture bin/clippy executable
 fixture bin/tesseract executable
 chmod +x "$root/bin/tesseract"
-fixture share/tessdata/eng.traineddata model
+models=
+for lang in eng hin fra deu spa; do
+  fixture "share/tessdata/$lang.traineddata" model
+  models="$models share/tessdata/$lang.traineddata"
+done
 for name in leptonica tesseract tessdata_fast; do
   fixture "share/licenses/$name/LICENSE" license
 done
@@ -31,7 +35,7 @@ reject() {
   grep -Fq "$3" "$root/error"
 }
 sh verify "$root" 0.1.0 'Clippy 0.1.0'
-for file in bin/tesseract share/tessdata/eng.traineddata \
+for file in bin/tesseract $models \
   share/licenses/leptonica/LICENSE share/licenses/tesseract/LICENSE share/licenses/tessdata_fast/LICENSE; do
   mv "$root/$file" "$root/removed"
   reject 0.1.0 'Clippy 0.1.0' "$file"
