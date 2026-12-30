@@ -186,7 +186,7 @@ pub unsafe extern "C" fn bench_list(h: *const History, out: *mut Rows) -> i32 {
                 id: item.id,
                 first: item.first_copied_at,
                 last: item.last_copied_at,
-                copies: item.number_of_copies.into(),
+                copies: item.number_of_copies,
                 title: field(Some(&item.title))?,
                 app: field(item.application.as_deref())?,
                 pin: field(item.pin.as_deref())?,

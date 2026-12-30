@@ -31,7 +31,7 @@ pub struct Preview {
     /// Unix time in milliseconds, as in `clippy_core::Item`.
     pub first_copied_at: i64,
     pub last_copied_at: i64,
-    pub number_of_copies: u32,
+    pub number_of_copies: i64,
 }
 
 #[derive(Clone, Debug)]
