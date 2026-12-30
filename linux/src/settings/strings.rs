@@ -4,6 +4,8 @@ pub const TITLE: &str = "Clippy Preferences";
 pub const PAGES: [&str; 3] = ["General", "History", "Privacy"];
 pub const BEHAVIOR: &str = "Behavior";
 pub const LOGIN: &str = "Launch at login";
+pub const LOGIN_FLATPAK: &str = "Add this command in your desktop’s startup settings";
+pub const LOGIN_UNAVAILABLE: &str = "Reopen Clippy from a permanent location to enable startup.";
 pub const SEARCH: &str = "Search mode";
 pub const MODES: [(SearchMode, &str); 4] = [
     (SearchMode::Exact, "Exact"),
