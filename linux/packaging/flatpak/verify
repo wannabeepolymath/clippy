@@ -1,0 +1,16 @@
+# Check the staged Flatpak against the version printed inside its runtime.
+set -eu
+cd "$1"
+id=io.github.wannabeepolymath.Clippy
+files="bin/clippy share/licenses/clippy-clipboard/LICENSE
+share/applications/$id.desktop share/metainfo/$id.metainfo.xml"
+for size in 32 64 128 256 512; do
+  files="$files share/icons/hicolor/${size}x${size}/apps/$id.png"
+done
+for file in $files; do
+  [ -s "$file" ] || { echo "Missing or empty: $file" >&2; exit 1; }
+done
+[ -n "$2" ] && [ "$3" = "Clippy $2" ] || {
+  echo "Expected Clippy $2, got $3" >&2
+  exit 1
+}

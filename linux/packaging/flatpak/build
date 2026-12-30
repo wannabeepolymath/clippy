@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../../.."
+here=$PWD/linux/packaging/flatpak
+id=io.github.wannabeepolymath.Clippy
+arch=$(flatpak --default-arch)
+case $arch in
+  x86_64|aarch64) ;;
+  *) echo "Unsupported Flatpak architecture: $arch" >&2; exit 2 ;;
+esac
+
+out=$PWD/target/packages
+mkdir -p "$out"
+work=$(mktemp -d "$out/.flatpak.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+src=$work/source
+mkdir -p "$src/core" "$src/linux/packaging" "$src/.cargo"
+cp Cargo.toml Cargo.lock LICENSE "$src/"
+cp -R core/Cargo.toml core/src "$src/core/"
+cp -R linux/Cargo.toml linux/src linux/assets "$src/linux/"
+cp linux/packaging/install "$src/linux/packaging/"
+cp "$here/$id.json" "$work/"
+
+# Let Cargo write relative paths that still resolve inside the builder sandbox.
+cd "$src"
+cargo vendor --locked vendor > .cargo/config.toml
+version=$(awk -F '"' '/^version =/ {print $2; exit}' linux/Cargo.toml)
+cd "$work"
+flatpak-builder --arch="$arch" --sandbox --disable-download --disable-rofiles-fuse \
+  --repo=repo app "$id.json"
+actual=$(flatpak build --runtime --readonly --nosocket=x11 --nosocket=wayland app /app/bin/clippy --version)
+sh "$here/verify" app/files "$version" "$actual"
+bundle=clippy-clipboard-$version-$arch.flatpak
+flatpak build-bundle --arch="$arch" repo "$bundle" "$id" stable
+test -s "$bundle"
+mv "$bundle" "$out/"
+echo "$out/$bundle"

@@ -1,0 +1,36 @@
+{
+  "id": "io.github.wannabeepolymath.Clippy",
+  "branch": "stable",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "50",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "clippy",
+  "finish-args": [
+    "--socket=wayland",
+    "--socket=x11",
+    "--talk-name=org.kde.StatusNotifierWatcher"
+  ],
+  "modules": [
+    {
+      "name": "clippy",
+      "buildsystem": "simple",
+      "build-options": {
+        "prepend-path": "/usr/lib/sdk/rust-stable/bin",
+        "env": {
+          "CARGO_HOME": "/run/build/clippy/cargo",
+          "CARGO_TARGET_DIR": "/run/build/clippy/target",
+          "CARGO_BUILD_JOBS": "3"
+        }
+      },
+      "build-commands": [
+        "cargo build --frozen --release -p clippy --no-default-features",
+        "sh linux/packaging/install stage licenses/clippy-clipboard/LICENSE",
+        "cp -a stage/usr/. /app/"
+      ],
+      "sources": [
+        { "type": "dir", "path": "source" }
+      ]
+    }
+  ]
+}
