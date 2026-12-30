@@ -29,7 +29,7 @@ Run `linux/packaging/flatpak/test` for fixture checks without Flatpak or Cargo.
   Global shortcuts and automatic paste depend on desktop protocols and
   portal support or consent. For a manual shortcut, bind
   `flatpak run io.github.wannabeepolymath.Clippy toggle`.
-- **Launch at login** writes only to sandbox settings. To start hidden, add
+- **Launch at login** shows manual startup instructions. To start hidden, add
   `flatpak run io.github.wannabeepolymath.Clippy --background` in the desktop’s
   startup settings. The popup uses a regular window without GTK layer-shell.
 - History and preferences are separate under
