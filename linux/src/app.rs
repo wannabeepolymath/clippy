@@ -1151,8 +1151,15 @@ mod delayed_copy {
     fn pin_edits_follow_ids_and_survive_reopening() {
         let app = start();
         let add = |change, text: &str| {
-            app.record(external(change, text)).unwrap();
-            app.history.borrow().unpinned()[0].id
+            // Copies can share a millisecond. Identify the fixture by its unique title.
+            app.record_at(external(change, text), 1).unwrap();
+            app.history
+                .borrow()
+                .unpinned()
+                .iter()
+                .find(|item| item.title == text)
+                .unwrap()
+                .id
         };
         let first = add(1, "note one");
         let middle = add(2, "other");
