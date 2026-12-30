@@ -103,7 +103,7 @@ def wait(fn, seconds=6):
 
 def find(label, button=False, obj=None):
     obj = obj or Atspi.get_desktop(0)
-    if obj.get_name() == label and (not button or obj.get_role_name() in ("button", "check box")):
+    if obj.get_name() == label and (not button or obj.get_role_name() in ("button", "push button", "check box")):
         return obj
     if obj.get_name() not in ("gnome-shell", "plasmashell", "soffice"):
         for i in range(obj.get_child_count()):
@@ -310,14 +310,23 @@ keys(1)
 shot("tray")
 
 if sway:
-    for text in (clip, "citrus", control):
+    wait(lambda: not find("Show tray icon"))
+    for text in (clip, "apricot", "mint", control):
         copy(text)
+    # Attaching a new virtual keyboard takes focus from a regular window on
+    # Noble's Sway. Attach once before opening and keep it through Return.
+    keyboard = start("wtype", "-s", "3500", "a", "-s", "1200", "z", "-s", "1200",
+                     "-k", "Escape", "-s", "1200", "am", "-s", "1200", "-k", "Return")
+    sleep(.25)
     launch()
     shot("popup")
     def choose():
-        assert focus()
-        keys(28)
-        return not find(search) and selected()
+        wait(lambda: find(clip) and find(control))
+        wait(lambda: find(clip) and find("apricot") and not find(control))
+        wait(lambda: find("No matching clips"))
+        wait(lambda: find(control) and find("mint") and find("apricot"))
+        wait(lambda: find(clip) and not find("apricot") and not find("mint"))
+        return keyboard.wait(timeout=6) == 0 and wait(lambda: not find(search) and selected())
     test("focus/search/choose", choose)
     run("clippy", "quit")
     sys.exit()

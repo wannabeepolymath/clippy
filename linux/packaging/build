@@ -43,6 +43,10 @@ cd /tmp
 mkdir debian pkg/DEBIAN
 touch debian/control
 deps=$(dpkg-shlibdeps -O pkg/usr/bin/clippy)
+if [ "$1" = noble ]; then
+  # GTK 4.14 needs the external pixbuf SVG loader even on minimal desktops.
+  deps="$deps, adwaita-icon-theme, librsvg2-common"
+fi
 cat >pkg/DEBIAN/control <<CONTROL
 Package: clippy-clipboard
 Version: $version-$revision
