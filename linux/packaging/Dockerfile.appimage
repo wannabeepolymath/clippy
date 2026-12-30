@@ -16,8 +16,10 @@ ENV PATH=/usr/lib/rust-1.97/bin:$PATH
 # Noble lacks gtk4-layer-shell. Build Debian's upstream source against Noble's GTK.
 ADD --checksum=sha256:7fe327dc3740e4b6f5edfd855e23f84b1ac1ec6854b731047b95df7feb46498b \
     https://deb.debian.org/debian/pool/main/g/gtk4-layer-shell/gtk4-layer-shell_1.0.4.orig.tar.gz /layer.tar.gz
-RUN tar xzf /layer.tar.gz && meson setup /build /gtk4-layer-shell-1.0.4 --prefix=/usr \
-    --buildtype=release -Dintrospection=false -Dvapi=false && meson install -C /build && ldconfig
+# Without dpkg-architecture, Meson defaults to lib64 on x86_64, outside Ubuntu's pkg-config path.
+RUN tar xzf /layer.tar.gz && meson setup /build /gtk4-layer-shell-1.0.4 --prefix=/usr --libdir=lib \
+    --buildtype=release -Dintrospection=false -Dvapi=false && meson install -C /build && ldconfig \
+    && pkg-config --libs --cflags 'gtk4-layer-shell-0 >= 1'
 ADD --checksum=sha256:aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1 \
     https://raw.githubusercontent.com/AppImage/type2-runtime/20251108/LICENSE /runtime.LICENSE
 COPY --from=runtime /runtime /runtime
