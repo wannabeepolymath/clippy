@@ -17,6 +17,7 @@ pub(super) struct Section {
     store: super::model::Rows,
     selection: gtk::SingleSelection,
     factory: gtk::SignalListItemFactory,
+    pending_menus: RefCell<HashMap<i64, glib::WeakRef<gtk::ListItem>>>,
     thumbnails: RefCell<HashMap<i64, Thumbnail>>,
 }
 
@@ -43,6 +44,7 @@ impl Section {
             store,
             selection,
             factory,
+            pending_menus: RefCell::default(),
             thumbnails: RefCell::default(),
         }
     }
@@ -67,7 +69,6 @@ impl Section {
                     .ellipsize(pango::EllipsizeMode::End)
                     .build();
                 line.append(&title);
-                line.append(&clip_menu(&ui, item, pinned));
                 let motion = gtk::EventControllerMotion::new();
                 // React to real pointer movement, not rows scrolling under the cursor.
                 motion.connect_motion(glib::clone!(
@@ -99,6 +100,17 @@ impl Section {
                     .expect("ListView item");
                 let section = if pinned { &ui.pins } else { &ui.history };
                 section.bind(item, pinned);
+                // GTK preloads about 200 items. Prepare the first page immediately,
+                // then use allocated bounds as the user scrolls through taller rows.
+                if item.position() <= (section.scroll.max_content_height() / HEIGHT) as u32 {
+                    ensure_menu(&ui, item, pinned);
+                } else {
+                    let id = data(item).borrow::<Row>().id;
+                    section
+                        .pending_menus
+                        .borrow_mut()
+                        .insert(id, item.downgrade());
+                }
             }
         ));
         self.factory.connect_unbind(glib::clone!(
@@ -112,15 +124,16 @@ impl Section {
                 let data = data(item);
                 let row = data.borrow::<Row>();
                 let line = line(item);
-                let menu = line
-                    .last_child()
-                    .and_downcast::<gtk::MenuButton>()
-                    .expect("clip actions");
-                if let Some(popover) = menu.popover() {
-                    popover.popdown();
-                    menu.set_popover(gtk::Popover::NONE);
+                let mut bound = section.pending_menus.borrow_mut();
+                if bound.get(&row.id).and_then(glib::WeakRef::upgrade).as_ref() == Some(item) {
+                    bound.remove(&row.id);
                 }
-                // Keep the label, menu button and motion controller across binds.
+                drop(bound);
+                if let Some(menu) = line.last_child().and_downcast::<gtk::MenuButton>() {
+                    menu.popdown();
+                    line.remove(&menu);
+                }
+                // Keep the label and motion controller across binds.
                 if pinned {
                     line.remove(&line.first_child().expect("pin"));
                 }
@@ -136,7 +149,7 @@ impl Section {
                     }
                     line.remove(&icon);
                 }
-                if let Some(hint) = menu.prev_sibling().filter(|w| w.has_css_class("hint")) {
+                if let Some(hint) = line.last_child().filter(|w| w.has_css_class("hint")) {
                     line.remove(&hint);
                 }
             }
@@ -275,7 +288,24 @@ impl Section {
         }
     }
 
-    pub fn request_visible(&self, emit: &dyn Fn(Action)) {
+    pub fn request_visible(&self, ui: &Rc<Inner>, pinned: bool) {
+        let height = self.scroll.height() as f32;
+        let menus: Vec<_> = self
+            .pending_menus
+            .borrow()
+            .iter()
+            .filter_map(|(&id, weak)| {
+                let item = weak.upgrade()?;
+                let rect = item.child()?.compute_bounds(&self.scroll)?;
+                (rect.height() > 0. && rect.y() < height && rect.y() + rect.height() > 0.)
+                    .then_some((id, item))
+            })
+            .collect();
+        for (id, item) in menus {
+            self.pending_menus.borrow_mut().remove(&id);
+            ensure_menu(ui, &item, pinned);
+        }
+
         // A synchronous callback may hide the popup, replace the list or
         // supply more than one texture. Recheck each binding before emitting.
         let pending: Vec<_> = self
@@ -300,7 +330,7 @@ impl Section {
                 if rect.y() < self.scroll.height() as f32 && rect.y() + rect.height() > 0. {
                     thumb.requested = true;
                     drop(thumbnails);
-                    emit(Action::NeedThumbnail(id));
+                    (ui.emit)(Action::NeedThumbnail(id));
                 }
             }
         }
@@ -315,7 +345,11 @@ fn line(item: &gtk::ListItem) -> gtk::Box {
     item.child().and_downcast().expect("row container")
 }
 
-fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuButton {
+fn ensure_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) {
+    let line = line(item);
+    if line.last_child().is_some_and(|w| w.is::<gtk::MenuButton>()) {
+        return;
+    }
     let menu = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("Clip actions")
@@ -437,7 +471,7 @@ fn clip_menu(ui: &Rc<Inner>, item: &gtk::ListItem, pinned: bool) -> gtk::MenuBut
             menu.set_popover(Some(&popover));
         }
     ));
-    menu
+    line.append(&menu);
 }
 
 fn highlights(row: &Row) -> Option<pango::AttrList> {
