@@ -1586,6 +1586,65 @@ fn unmatched_search_preserves_one_copy_pause() {
 }
 
 #[test]
+fn saved_clip_editor_appends_to_the_raw_title() {
+    desktop(|s| {
+        let mut app = s.start(&["--background"]);
+        s.copy("a\tb");
+        app.event("committed");
+        s.popup(&app);
+        s.key("F2");
+        app.event("editor");
+        s.focus_target("^Edit Clip$");
+        s.key("End");
+        s.key("x");
+        s.key("ctrl+Return");
+        app.event("edited");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let mut h = s.history();
+        assert_eq!(h.unpinned()[0].title, "a⇥bx");
+        let mut settings = h.settings().clone();
+        settings.show_special_symbols = false;
+        h.set_settings(settings).unwrap();
+        assert_eq!(h.unpinned()[0].title, "a\tbx");
+        assert_eq!(h.contents(h.unpinned()[0].id).unwrap()[0].data, b"a\tb");
+    });
+}
+
+#[test]
+fn saved_clip_editor_escape_cancels_composition_without_discarding_the_draft() {
+    desktop(|s| {
+        if s.wayland {
+            return;
+        }
+        let mut app = s.start(&["--background"]);
+        s.copy("body");
+        app.event("committed");
+        s.popup(&app);
+        s.key("F2");
+        app.event("editor");
+        s.focus_target("^Edit Clip$");
+        for field in ["title", "text"] {
+            s.key("ctrl+a");
+            s.type_text(field);
+            for key in ["ctrl+shift+u", "2", "6", "Escape"] {
+                s.key(key);
+            }
+            if field == "title" {
+                s.key("Tab");
+            }
+        }
+        s.key("ctrl+Return");
+        app.event("edited");
+        s.invoke(&["quit"]);
+        finish(&mut app.child);
+        let h = s.history();
+        assert_eq!(h.unpinned()[0].title, "title");
+        assert_eq!(h.contents(h.unpinned()[0].id).unwrap()[0].data, b"text");
+    });
+}
+
+#[test]
 fn saved_clip_editor_cancels_or_saves_the_original_pinned_clip() {
     desktop(|s| {
         pin_fixture(s);
