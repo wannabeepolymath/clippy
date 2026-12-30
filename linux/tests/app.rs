@@ -2659,3 +2659,32 @@ fn global_shortcut_without_portal() {
             .contains("shortcut"));
     });
 }
+
+#[test]
+fn wayland_foreground_can_exclude_but_never_authorize_a_copy() {
+    desktop(|s| {
+        if !s.wayland {
+            return;
+        }
+        for allowed in [false, true] {
+            fs::write(s.config(), format!("ignored_apps = ['io.github.wannabeepolymath.Clippy']\nignore_all_apps_except_listed = {allowed}")).unwrap();
+            let mut app = s.start(&["--background"]);
+            preferences(s, &app);
+            thread::sleep(Duration::from_millis(300));
+            s.copy("with preferences in front");
+            thread::sleep(Duration::from_millis(550));
+            assert_eq!(s.paste(), "with preferences in front");
+            assert!(!s.titles().iter().any(|s| s == "with preferences in front"));
+            s.key("Escape");
+            thread::sleep(Duration::from_millis(350));
+            if !allowed {
+                s.copy("ordinary");
+                app.event("committed");
+                assert_eq!(s.titles(), ["ordinary"]);
+                assert!(s.history().unpinned()[0].application.is_none());
+            }
+            s.invoke(&["quit"]);
+            finish(&mut app.child);
+        }
+    });
+}

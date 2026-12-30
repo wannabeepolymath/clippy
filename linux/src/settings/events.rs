@@ -158,25 +158,38 @@ fn entries(stack: &gtk::Stack) -> Vec<gtk::Entry> {
 #[gtk::test]
 #[ignore = "isolated Xvfb"]
 fn privacy_explains_the_effect_of_source_rules_without_changing_them() {
-    for (allowlist, listed, expected) in [
-        (false, false, None),
-        (false, true, Some("App exclusions are inactive")),
-        (true, true, Some("Recording is blocked")),
-        (true, false, Some("Recording is blocked")),
-    ] {
+    for allowlist in [false, true] {
         let mut c = Config::default();
         c.history.ignore_all_apps_except_listed = allowlist;
-        if listed {
-            c.history.ignored_apps.push("example.app".into());
-        }
+        c.history.ignored_apps.push("example.app".into());
         check(c, 2, |stack, calls| {
-            let labels = widgets::<gtk::Label>(&stack.visible_child().unwrap());
-            let notice = labels.iter().find(|l| l.text().contains("source app"));
-            assert_eq!(notice.is_some(), expected.is_some());
-            if let Some(prefix) = expected {
-                assert!(notice.unwrap().text().starts_with(prefix));
-            }
+            let page = stack.visible_child().unwrap();
+            let labels = widgets::<gtk::Label>(&page);
+            assert!(labels
+                .iter()
+                .any(|l| l.text().contains("X11") && l.text().contains("Wayland")));
             assert_eq!(calls.get(), 0);
+            let rows = entries(stack);
+            let app = rows.last().unwrap();
+            assert_eq!(app.text(), "example.app");
+            app.set_text("Firefox");
+            app.emit_activate();
+            assert_eq!(config::read().history.ignored_apps, ["Firefox"]);
+            assert_eq!(
+                config::read().history.ignore_all_apps_except_listed,
+                allowlist
+            );
+            let switches = widgets::<gtk::Switch>(&page);
+            let mode = switches.last().unwrap();
+            assert_eq!(mode.is_active(), allowlist);
+            mode.set_active(!allowlist);
+            assert_eq!(
+                config::read().history.ignore_all_apps_except_listed,
+                !allowlist
+            );
+            assert_eq!(config::read().history.ignored_apps, ["Firefox"]);
+            assert!(config::read().history.ignore_regexp.is_empty());
+            assert_eq!(calls.get(), 2);
         });
     }
 }
