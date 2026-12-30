@@ -49,6 +49,7 @@ pub const KINDS: [(&str, &[&str]); 3] = [
     ("Images", &[IMAGE]),
     ("Files", &[URI_LIST]),
 ];
+pub const CLEAR_ON_QUIT: &str = "Clear unpinned clips on quit";
 pub const CLEAR: &str = "Clear the system clipboard too";
 pub const CLEAR_HINT: &str = "When you clear history";
 pub const RECORDING: &str = "Recording";

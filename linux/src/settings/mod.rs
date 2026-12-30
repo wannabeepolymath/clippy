@@ -514,6 +514,10 @@ impl Editor {
             |c, value| c.history.pin_to = value,
         );
         self.bind(
+            &toggle(&rows, CLEAR_ON_QUIT, "", initial.linux.clear_on_quit),
+            |c, value| c.linux.clear_on_quit = value,
+        );
+        self.bind(
             &toggle(
                 &rows,
                 CLEAR,
