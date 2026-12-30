@@ -372,8 +372,8 @@ impl App {
                     self.refresh();
                     return Ok(());
                 }
-                if settings.remove_formatting_by_default
-                    || mode == SelectMode::PasteWithoutFormatting
+                if mode == SelectMode::PasteWithoutFormatting
+                    || (mode == SelectMode::Default && settings.remove_formatting_by_default)
                 {
                     contents = without_formatting(contents);
                 }
