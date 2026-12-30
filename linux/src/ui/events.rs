@@ -473,6 +473,41 @@ fn open_actions(ui: &Inner, section: &Section) -> (gtk::Button, gtk::Button) {
 
 #[gtk::test]
 #[ignore = "linux/dev/widget-tests"]
+fn clip_menus_follow_the_viewport_in_large_histories() {
+    check(|popup, log| {
+        let ui = &popup.0;
+        let history = &ui.history;
+        popup.set_rows(vec![], (1..=10_000).map(row).collect());
+        let mut counts = Vec::new();
+        for (key, id) in [("Home", 1), ("Page_Down", 10), ("End", 10_000), ("Home", 1)] {
+            keys(key);
+            settle();
+            let mut child = history.scroll.child().unwrap().first_child();
+            let mut count = 0;
+            let mut selected = None;
+            while let Some(widget) = child {
+                child = widget.next_sibling();
+                let menu = descendant::<gtk::MenuButton>(&widget);
+                count += usize::from(menu.is_some());
+                if widget.state_flags().contains(gtk::StateFlags::SELECTED) {
+                    selected = menu;
+                }
+            }
+            counts.push(count);
+            let menu = selected.expect("visible row needs its actions");
+            click(&menu, &ui.window, 0, 0);
+            let popover = menu.popover().unwrap();
+            assert!(popover.is_mapped());
+            let pin = descendant::<gtk::Button>(&popover).unwrap();
+            pin.emit_clicked();
+            assert_eq!(log.take(), [Action::TogglePin(id)]);
+        }
+        assert!(counts.iter().all(|&count| count <= 30), "{counts:?}");
+    });
+}
+
+#[gtk::test]
+#[ignore = "linux/dev/widget-tests"]
 fn pin_moves_stay_inside_the_unfiltered_section() {
     check(|popup, log| {
         popup.set_rows(vec![row(42), row(73)], vec![row(1)]);
